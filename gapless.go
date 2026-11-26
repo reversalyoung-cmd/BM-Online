@@ -325,26 +325,7 @@ func (a *App) prepareNextIfNeeded() {
 	}
 
 	go func() {
-		if !fileExists(path) {
-			if song, known := a.onlineSongFor(path); known {
-				got, dlErr := a.onlineCache.EnsureLow(a.ncmClient, song, a.protectCachePath, path)
-				if dlErr != nil {
-					a.actionQueue <- func() {
-						a.onlineStatus("下载失败：" + dlErr.Error())
-						a.pendingMu.Lock()
-						a.pendingPreparing = false
-						a.pendingMu.Unlock()
-					}
-					return
-				}
-				if got != path {
-					oldPath := path
-					a.actionQueue <- func() { a.replacePlaylistPath(oldPath, got) }
-					path = got
-				}
-			}
-		}
-		dec, format, err := decodeAudioFile(path)
+		dec, format, err := a.decodeAudioSource(path)
 		if err != nil {
 			a.actionQueue <- func() {
 				a.MarkFileAsCorrupted(path)
@@ -466,6 +447,12 @@ func (a *App) handleAutoAdvance() {
 		tried := map[string]bool{a.currentSongPath: true}
 		for range len(a.Playlist) + 1 {
 			tried[nextPath] = true
+			if !fileExists(nextPath) {
+				if _, known := a.onlineSongFor(nextPath); known {
+					a.startOnlineAdvance(nextPath)
+					return
+				}
+			}
 			var err error
 			var format2 beep.Format
 			dec, format2, err = decodeAudioFile(nextPath)
@@ -539,7 +526,6 @@ func (a *App) finishAutoSongSwitch(path string) {
 		coverPath := saveCoverArt(path)
 		a.sendNotification(artist, title, coverPath)
 	}
-	a.ensureOnlineUpgrade(path)
 }
 
 // rebuildChainForPlaybackMode swaps the chain's inner streamer after the play

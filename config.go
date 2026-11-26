@@ -86,13 +86,13 @@ type AppConfig struct {
 	DefaultPage                int    `toml:"default_page"`
 	DefaultPlayMode            int    `toml:"default_play_mode"`
 	DefaultSort                int    `toml:"default_sort"`
-	DefaultNameDisplayLibrary  int    `toml:"default_name_display_library"`
+	DefaultNameDisplayMedia    int    `toml:"default_name_display_media"`
 	DefaultNameDisplayPlaylist int    `toml:"default_name_display_playlist"`
 	DefaultLayout              int    `toml:"default_layout"`
 	SessionMemory              int    `toml:"session_memory"`
 	ConfirmQuitPlayer          bool   `toml:"confirm_quit_player"`
 	ConfirmQuitPlaylist        bool   `toml:"confirm_quit_playlist"`
-	ConfirmQuitLibrary         bool   `toml:"confirm_quit_library"`
+	ConfirmQuitMedia           bool   `toml:"confirm_quit_media"`
 	HelpLanguage               string `toml:"help_language"`
 	RememberVolume             bool   `toml:"remember_volume"`
 	RememberPlaybackRate       bool   `toml:"remember_playback_rate"`
@@ -112,7 +112,6 @@ type AppConfig struct {
 	ProgressBarWidth           int    `toml:"progress_bar_width"`
 	LibraryRefreshMs           int    `toml:"library_refresh_ms"`
 	LibraryRefreshBgMs         int    `toml:"library_refresh_bg_ms"`
-	ConfirmQuitOnline          bool   `toml:"confirm_quit_online"`
 }
 
 // Keymap defines all the keybindings for the application, organized by page.
@@ -121,9 +120,8 @@ type AppConfig struct {
 type Keymap struct {
 	Global   GlobalKeymap   `toml:"global"`
 	Player   PlayerKeymap   `toml:"player"`
-	Library  LibraryKeymap  `toml:"library"`
 	Playlist PlaylistKeymap `toml:"playlist"`
-	Online   OnlineKeymap   `toml:"online"`
+	Media    MediaKeymap    `toml:"media"`
 }
 
 // GlobalKeymap holds keybindings that work across all pages.
@@ -135,8 +133,7 @@ type GlobalKeymap struct {
 	CyclePages       Key `toml:"CyclePages"`
 	SwitchToPlayer   Key `toml:"SwitchToPlayer"`
 	SwitchToPlayList Key `toml:"SwitchToPlayList"`
-	SwitchToOnline   Key `toml:"SwitchToOnline"`
-	SwitchToLibrary  Key `toml:"SwitchToLibrary"`
+	SwitchToMedia    Key `toml:"SwitchToMedia"`
 }
 
 // PlayerKeymap holds keybindings specific to the Player page.
@@ -159,16 +156,18 @@ type PlayerKeymap struct {
 	ToggleNotifications Key `toml:"ToggleNotifications"`
 }
 
-// LibraryKeymap holds keybindings for the Library page.
+// MediaKeymap holds the keybindings of the Media page: the media library
+// tree that merges the online catalog and the local music browsing.
 //
-// LibraryKeymap 保存媒体库页面的按键绑定。
-type LibraryKeymap struct {
+// MediaKeymap 保存媒体库页面（在线曲库与本地浏览合并后的媒体库树）的按键绑定。
+type MediaKeymap struct {
 	// Normal mode keybindings
 	// 普通模式按键绑定
 	NavUp           Key `toml:"NavUp"`
 	NavDown         Key `toml:"NavDown"`
 	NavEnterDir     Key `toml:"NavEnterDir"`
 	NavExitDir      Key `toml:"NavExitDir"`
+	PlaySong        Key `toml:"PlaySong"`
 	ToggleSelect    Key `toml:"ToggleSelect"`
 	ToggleSelectAll Key `toml:"ToggleSelectAll"`
 	Search          Key `toml:"Search"`
@@ -178,20 +177,6 @@ type LibraryKeymap struct {
 	// Search mode keybindings
 	// 搜索模式按键绑定
 	SearchMode SearchModeKeymap `toml:"SearchMode"`
-}
-
-// OnlineKeymap holds keybindings specific to the Online page.
-//
-// OnlineKeymap 保存在线页面特有的按键绑定。
-type OnlineKeymap struct {
-	NavUp           Key `toml:"NavUp"`
-	NavDown         Key `toml:"NavDown"`
-	PlaySong        Key `toml:"PlaySong"`
-	Back            Key `toml:"Back"`
-	ToggleSelect    Key `toml:"ToggleSelect"`
-	ToggleSelectAll Key `toml:"ToggleSelectAll"`
-	Download        Key `toml:"Download"`
-	Like            Key `toml:"Like"`
 }
 
 // SearchModeKeymap holds keybindings specific to search mode.
@@ -324,8 +309,8 @@ func LoadConfig() error {
 	if GlobalConfig.App.ProgressBarWidth < 20 || GlobalConfig.App.ProgressBarWidth > 300 {
 		GlobalConfig.App.ProgressBarWidth = 70
 	}
-	if GlobalConfig.App.DefaultPage < 0 || GlobalConfig.App.DefaultPage > 4 {
-		GlobalConfig.App.DefaultPage = 4
+	if GlobalConfig.App.DefaultPage < 0 || GlobalConfig.App.DefaultPage > 3 {
+		GlobalConfig.App.DefaultPage = 3
 	}
 	if GlobalConfig.Online.CacheSize <= 0 {
 		GlobalConfig.Online.CacheSize = 20
@@ -333,42 +318,35 @@ func LoadConfig() error {
 	if GlobalConfig.Online.NameFormat == "" {
 		GlobalConfig.Online.NameFormat = "artist - title"
 	}
-	applyOnlineKeymapDefaults(&GlobalConfig.Keymap)
+	applyMediaKeymapDefaults(&GlobalConfig.Keymap)
 
 	resolveIconSet(GlobalConfig)
 
 	return validateKeymap(GlobalConfig.Keymap)
 }
 
-// applyOnlineKeymapDefaults fills the keybindings of the online page and the
-// online page jump key when the config file predates them.
+// applyMediaKeymapDefaults fills the keybindings of the media page and the
+// media page jump key when the config file predates them.
 //
-// applyOnlineKeymapDefaults 在配置文件早于在线页面时，在线页面的按键绑定和
-// 在线页面跳转键填充默认值。
-func applyOnlineKeymapDefaults(keymap *Keymap) {
-	if len(keymap.Global.SwitchToOnline) == 0 {
-		keymap.Global.SwitchToOnline = Key{"3"}
+// applyMediaKeymapDefaults 在配置文件早于媒体库页面时，为媒体库页面的按键绑定
+// 和媒体库页面跳转键填充默认值。
+func applyMediaKeymapDefaults(keymap *Keymap) {
+	if len(keymap.Global.SwitchToMedia) == 0 {
+		keymap.Global.SwitchToMedia = Key{"3"}
 	}
-	defaults := OnlineKeymap{
-		NavUp:           Key{"k", "w", "up"},
-		NavDown:         Key{"j", "s", "down"},
-		PlaySong:        Key{"enter"},
-		Back:            Key{"h", "left"},
-		ToggleSelect:    Key{"space"},
-		ToggleSelectAll: Key{"e"},
-		Download:        Key{"d"},
-		Like:            Key{"l"},
-	}
-	target := &keymap.Online
+	target := &keymap.Media
 	fields := []*Key{
-		&target.NavUp, &target.NavDown, &target.PlaySong, &target.Back,
-		&target.ToggleSelect, &target.ToggleSelectAll, &target.Download,
-		&target.Like,
+		&target.NavUp, &target.NavDown, &target.NavEnterDir, &target.NavExitDir,
+		&target.PlaySong, &target.ToggleSelect, &target.ToggleSelectAll,
+		&target.Search, &target.Sort, &target.NameDisplay,
+		&target.SearchMode.ConfirmSearch, &target.SearchMode.EscapeSearch,
+		&target.SearchMode.SearchBackspace,
 	}
 	source := []Key{
-		defaults.NavUp, defaults.NavDown, defaults.PlaySong, defaults.Back,
-		defaults.ToggleSelect, defaults.ToggleSelectAll, defaults.Download,
-		defaults.Like,
+		{"k", "w", "up"}, {"j", "s", "down"}, {"l", "d", "right"}, {"h", "a", "left"},
+		{"enter"}, {"space"}, {"e"},
+		{"/", "f"}, {","}, {"."},
+		{"enter"}, {"esc"}, {"backspace"},
 	}
 	for i, field := range fields {
 		if len(*field) == 0 {
@@ -436,6 +414,270 @@ func stripDeprecatedKey(content, key string) (string, bool) {
 	return strings.Join(out, "\n"), changed
 }
 
+// sectionRange returns the half open line range of a TOML section body, from
+// its header line up to the next header line or the end of the file. It
+// returns a negative start when the section is absent. Subsections such as
+// [keymap.media.SearchMode] count as their own sections.
+//
+// sectionRange 返回 TOML 节体的半开行区间，从节头行到下一个节头行或文件末尾。
+// 节不存在时返回负的起始值。[keymap.media.SearchMode] 这类子节算独立的节。
+func sectionRange(lines []string, header string) (int, int) {
+	start := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "[") {
+			continue
+		}
+		if start < 0 {
+			if trimmed == header {
+				start = i
+			}
+			continue
+		}
+		return start, i
+	}
+	if start >= 0 {
+		return start, len(lines)
+	}
+	return -1, -1
+}
+
+// splitKeyValue splits a TOML assignment line into its key and value. It
+// reports false for comments, headers and lines without an assignment.
+//
+// splitKeyValue 把 TOML 赋值行拆成键和值。注释、节头与无赋值的行返回 false。
+func splitKeyValue(line string) (key, value string, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "[") {
+		return "", "", false
+	}
+	k, v, found := strings.Cut(trimmed, "=")
+	if !found {
+		return "", "", false
+	}
+	return strings.TrimSpace(k), strings.TrimSpace(v), true
+}
+
+// spliceLines replaces lines[start:end] with the replacement lines.
+//
+// spliceLines 用 replacement 行替换 lines[start:end]。
+func spliceLines(lines []string, start, end int, replacement []string) []string {
+	out := make([]string, 0, len(lines)-(end-start)+len(replacement))
+	out = append(out, lines[:start]...)
+	out = append(out, replacement...)
+	out = append(out, lines[end:]...)
+	return out
+}
+
+// lineIndent returns the leading whitespace of a line.
+//
+// lineIndent 返回一行开头的空白。
+func lineIndent(line string) string {
+	return line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+}
+
+// sectionHasLineKey reports whether a section assigns the given key.
+//
+// sectionHasLineKey 报告某个节是否赋值了给定的键。
+func sectionHasLineKey(lines []string, header, key string) bool {
+	s, e := sectionRange(lines, header)
+	if s < 0 {
+		return false
+	}
+	for _, line := range lines[s:e] {
+		if k, _, ok := splitKeyValue(line); ok && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// insertSectionKey appends an assignment with its comment block right after a
+// section header. It reports whether the section existed and the key was
+// inserted.
+//
+// insertSectionKey 在节头之后插入带注释块的赋值行。
+// 返回节是否存在且键已插入。
+func insertSectionKey(lines []string, header string, comment []string, assignment string) ([]string, bool) {
+	s, _ := sectionRange(lines, header)
+	if s < 0 {
+		return lines, false
+	}
+	block := make([]string, 0, len(comment)+1)
+	block = append(block, "")
+	block = append(block, comment...)
+	block = append(block, assignment)
+	return spliceLines(lines, s+1, s+1, block), true
+}
+
+// migrateConfigContent upgrades a configuration file written before the media
+// page merge. The [keymap.library] and [keymap.online] sections become
+// [keymap.media], the page jump keys collapse into SwitchToMedia and the
+// options of the two retired pages take their merged names. Old values carry
+// over.
+//
+// migrateConfigContent 升级媒体库页面合并之前写入的配置文件。[keymap.library]
+// 与 [keymap.online] 变为 [keymap.media]，页面跳转键合并为 SwitchToMedia，
+// 两个下线页面的选项改为合并后的名字。旧取值全部沿用。
+func migrateConfigContent(content string) (string, bool) {
+	lines := strings.Split(content, "\n")
+	updated := false
+
+	playSong := `    PlaySong = ["enter"]`
+	if s, e := sectionRange(lines, "[keymap.online]"); s >= 0 {
+		for _, line := range lines[s:e] {
+			if k, v, ok := splitKeyValue(line); ok && k == "PlaySong" {
+				playSong = "    PlaySong = " + v
+			}
+		}
+	}
+
+	onlineSwitch, librarySwitch := "", ""
+	if s, e := sectionRange(lines, "[keymap.global]"); s >= 0 {
+		for _, line := range lines[s:e] {
+			k, v, ok := splitKeyValue(line)
+			if !ok {
+				continue
+			}
+			switch k {
+			case "SwitchToOnline":
+				onlineSwitch = v
+			case "SwitchToLibrary":
+				librarySwitch = v
+			}
+		}
+	}
+
+	quitOnline, quitLibrary, nameDisplayLibrary := "", "", ""
+	if s, e := sectionRange(lines, "[app]"); s >= 0 {
+		for _, line := range lines[s:e] {
+			k, v, ok := splitKeyValue(line)
+			if !ok {
+				continue
+			}
+			switch k {
+			case "confirm_quit_online":
+				quitOnline = v
+			case "confirm_quit_library":
+				quitLibrary = v
+			case "default_name_display_library":
+				nameDisplayLibrary = v
+			}
+		}
+	}
+
+	if mediaStart, _ := sectionRange(lines, "[keymap.media]"); mediaStart < 0 {
+		if s, e := sectionRange(lines, "[keymap.library]"); s >= 0 {
+			body := make([]string, 0, e-s)
+			for _, line := range lines[s+1 : e] {
+				if k, _, ok := splitKeyValue(line); ok && k == "PlaySong" {
+					continue
+				}
+				body = append(body, line)
+			}
+			replacement := append([]string{"[keymap.media]"}, body...)
+			replacement = append(replacement, playSong)
+			lines = spliceLines(lines, s, e, replacement)
+			updated = true
+		}
+		for i, line := range lines {
+			if strings.TrimSpace(line) == "[keymap.library.SearchMode]" {
+				lines[i] = strings.Replace(line, "[keymap.library.SearchMode]", "[keymap.media.SearchMode]", 1)
+				updated = true
+			}
+		}
+	}
+
+	for _, header := range []string{"[keymap.online]", "[keymap.library.SearchMode]", "[keymap.library]"} {
+		if s, e := sectionRange(lines, header); s >= 0 {
+			lines = spliceLines(lines, s, e, nil)
+			updated = true
+		}
+	}
+
+	if !sectionHasLineKey(lines, "[keymap.global]", "SwitchToMedia") {
+		value := onlineSwitch
+		if value == "" {
+			value = librarySwitch
+		}
+		if value == "" {
+			value = `["3"]`
+		}
+		var inserted bool
+		lines, inserted = insertSectionKey(lines, "[keymap.global]", []string{
+			"    # Switch to the Media page.",
+			"    #",
+			"    # 切换到媒体库页面。",
+		}, "    SwitchToMedia = "+value)
+		if inserted {
+			updated = true
+		}
+	}
+
+	if s, e := sectionRange(lines, "[app]"); s >= 0 {
+		for i := s; i < e; i++ {
+			k, v, ok := splitKeyValue(lines[i])
+			if !ok || k != "default_page" {
+				continue
+			}
+			newValue := v
+			switch v {
+			case "3":
+				newValue = "2"
+			case "4":
+				newValue = "3"
+			}
+			if newValue != v {
+				lines[i] = lineIndent(lines[i]) + "default_page = " + newValue
+				updated = true
+			}
+		}
+	}
+
+	if !sectionHasLineKey(lines, "[app]", "confirm_quit_media") && (quitOnline != "" || quitLibrary != "") {
+		merged := "false"
+		if quitOnline == "true" || quitLibrary == "true" {
+			merged = "true"
+		}
+		var inserted bool
+		lines, inserted = insertSectionKey(lines, "[app]", []string{
+			"# Whether to show a quit confirmation prompt on the Media page.",
+			"# Press enter to quit and esc to close the prompt.",
+			"#",
+			"# 是否在媒体库页面退出时显示确认提示。",
+			"# 按 enter 退出程序，按 esc 关闭提示。",
+		}, "confirm_quit_media = "+merged)
+		if inserted {
+			updated = true
+		}
+	}
+
+	if !sectionHasLineKey(lines, "[app]", "default_name_display_media") && nameDisplayLibrary != "" {
+		var inserted bool
+		lines, inserted = insertSectionKey(lines, "[app]", []string{
+			"# Default song name display mode of the Media lists - see default_name_display_media in the default config for the mode values.",
+			"#",
+			"# 媒体库列表的默认歌曲名显示模式 - 模式取值见默认配置中的 default_name_display_media。",
+		}, "default_name_display_media = "+nameDisplayLibrary)
+		if inserted {
+			updated = true
+		}
+	}
+
+	result := strings.Join(lines, "\n")
+	for _, retired := range []string{"SwitchToOnline", "SwitchToLibrary", "confirm_quit_online", "confirm_quit_library", "default_name_display_library", "cache_size"} {
+		var stripped bool
+		result, stripped = stripDeprecatedKey(result, retired)
+		if stripped {
+			updated = true
+		}
+	}
+	if !updated {
+		return content, false
+	}
+	return result, true
+}
+
 // updateConfigFile checks for missing keys in the config file and adds defaults.
 //
 // updateConfigFile 检查配置文件中是否有缺失的键，并添加默认值。
@@ -448,24 +690,13 @@ func updateConfigFile(configPath string) error {
 	content := string(data)
 	updated := false
 
-	if !sectionHasKey(content, "[keymap.global]", "SwitchToOnline") {
-		lines := strings.Split(content, "\n")
-		inGlobal := false
-		for i, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "[") {
-				inGlobal = strings.Contains(line, "[keymap.global]")
-				continue
-			}
-			if inGlobal && strings.HasPrefix(trimmed, "SwitchToLibrary") && strings.Contains(line, `"3"`) {
-				lines[i] = strings.Replace(line, `"3"`, `"4"`, 1)
-				updated = true
-			}
-		}
-		content = strings.Join(lines, "\n")
+	var migrated bool
+	content, migrated = migrateConfigContent(content)
+	if migrated {
+		updated = true
 	}
 
-	for _, deprecated := range []string{"confirm_quit", "default_layout_narrow", "default_layout_wide", "remember_library_path", "playlist_history", "autostart_last_played"} {
+	for _, deprecated := range []string{"confirm_quit", "default_layout_narrow", "default_layout_wide", "remember_library_path", "playlist_history", "autostart_last_played", "SwitchToOnline", "SwitchToLibrary", "confirm_quit_online", "confirm_quit_library", "default_name_display_library", "cache_size"} {
 		var stripped bool
 		content, stripped = stripDeprecatedKey(content, deprecated)
 		if stripped {
@@ -480,10 +711,11 @@ func updateConfigFile(configPath string) error {
 		comment string
 	}{
 		{"[keymap.global]", "ShowHelp", "    ShowHelp = [\"?\"]", "    # Show the keyboard shortcuts help page.\n    #\n    # 显示快捷键帮助页面。"},
-		{"[keymap.global]", "SwitchToOnline", "    SwitchToOnline = [\"3\"]", "    # Switch to the Online page.\n    #\n    # 切换到在线页面。"},
+		{"[keymap.global]", "SwitchToMedia", "    SwitchToMedia = [\"3\"]", "    # Switch to the Media page.\n    #\n    # 切换到媒体库页面。"},
 		{"[keymap.player]", "ToggleLayout", "    ToggleLayout = [\"o\"]", "    # Toggle layout mode (only works in wide/narrow mode).\n    #\n    # 切换布局模式（仅在宽/窄模式下有效）。"},
-		{"[keymap.library]", "Sort", "    Sort = [\",\"]", "    # Toggle the sort mode of the browsing lists - cycles default, modified time and selected.\n    # Does not affect search results.\n    #\n    # 切换浏览列表的排序方式 - 在默认、按修改时间、按选中之间循环。\n    # 不影响搜索结果。"},
-		{"[keymap.library]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
+		{"[keymap.media]", "PlaySong", "    PlaySong = [\"enter\"]", "    # Play the song under the cursor, or run the entry under it.\n    #\n    # 播放光标处的歌曲，或执行光标处的条目。"},
+		{"[keymap.media]", "Sort", "    Sort = [\",\"]", "    # Toggle the sort mode of the browsing lists - cycles default, modified time and selected.\n    # Does not affect search results.\n    #\n    # 切换浏览列表的排序方式 - 在默认、按修改时间、按选中之间循环。\n    # 不影响搜索结果。"},
+		{"[keymap.media]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.playlist]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
 		{"[icons.default]", "notifications_on", "notifications_on = \"🕭\"", "# Song change notifications enabled icon.\n#\n# 歌曲变更通知开启图标。"},
@@ -492,16 +724,15 @@ func updateConfigFile(configPath string) error {
 		{"[icons.xterm-ghostty]", "notifications_off", "notifications_off = \"✗\"", ""},
 		{"[app]", "max_history_size", "max_history_size = 100", "# Maximum number of history entries - limits the maximum number of playback history records.\n#\n# 最大历史记录数量 - 限制播放历史记录的最大条数"},
 		{"[app]", "switch_debounce_ms", "switch_debounce_ms = 50", "# Song switching debounce time (milliseconds) - prevents rapid continuous song switching, avoiding misoperation.\n#\n# 切歌防抖时间（毫秒）- 防止快速连续切歌，避免误操作"},
-		{"[app]", "default_page", "default_page = 4", "# Default starting page - the page displayed when the program starts.\n# 0 = Player page, 1 = PlayList page, 2 = Online page, 3 = Library page, 4 = memory (use saved page from last session).\n#\n# 默认启动页面 - 程序启动时显示的页面。\n# 0 = 播放器页面, 1 = 播放列表页面, 2 = 在线页面, 3 = 媒体库页面, 4 = 记忆（使用上次保存的页面）。"},
+		{"[app]", "default_page", "default_page = 3", "# Default starting page - the page displayed when the program starts.\n# 0 = Player page, 1 = PlayList page, 2 = Media page, 3 = memory (use saved page from last session).\n#\n# 默认启动页面 - 程序启动时显示的页面。\n# 0 = 播放器页面, 1 = 播放列表页面, 2 = 媒体库页面, 3 = 记忆（使用上次保存的页面）。"},
 		{"[app]", "default_play_mode", "default_play_mode = 3", "# Default play mode - the playback mode when the program starts.\n# 0 = repeat one, 1 = repeat all, 2 = random, 3 = memory (use saved play mode from last session).\n# Memory falls back to repeat one when no play mode has been saved yet.\n#\n# 默认播放模式 - 程序启动时的播放模式。\n# 0 = 单曲循环, 1 = 列表循环, 2 = 随机播放, 3 = 记忆（使用上次保存的播放模式）。\n# 记忆模式在尚未保存播放模式时使用单曲循环。"},
-		{"[app]", "default_sort", "default_sort = 3", "# Default sort mode - the sort order of the Library browsing lists when the program starts.\n# 0 = default (directories first, by name), 1 = modified time with the newest on top, 2 = selected on top, 3 = memory (use saved sort from last session).\n# Memory falls back to the default sort when no sort mode has been saved yet.\n# The sort mode can be changed at runtime from the Library page and the memory mode keeps that choice.\n#\n# 默认排序方式 - 程序启动时媒体库浏览列表的排序。\n# 0 = 默认（目录在前，按名称）, 1 = 按修改时间新的在上, 2 = 选中的在上, 3 = 记忆（使用上次保存的排序方式）。\n# 记忆模式在尚未保存排序方式时使用默认排序。\n# 排序方式可在媒体库页面运行时切换，记忆模式会沿用该选择。"},
-		{"[app]", "default_name_display_library", "default_name_display_library = 5", "# Default song name display mode of the Library lists - how song file names are shown in the browsing lists and the search results.\n# 0 = default (file name as is), 1 = hide the file extension, 2 = force align, 3 = hide the extension with the title before the artist, 4 = hide the extension with the title before the artist and force align, 5 = memory (use saved mode from last session).\n# Force align pads the first name field so the separator and the second field start in the same column in every listing.\n# Names without a \" - \" separator are always shown unchanged. The mode can be changed at runtime and the memory mode keeps that choice.\n# The Library and the PlayList keep separate settings and their search results follow their page.\n#\n# 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲文件名的显示方式。\n# 0 = 默认（原文件名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 记忆（使用上次保存的模式）。\n# 强制对齐会填充第一个名称字段，使分隔符和第二个字段在每个列表内各列对齐。\n# 不含 \" - \" 分隔符的名称始终原样显示。模式可在运行时切换，记忆模式会沿用该选择。\n# 媒体库与播放列表各自独立设置，搜索结果跟随所在页面。"},
-		{"[app]", "default_name_display_playlist", "default_name_display_playlist = 5", "# Default song name display mode of the PlayList - see default_name_display_library for the mode values.\n# The PlayList keeps its own setting and its search results follow it.\n#\n# 播放列表的默认歌曲名显示模式 - 模式取值见 default_name_display_library。\n# 播放列表独立设置，其搜索结果跟随该设置。"},
+		{"[app]", "default_sort", "default_sort = 3", "# Default sort mode - the sort order of the Media browsing lists when the program starts.\n# 0 = default (directories first, by name), 1 = modified time with the newest on top, 2 = selected on top, 3 = memory (use saved sort from last session).\n# Memory falls back to the default sort when no sort mode has been saved yet.\n# The sort mode can be changed at runtime from the Media page and the memory mode keeps that choice.\n#\n# 默认排序方式 - 程序启动时媒体库浏览列表的排序。\n# 0 = 默认（目录在前，按名称）, 1 = 按修改时间新的在上, 2 = 选中的在上, 3 = 记忆（使用上次保存的排序方式）。\n# 记忆模式在尚未保存排序方式时使用默认排序。\n# 排序方式可在媒体库页面运行时切换，记忆模式会沿用该选择。"},
+		{"[app]", "default_name_display_media", "default_name_display_media = 5", "# Default song name display mode of the Media lists - how song names are shown in the browsing lists and the search results.\n# 0 = default (name as is), 1 = hide the file extension, 2 = force align, 3 = hide the extension with the title before the artist, 4 = hide the extension with the title before the artist and force align, 5 = memory (use saved mode from last session).\n# Force align pads the first name field so the separator and the second field start in the same column in every listing.\n# Names without a \" - \" separator are always shown unchanged. The mode can be changed at runtime and the memory mode keeps that choice.\n# The Media page and the PlayList keep separate settings and their search results follow their page.\n#\n# 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲名的显示方式。\n# 0 = 默认（原名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 记忆（使用上次保存的模式）。\n# 强制对齐会填充第一个名称字段，使分隔符和第二个字段在每个列表内各列对齐。\n# 不含 \" - \" 分隔符的名称始终原样显示。模式可在运行时切换，记忆模式会沿用该选择。\n# 媒体库与播放列表各自独立设置，搜索结果跟随所在页面。"},
+		{"[app]", "default_name_display_playlist", "default_name_display_playlist = 5", "# Default song name display mode of the PlayList - see default_name_display_media for the mode values.\n# The PlayList keeps its own setting and its search results follow it.\n#\n# 播放列表的默认歌曲名显示模式 - 模式取值见 default_name_display_media。\n# 播放列表独立设置，其搜索结果跟随该设置。"},
 		{"[app]", "session_memory", "session_memory = 3", "# Session memory - how much state to restore on startup.\n# 0 = nothing, 1 = remember the music folder, 2 = also the playlist, 3 = also resume the last played song.\n#\n# 会话记忆 - 启动时恢复多少状态。\n# 0 = 不记忆, 1 = 记住音乐文件夹, 2 = 同时记住播放列表, 3 = 同时继续播放上次的歌曲。"},
 		{"[app]", "confirm_quit_player", "confirm_quit_player = true", "# Whether to show a quit confirmation prompt on the Player page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在播放器页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
 		{"[app]", "confirm_quit_playlist", "confirm_quit_playlist = true", "# Whether to show a quit confirmation prompt on the PlayList page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在播放列表页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
-		{"[app]", "confirm_quit_library", "confirm_quit_library = true", "# Whether to show a quit confirmation prompt on the Library page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在媒体库页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
-		{"[app]", "confirm_quit_online", "confirm_quit_online = true", "# Whether to show a quit confirmation prompt on the Online page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在在线页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
+		{"[app]", "confirm_quit_media", "confirm_quit_media = true", "# Whether to show a quit confirmation prompt on the Media page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在媒体库页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
 		{"[app]", "help_language", "help_language = \"en\"", "# Language of the keyboard shortcuts help page - \"en\" for English, \"zh\" for Chinese.\n#\n# 快捷键帮助页的语言 - \"en\" 为英文，\"zh\" 为中文。"},
 		{"[app]", "remember_volume", "remember_volume = true", "# Whether to remember the volume of the last playback\n#\n# 是否记住上次播放的音量"},
 		{"[app]", "remember_playback_rate", "remember_playback_rate = true", "# Whether to remember the playback rate\n#\n# 是否记录播放速度"},
@@ -515,13 +746,13 @@ func updateConfigFile(configPath string) error {
 		{"[app]", "enable_folder_covers", "enable_folder_covers = true", "# Enable folder cover art - when a song has no embedded cover art, search for image files\n# (jpg, jpeg, png) in the same folder and use one as the cover.\n# If multiple images are found, one is randomly selected.\n# Priority is given to files with names containing cover-related keywords (cover, folder, album, etc.)\n#\n# 启用文件夹封面功能 - 当歌曲没有内嵌封面时，在相同文件夹中搜索图片文件\n# (jpg, jpeg, png) 并使用其中一张作为封面。\n# 如果找到多个图片，随机选择一张。\n# 优先选择文件名包含封面相关关键词的图片（cover、folder、album等）"},
 		{"[app]", "icons", "icons = \"auto\"", "# Icon set - which icon set to use for player UI elements (play, pause, progress bar, etc.).\n# Set to \"auto\" to auto-detect based on $TERM and $TERM_PROGRAM.\n# Set to a named set like \"default\" or \"nerd_font\" to use that specific set.\n# Named icon sets are defined in [icons.<name>] sections below.\n#\n# 图标集 - 播放器UI元素使用哪套图标（播放、暂停、进度条等）。\n# 设置为 \"auto\" 时根据 $TERM 和 $TERM_PROGRAM 自动检测。\n# 设置为 \"default\" 或 \"nerd_font\" 等命名集合直接使用对应图标集。\n# 命名图标集定义在下方 [icons.<name>] 节中。"},
 		{"[app]", "shuffle_history_window", "shuffle_history_window = -1", "# Shuffle history window - when in random play mode, exclude the last N unique songs from play history\n# from the random selection to avoid frequent repeats.\n# 0 = disabled (pure random).\n# -1 or value >= playlist length = never repeat until all songs in the playlist have been played.\n# Positive value = exclude the last N unique songs from history.\n#\n# 随机播放历史窗口 - 在随机播放模式下，从播放历史的最近 N 首不重复歌曲中排除，\n# 避免频繁重复。设为 0 禁用此功能（纯随机）。负值或大于等于歌单长度的值表示歌单内\n# 所有歌曲都听过一遍之前不重复。"},
-		{"[app]", "max_search_dirs", "max_search_dirs = 15", "# Maximum number of directory results to show in search - limits the visible directory entries\n# in search results on the Library page. The rest of the directories are still accessible via scrolling.\n# Files below the separator are not limited.\n#\n# 搜索结果中最多显示的目录数量 - 限制媒体库页面搜索结果中可见的目录条目。\n# 其余目录仍可通过滚动访问。分割线下的文件不受此限制。"},
+		{"[app]", "max_search_dirs", "max_search_dirs = 15", "# Maximum number of directory results to show in search - limits the visible directory entries\n# in search results on the Media page. The rest of the directories are still accessible via scrolling.\n# Files below the separator are not limited.\n#\n# 搜索结果中最多显示的目录数量 - 限制媒体库搜索结果中可见的目录条目。\n# 其余目录仍可通过滚动访问。分割线下的文件不受此限制。"},
 		{"[app]", "min_column_width", "min_column_width = 15", "# Minimum column width in the Library multi-column view - a column narrower than this\n# would cut too many file names short, so the view falls back to fewer columns instead.\n#\n# 媒体库多列视图的单列最小宽度 - 列宽低于该值时会截断过多文件名，\n# 此时改为显示更少的列。"},
 		{"[app]", "layout_debounce_ms", "layout_debounce_ms = 200", "# Layout switching debounce time (milliseconds) - prevents rapid layout switching.\n#\n# 布局切换防抖时间（毫秒）- 防止快速连续切换布局。"},
 		{"[app]", "default_layout", "default_layout = 4", "# Player page layout - the layout displayed when the program starts.\n# 0 = auto, 1 = narrow style, 2 = text only, 3 = cover only, 4 = memory (use saved layout from last session).\n#\n# 播放页布局 - 程序启动时播放页显示的布局。\n# 0 = 自动, 1 = 窄屏样式, 2 = 仅文本, 3 = 仅封面, 4 = 记忆（使用上次保存的布局）。"},
 		{"[app]", "progress_bar_width", "progress_bar_width = 70", "# Progress bar width in columns - the shared width of the progress bar and the cover on the player page.\n# Shrinks on terminals too narrow for it.\n#\n# 进度条宽度（列）- 播放页进度条与封面共用的宽度。\n# 终端过窄时随终端收缩。"},
-		{"[app]", "library_refresh_ms", "library_refresh_ms = 500", "# Library auto-refresh interval (milliseconds) - how often the music folder is checked for added or removed songs while the Library page is shown.\n# 0 disables the check. Values between 1 and 49 are raised to the 50 millisecond floor.\n# The full library scan for the search index runs in the background, so very small intervals on huge libraries add disk reads.\n#\n# 媒体库自动刷新间隔（毫秒）- 显示媒体库页面时检查音乐文件夹新增或删除歌曲的频率。\n# 0 表示禁用检查。1 至 49 之间的取值提升为 50 毫秒下限。\n# 搜索索引的全库扫描在后台运行，超大媒体库使用过小的间隔会增加磁盘读取。"},
-		{"[app]", "library_refresh_bg_ms", "library_refresh_bg_ms = 5000", "# Library auto-refresh interval in background (milliseconds) - how often the music folder is checked for added or removed songs on every page other than the Library page.\n# The same 0 = disabled and 50 millisecond floor rules apply.\n#\n# 媒体库后台自动刷新间隔（毫秒）- 在媒体库以外的页面时检查音乐文件夹新增或删除歌曲的频率。\n# 同样适用 0 表示禁用和 50 毫秒下限的规则。"},
+		{"[app]", "library_refresh_ms", "library_refresh_ms = 500", "# Library auto-refresh interval (milliseconds) - how often the music folder is checked for added or removed songs while the Media page is shown.\n# 0 disables the check. Values between 1 and 49 are raised to the 50 millisecond floor.\n# The full library scan for the search index runs in the background, so very small intervals on huge libraries add disk reads.\n#\n# 媒体库自动刷新间隔（毫秒）- 显示媒体库页面时检查音乐文件夹新增或删除歌曲的频率。\n# 0 表示禁用检查。1 至 49 之间的取值提升为 50 毫秒下限。\n# 搜索索引的全库扫描在后台运行，超大媒体库使用过小的间隔会增加磁盘读取。"},
+		{"[app]", "library_refresh_bg_ms", "library_refresh_bg_ms = 5000", "# Library auto-refresh interval in background (milliseconds) - how often the music folder is checked for added or removed songs on every page other than the Media page.\n# The same 0 = disabled and 50 millisecond floor rules apply.\n#\n# 媒体库后台自动刷新间隔（毫秒）- 在媒体库页面以外时检查音乐文件夹新增或删除歌曲的频率。\n# 同样适用 0 表示禁用和 50 毫秒下限的规则。"},
 	}
 
 	for _, missing := range missingKeys {
@@ -582,8 +813,8 @@ func updateConfigFile(configPath string) error {
 //
 // validateKeymap 检查重复或无效的按键绑定。
 func validateKeymap(keymap Keymap) error {
-	pages := []any{keymap.Global, keymap.Player, keymap.Library, keymap.Playlist, keymap.Online}
-	pageNames := []string{"Global", "Player", "Library", "Playlist", "Online"}
+	pages := []any{keymap.Global, keymap.Player, keymap.Playlist, keymap.Media}
+	pageNames := []string{"Global", "Player", "Playlist", "Media"}
 
 	for i, page := range pages {
 		normalModeKeys := make(map[rune]string)

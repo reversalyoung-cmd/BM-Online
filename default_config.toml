@@ -23,11 +23,11 @@ switch_debounce_ms = 50
 layout_debounce_ms = 200
 
 # Default starting page - the page displayed when the program starts.
-# 0 = Player page, 1 = PlayList page, 2 = Online page, 3 = Library page, 4 = memory (use saved page from last session).
+# 0 = Player page, 1 = PlayList page, 2 = Media page, 3 = memory (use saved page from last session).
 #
 # 默认启动页面 - 程序启动时显示的页面。
-# 0 = 播放器页面, 1 = 播放列表页面, 2 = 在线页面, 3 = 媒体库页面, 4 = 记忆（使用上次保存的页面）。
-default_page = 4
+# 0 = 播放器页面, 1 = 播放列表页面, 2 = 媒体库页面, 3 = 记忆（使用上次保存的页面）。
+default_page = 3
 
 # Default play mode - the playback mode when the program starts.
 # 0 = repeat one, 1 = repeat all, 2 = random, 3 = memory (use saved play mode from last session).
@@ -38,10 +38,10 @@ default_page = 4
 # 记忆模式在尚未保存播放模式时使用单曲循环。
 default_play_mode = 3
 
-# Default sort mode - the sort order of the Library browsing lists when the program starts.
+# Default sort mode - the sort order of the Media browsing lists when the program starts.
 # 0 = default (directories first, by name), 1 = modified time with the newest on top, 2 = selected on top, 3 = memory (use saved sort from last session).
 # Memory falls back to the default sort when no sort mode has been saved yet.
-# The sort mode can be changed at runtime from the Library page and the memory mode keeps that choice.
+# The sort mode can be changed at runtime from the Media page and the memory mode keeps that choice.
 #
 # 默认排序方式 - 程序启动时媒体库浏览列表的排序。
 # 0 = 默认（目录在前，按名称）, 1 = 按修改时间新的在上, 2 = 选中的在上, 3 = 记忆（使用上次保存的排序方式）。
@@ -53,19 +53,19 @@ default_sort = 3
 # 0 = default (file name as is), 1 = hide the file extension, 2 = force align, 3 = hide the extension with the title before the artist, 4 = hide the extension with the title before the artist and force align, 5 = memory (use saved mode from last session).
 # Force align pads the first name field so the separator and the second field start in the same column in every listing.
 # Names without a " - " separator are always shown unchanged. The mode can be changed at runtime and the memory mode keeps that choice.
-# The Library and the PlayList keep separate settings and their search results follow their page.
+# The Media page and the PlayList keep separate settings and their search results follow their page.
 #
-# 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲文件名的显示方式。
-# 0 = 默认（原文件名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 记忆（使用上次保存的模式）。
+# 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲名的显示方式。
+# 0 = 默认（原名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 记忆（使用上次保存的模式）。
 # 强制对齐会填充第一个名称字段，使分隔符和第二个字段在每个列表内各列对齐。
 # 不含 " - " 分隔符的名称始终原样显示。模式可在运行时切换，记忆模式会沿用该选择。
 # 媒体库与播放列表各自独立设置，搜索结果跟随所在页面。
-default_name_display_library = 5
+default_name_display_media = 5
 
-# Default song name display mode of the PlayList - see default_name_display_library for the mode values.
+# Default song name display mode of the PlayList - see default_name_display_media for the mode values.
 # The PlayList keeps its own setting and its search results follow it.
 #
-# 播放列表的默认歌曲名显示模式 - 模式取值见 default_name_display_library。
+# 播放列表的默认歌曲名显示模式 - 模式取值见 default_name_display_media。
 # 播放列表独立设置，其搜索结果跟随该设置。
 default_name_display_playlist = 5
 
@@ -104,19 +104,12 @@ confirm_quit_player = true
 # 按 enter 退出程序，按 esc 关闭提示。
 confirm_quit_playlist = true
 
-# Whether to show a quit confirmation prompt on the Library page.
+# Whether to show a quit confirmation prompt on the Media page.
 # Press enter to quit and esc to close the prompt.
 #
 # 是否在媒体库页面退出时显示确认提示。
 # 按 enter 退出程序，按 esc 关闭提示。
-confirm_quit_library = true
-
-# Whether to show a quit confirmation prompt on the Online page.
-# Press enter to quit and esc to close the prompt.
-#
-# 是否在在线页面退出时显示确认提示。
-# 按 enter 退出程序，按 esc 关闭提示。
-confirm_quit_online = true
+confirm_quit_media = true
 
 # Language of the keyboard shortcuts help page - "en" for English, "zh" for Chinese.
 #
@@ -208,10 +201,10 @@ icons = "auto"
 shuffle_history_window = -1
 
 # Maximum number of directory results to show in search - limits the visible directory entries
-# in search results on the Library page. The rest of the directories are still accessible via scrolling.
+# in search results on the Media page. The rest of the directories are still accessible via scrolling.
 # Files below the separator are not limited.
 #
-# 搜索结果中最多显示的目录数量 - 限制媒体库页面搜索结果中可见的目录条目。
+# 搜索结果中最多显示的目录数量 - 限制媒体库搜索结果中可见的目录条目。
 # 其余目录仍可通过滚动访问。分割线下的文件不受此限制。
 max_search_dirs = 15
 
@@ -222,7 +215,7 @@ max_search_dirs = 15
 # 此时改为显示更少的列。
 min_column_width = 15
 
-# Library auto-refresh interval (milliseconds) - how often the music folder is checked for added or removed songs while the Library page is shown.
+# Library auto-refresh interval (milliseconds) - how often the music folder is checked for added or removed songs while the Media page is shown.
 # 0 disables the check. Values between 1 and 49 are raised to the 50 millisecond floor.
 # The full library scan for the search index runs in the background, so very small intervals on huge libraries add disk reads.
 #
@@ -231,28 +224,25 @@ min_column_width = 15
 # 搜索索引的全库扫描在后台运行，超大媒体库使用过小的间隔会增加磁盘读取。
 library_refresh_ms = 500
 
-# Library auto-refresh interval in background (milliseconds) - how often the music folder is checked for added or removed songs on every page other than the Library page.
+# Library auto-refresh interval in background (milliseconds) - how often the music folder is checked for added or removed songs on every page other than the Media page.
 # The same 0 = disabled and 50 millisecond floor rules apply.
 #
-# 媒体库后台自动刷新间隔（毫秒）- 在媒体库以外的页面时检查音乐文件夹新增或删除歌曲的频率。
+# 媒体库后台自动刷新间隔（毫秒）- 在媒体库页面以外时检查音乐文件夹新增或删除歌曲的频率。
 # 同样适用 0 表示禁用和 50 毫秒下限的规则。
 library_refresh_bg_ms = 5000
 
-# Online page settings - streaming and caching of NetEase Cloud Music songs.
+# Online page settings - streaming of NetEase Cloud Music songs.
+# Songs are streamed over HTTP with byte ranges and are never written to disk.
 #
-# 在线页面设置 - 网易云音乐歌曲的串流与缓存。
+# 在线页面设置 - 网易云音乐歌曲的串流。
+# 歌曲通过 HTTP 字节范围串流播放，不写入磁盘。
 [online]
 
-# Online cache size - how many downloaded online songs stay in ~/.cache/BM-online/online.
-# The least recently used file is deleted first. Files that are in the playlist or playing are kept.
-#
-# 在线缓存数量 - ~/.cache/BM-online/online 中保留多少首已下载的在线歌曲。
-# 最久未使用的文件先删除。在播放列表内或正在播放的文件保留。
-cache_size = 20
-
 # Download file name format - "artist - title" or "title - artist".
+# It names the in-memory identity of online songs in playlists and history.
 #
 # 下载文件名格式 - "artist - title" 或 "title - artist"。
+# 它决定在线歌曲在播放列表和历史中的内存标识名称。
 name_format = "artist - title"
 
 # Personal radar playlist id - opens the 私人雷达 playlist with this id.
@@ -297,15 +287,10 @@ radar_playlist_id = 3136952023
     # 切换到播放列表页面。
     SwitchToPlayList = ["2"]
 
-    # Switch to the Online page.
+    # Switch to the Media page.
     #
-    # 切换到在线页面。
-    SwitchToOnline = ["3"]
-
-    # Switch to the Library page.
-    #
-    # 切换到音乐库页面。
-    SwitchToLibrary = ["4"]
+    # 切换到媒体库页面。
+    SwitchToMedia = ["3"]
 
   # Player page keybindings.
   #
@@ -383,10 +368,11 @@ radar_playlist_id = 3136952023
     # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。
     ToggleNotifications = ["n"]
 
-  # Library page keybindings.
+  # Media page keybindings - the media library tree that merges the online
+  # catalog and the local music browsing.
   #
-  # 媒体库页面快捷键。
-  [keymap.library]
+  # 媒体库页面快捷键 - 在线曲库与本地浏览合并后的媒体库树。
+  [keymap.media]
 
     # Navigate up.
     #
@@ -398,15 +384,22 @@ radar_playlist_id = 3136952023
     # 向下导航。
     NavDown = ["j", "s", "down"]
 
-    # Enter directory.
+    # Enter the layer under the cursor. Entering a playlist folder opens its
+    # songs without replacing the playlist.
     #
-    # 进入目录。
+    # 进入光标所在的下一层。进入歌单文件夹时只打开歌曲，不替换播放列表。
     NavEnterDir = ["l", "d", "right"]
 
-    # Exit directory.
+    # Go back one level.
     #
-    # 退出目录。
+    # 向外退回一层。
     NavExitDir = ["h", "a", "left"]
+
+    # Run the entry under the cursor: play the song, or enter the folder or
+    # playlist folder and replace the playlist with that folder's songs.
+    #
+    # 执行光标处的条目：歌曲行播放，歌单文件夹进入并用该文件夹的全部歌曲替换播放列表。
+    PlaySong = ["enter"]
 
     # Toggle selection for the current item.
     #
@@ -440,7 +433,7 @@ radar_playlist_id = 3136952023
     # Search mode keybindings.
     #
     # 搜索模式快捷键。
-    [keymap.library.SearchMode]
+    [keymap.media.SearchMode]
 
       # Confirm search.
       #
@@ -513,53 +506,6 @@ radar_playlist_id = 3136952023
       #
       # 搜索框退格。
       SearchBackspace = ["backspace"]
-
-  # Online page keybindings.
-  #
-  # 在线页面快捷键。
-  [keymap.online]
-
-    # Navigate up.
-    #
-    # 向上导航。
-    NavUp = ["k", "w", "up"]
-
-    # Navigate down.
-    #
-    # 向下导航。
-    NavDown = ["j", "s", "down"]
-
-    # Enter the folder or run the entry. Entering a playlist folder replaces
-    # the whole playlist with that folder's songs.
-    #
-    # 进入文件夹或执行条目。进入歌单文件夹时用该文件夹的全部歌曲替换播放列表。
-    PlaySong = ["enter"]
-
-    # Go back one level.
-    #
-    # 向外退回一层。
-    Back = ["h", "left"]
-
-    # Add the current song to the playlist or remove it. On a playlist folder
-    # it toggles every song of that folder.
-    #
-    # 把当前歌曲加入播放列表或移出。光标在歌单文件夹上时切换该文件夹的全部歌曲。
-    ToggleSelect = ["space"]
-
-    # Toggle selection of all songs.
-    #
-    # 全选或取消全选。
-    ToggleSelectAll = ["e"]
-
-    # Download the selected songs into the music library.
-    #
-    # 把选中的歌曲下载进音乐库。
-    Download = ["d"]
-
-    # Red heart the current song.
-    #
-    # 给当前歌曲加红心。
-    Like = ["l"]
 
 
 # Icon sets - customizable icons for player UI elements.

@@ -531,7 +531,15 @@ func (p *PlayerPage) scaleCoverForLayout(normImg image.Image, metrics *LayoutMet
 //
 // loadCoverImage 从音频文件加载封面图片或使用备用图片。
 func (p *PlayerPage) loadCoverImage() image.Image {
-	coverImg := getCoverFromAudioFile(p.flacPath)
+	var coverImg image.Image
+	if onlineCoverFileFor != nil {
+		if coverPath := onlineCoverFileFor(p.flacPath); coverPath != "" {
+			coverImg, _ = loadImageFile(coverPath)
+		}
+	}
+	if coverImg == nil {
+		coverImg = getCoverFromAudioFile(p.flacPath)
+	}
 
 	if coverImg == nil && GlobalConfig != nil && GlobalConfig.App.EnableFolderCovers {
 		coverImg = getFolderCoverImage(p.flacPath)

@@ -369,6 +369,42 @@ func (ix *onlineIndex) SongForPath(path string) (ncm.SongItem, bool) {
 	return track.songItem(), true
 }
 
+// TrackByStem finds a track by the file name stem of its placeholder path. It
+// resolves playlist entries of the retired download cache whose names came
+// from the same build rule.
+//
+// TrackByStem 按占位路径的文件名主干查找曲目。它解析已下线下载缓存的播放列表
+// 条目，这些名字与占位名出自同一套命名规则。
+func (ix *onlineIndex) TrackByStem(stem string) (idxTrack, bool) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	for _, track := range ix.pathSongs {
+		name := strings.TrimSuffix(filepath.Base(track.path), filepath.Ext(track.path))
+		if name == stem {
+			return track, true
+		}
+	}
+	return idxTrack{}, false
+}
+
+// AllTracks returns every distinct track of the index.
+//
+// AllTracks 返回索引中全部不重复的曲目。
+func (ix *onlineIndex) AllTracks() []idxTrack {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	out := make([]idxTrack, 0, len(ix.pathSongs))
+	seen := make(map[int64]bool, len(ix.pathSongs))
+	for _, track := range ix.pathSongs {
+		if seen[track.id] {
+			continue
+		}
+		seen[track.id] = true
+		out = append(out, track)
+	}
+	return out
+}
+
 // locateLocked returns the playlist record for an id. The caller holds the lock.
 //
 // locateLocked 返回 id 对应的歌单记录。调用方持有锁。

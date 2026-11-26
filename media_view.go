@@ -12,7 +12,7 @@ import (
 // pathTitle joins the titles of the open levels into the header path.
 //
 // pathTitle 把已打开各层的标题拼成表头路径。
-func (o *Online) pathTitle() string {
+func (o *Media) pathTitle() string {
 	parts := make([]string, 0, len(o.levels))
 	for _, level := range o.levels {
 		if level.title != "" {
@@ -23,33 +23,45 @@ func (o *Online) pathTitle() string {
 }
 
 // footerText counts the songs of the current level that sit in the playlist
-// when no status message is pending.
+// when no status message is pending, and shows the sort or the name display
+// mode right after a switch.
 //
-// footerText 在没有状态消息时统计当前层中已进播放列表的歌曲。
-func (o *Online) footerText(set map[string]bool) string {
+// footerText 在没有状态消息时统计当前层中已进播放列表的歌曲，
+// 并在切换后短时显示排序方式或歌曲名显示模式。
+func (o *Media) footerText(set map[string]bool) string {
 	if o.status != "" {
 		return o.status
 	}
+	parts := make([]string, 0, 3)
+	if o.searching || o.searchQuery != "" {
+		parts = append(parts, fmt.Sprintf("Search: %s", o.searchQuery))
+	}
 	total, inside := 0, 0
 	for _, entry := range o.currentLevel().entries {
-		if entry.kind != onlineEntrySong {
+		if entry.kind != mediaEntrySong && entry.kind != mediaEntryLocalFile {
 			continue
 		}
 		total++
-		if o.trackInPlaylist(entry.track, set) {
+		if o.entrySelected(entry, set) {
 			inside++
 		}
 	}
-	if total == 0 {
-		return ""
+	if total > 0 {
+		parts = append(parts, fmt.Sprintf("已加入 %d/%d 首", inside, total))
 	}
-	return fmt.Sprintf("已加入 %d/%d 首", inside, total)
+	if o.sortDisplayTimer > 0 {
+		parts = append(parts, "Sort: "+sortModeName(o.sortMode))
+	}
+	if o.nameDisplayTimer > 0 {
+		parts = append(parts, "Name: "+nameDisplayModeName(o.nameDisplayMode))
+	}
+	return strings.Join(parts, " | ")
 }
 
 // View paints the tree, the columns and the status line.
 //
 // View 绘制树、各列与状态行。
-func (o *Online) View() {
+func (o *Media) View() {
 	o.app.beginFrame()
 	defer o.app.endFrame()
 	w, h, err := term.GetSize(int(os.Stdout.Fd()))
@@ -97,6 +109,7 @@ func (o *Online) View() {
 	}
 
 	set := o.playlistSet()
+	o.dirSelectionCache = nil
 	buf.WriteString(o.renderColumns(w, listHeight, set))
 
 	footer := truncateToWidth(o.footerText(set), w)
@@ -108,7 +121,7 @@ func (o *Online) View() {
 // renderQR draws the login QR code and its status.
 //
 // renderQR 绘制登录二维码及其状态。
-func (o *Online) renderQR(w, h int) string {
+func (o *Media) renderQR(w, h int) string {
 	var buf strings.Builder
 	for row := 2; row <= h; row++ {
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", row)

@@ -78,10 +78,11 @@ func NewMPRISServer(app *App, player *audioPlayer, flacPath string) (*MPRISServe
 		return nil, fmt.Errorf("Failed to connect to D-Bus: %v\n\n连接 D-Bus 失败: %v", err, err)
 	}
 
-	f, err := os.Open(flacPath)
-	if err != nil {
-		return nil, fmt.Errorf("Failed to open file: %v\n\n打开文件失败: %v", err, err)
-	}
+	// Online placeholder paths have no file on disk; their metadata comes from
+	// the online index and the file reference stays nil.
+	//
+	// 在线占位路径没有磁盘文件；元数据由在线索引提供，文件引用保持 nil。
+	f, _ := os.Open(flacPath)
 
 	server := &MPRISServer{
 		conn:         conn,
@@ -936,6 +937,11 @@ func readSongExtraTags(flacPath string, durationUs int64) map[string]dbus.Varian
 // extractAlbumArt 提取专辑封面。
 // 如果音频文件没有封面，则使用默认封面图片。
 func (m *MPRISServer) extractAlbumArt() string {
+	if onlineCoverFileFor != nil {
+		if coverPath := onlineCoverFileFor(m.flacPath); coverPath != "" {
+			return "file://" + coverPath
+		}
+	}
 	// Try to get cover from audio file
 	f, err := os.Open(m.flacPath)
 	if err != nil {
@@ -1038,10 +1044,26 @@ func (m *MPRISServer) sendPropertiesChanged(interfaceName string, changedPropert
 	)
 }
 
-// calculateDuration calculates the audio duration in microseconds.
+// calculateDuration calculates the audio duration in microseconds. Online
+// placeholder paths have no file on disk, so the running decoder reports the
+// length; local files fall back to a short decode probe.
 //
-// calculateDuration 计算音频时长（以微秒为单位）。
+// calculateDuration 计算音频时长（以微秒为单位）。在线占位路径没有磁盘文件，
+// 由运行中的解码器报告长度；本地文件回退到短解码探测。
 func (m *MPRISServer) calculateDuration() error {
+	if m.player != nil {
+		speaker.Lock()
+		totalSamples := m.player.streamer.Len()
+		sampleRate := m.player.sampleRate
+		speaker.Unlock()
+		if totalSamples > 0 && sampleRate > 0 {
+			duration := int64(float64(totalSamples) / float64(sampleRate) * 1e6)
+			m.mu.Lock()
+			m.duration = duration
+			m.mu.Unlock()
+			return nil
+		}
+	}
 	streamer, format, err := decodeAudioFile(m.flacPath)
 	if err != nil {
 		return fmt.Errorf("Failed to decode file: %v\n\n解码文件失败: %v", err, err)

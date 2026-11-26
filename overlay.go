@@ -32,8 +32,7 @@ var helpDescriptions = map[string][2]string{
 	"Global.CyclePages":       {"Cycle through pages", "循环切换页面"},
 	"Global.SwitchToPlayer":   {"Switch to the Player page", "切换到播放器页面"},
 	"Global.SwitchToPlayList": {"Switch to the PlayList page", "切换到播放列表页面"},
-	"Global.SwitchToOnline":   {"Switch to the Online page", "切换到在线页面"},
-	"Global.SwitchToLibrary":  {"Switch to the Library page", "切换到媒体库页面"},
+	"Global.SwitchToMedia":    {"Switch to the Media page", "切换到媒体库页面"},
 
 	"Player.TogglePause":         {"Toggle pause", "切换播放/暂停"},
 	"Player.SeekForward":         {"Seek forward", "快进"},
@@ -60,27 +59,19 @@ var helpDescriptions = map[string][2]string{
 	"PlayList.EscapeSearch":    {"Exit search", "退出搜索"},
 	"PlayList.SearchBackspace": {"Delete search character", "删除搜索字符"},
 
-	"Library.NavUp":           {"Navigate up", "向上导航"},
-	"Library.NavDown":         {"Navigate down", "向下导航"},
-	"Library.NavEnterDir":     {"Enter directory", "进入目录"},
-	"Library.NavExitDir":      {"Exit directory", "退出目录"},
-	"Library.ToggleSelect":    {"Toggle selection", "切换选中"},
-	"Library.ToggleSelectAll": {"Toggle select all", "全选/取消全选"},
-	"Library.Search":          {"Search the library", "搜索媒体库"},
-	"Library.Sort":            {"Toggle sort mode", "切换排序方式"},
-	"Library.NameDisplay":     {"Toggle song name display", "切换歌曲名显示"},
-	"Library.ConfirmSearch":   {"Confirm search", "确认搜索"},
-	"Library.EscapeSearch":    {"Exit search", "退出搜索"},
-	"Library.SearchBackspace": {"Delete search character", "删除搜索字符"},
-
-	"Online.NavUp":           {"Navigate up", "向上导航"},
-	"Online.NavDown":         {"Navigate down", "向下导航"},
-	"Online.PlaySong":        {"Enter folder or run entry", "进入目录或执行条目"},
-	"Online.Back":            {"Go back one level", "向外退回一层"},
-	"Online.ToggleSelect":    {"Add or remove from playlist", "加入或移出播放列表"},
-	"Online.ToggleSelectAll": {"Toggle select all", "全选/取消全选"},
-	"Online.Download":        {"Download to library", "下载到媒体库"},
-	"Online.Like":            {"Red heart the song", "给歌曲加红心"},
+	"Media.NavUp":           {"Navigate up", "向上导航"},
+	"Media.NavDown":         {"Navigate down", "向下导航"},
+	"Media.NavEnterDir":     {"Enter the layer under the cursor", "进入下一层"},
+	"Media.NavExitDir":      {"Go back one level", "向外退回一层"},
+	"Media.PlaySong":        {"Run the entry under the cursor", "执行光标处的条目"},
+	"Media.ToggleSelect":    {"Add or remove from playlist", "加入或移出播放列表"},
+	"Media.ToggleSelectAll": {"Toggle select all", "全选/取消全选"},
+	"Media.Search":          {"Search the media library", "搜索媒体库"},
+	"Media.Sort":            {"Toggle sort mode", "切换排序方式"},
+	"Media.NameDisplay":     {"Toggle song name display", "切换歌曲名显示"},
+	"Media.ConfirmSearch":   {"Confirm search", "确认搜索"},
+	"Media.EscapeSearch":    {"Exit search", "退出搜索"},
+	"Media.SearchBackspace": {"Delete search character", "删除搜索字符"},
 }
 
 // helpSectionTitles holds the English and Chinese names of the help page sections.
@@ -90,8 +81,7 @@ var helpSectionTitles = map[string][2]string{
 	"Global":   {"Global", "全局"},
 	"Player":   {"Player", "播放器"},
 	"PlayList": {"PlayList", "播放列表"},
-	"Online":   {"Online", "在线"},
-	"Library":  {"Library", "媒体库"},
+	"Media":    {"Media", "媒体库"},
 }
 
 // helpDescription returns the localized label for a keymap action, falling back
@@ -161,13 +151,12 @@ type helpLine struct {
 // collectHelpBlocks 通过反射遍历配置中的按键映射，
 // 返回快捷键帮助页在指定语言下显示的分组。
 func collectHelpBlocks(zh bool) []helpBlock {
-	groups := []string{"Global", "Player", "PlayList", "Online", "Library"}
+	groups := []string{"Global", "Player", "PlayList", "Media"}
 	pages := []any{
 		GlobalConfig.Keymap.Global,
 		GlobalConfig.Keymap.Player,
 		GlobalConfig.Keymap.Playlist,
-		GlobalConfig.Keymap.Online,
-		GlobalConfig.Keymap.Library,
+		GlobalConfig.Keymap.Media,
 	}
 
 	blocks := make([]helpBlock, 0, len(groups))
@@ -418,10 +407,8 @@ func wantsQuitConfirm(page Page) bool {
 		enabled = GlobalConfig.App.ConfirmQuitPlayer
 	case *PlayList:
 		enabled = GlobalConfig.App.ConfirmQuitPlaylist
-	case *Library:
-		enabled = GlobalConfig.App.ConfirmQuitLibrary
-	case *Online:
-		enabled = GlobalConfig.App.ConfirmQuitOnline
+	case *Media:
+		enabled = GlobalConfig.App.ConfirmQuitMedia
 	}
 	if !enabled {
 		return false
@@ -451,11 +438,8 @@ func pageIndexForKey(key rune) int {
 	if IsKey(key, GlobalConfig.Keymap.Global.SwitchToPlayList) {
 		return 1
 	}
-	if IsKey(key, GlobalConfig.Keymap.Global.SwitchToOnline) {
+	if IsKey(key, GlobalConfig.Keymap.Global.SwitchToMedia) {
 		return 2
-	}
-	if IsKey(key, GlobalConfig.Keymap.Global.SwitchToLibrary) {
-		return 3
 	}
 	return -1
 }

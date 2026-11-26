@@ -8,35 +8,49 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
-// onlineGeometry describes where one tree column is drawn on screen.
+// mediaGeometry describes where one tree column is drawn on screen.
 //
-// onlineGeometry 描述一个树列在屏幕上的绘制位置。
-type onlineGeometry struct {
+// mediaGeometry 描述一个树列在屏幕上的绘制位置。
+type mediaGeometry struct {
 	x       int
 	width   int
-	col     onlineLevel
+	col     mediaLevel
 	namePad int
 }
 
 // songEntries converts playlist tracks into song rows.
 //
 // songEntries 把歌单曲目转成歌曲行。
-func songEntries(pl idxPlaylist) []onlineEntry {
-	entries := make([]onlineEntry, 0, len(pl.tracks))
+func songEntries(pl idxPlaylist) []mediaEntry {
+	entries := make([]mediaEntry, 0, len(pl.tracks))
 	for _, track := range pl.tracks {
-		entries = append(entries, onlineEntry{name: track.display(), kind: onlineEntrySong, trackID: track.id, track: track})
+		entries = append(entries, mediaEntry{name: track.display(), kind: mediaEntrySong, trackID: track.id, track: track})
 	}
 	return entries
+}
+
+// levelFileNames lists the song row names of a level; they take part in the
+// song name display while directory names never do.
+//
+// levelFileNames 列出一层的歌曲行名称；它们参与歌曲名显示，目录名不参与。
+func levelFileNames(entries []mediaEntry) []string {
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.kind == mediaEntrySong || entry.kind == mediaEntryLocalFile {
+			names = append(names, entry.name)
+		}
+	}
+	return names
 }
 
 // columnContentWidth measures the display width a column needs to show all of
 // its entry names without cutting any of them.
 //
 // columnContentWidth 测量列完整显示所有条目名所需的显示宽度，不截断任何名字。
-func (o *Online) columnContentWidth(col onlineLevel) int {
+func (o *Media) columnContentWidth(col mediaLevel, pad int) int {
 	width := 1
 	for _, entry := range col.entries {
-		line, _ := o.entryLine(entry, false, nil)
+		line, _ := o.entryLine(entry, false, nil, pad)
 		width = max(width, runewidth.StringWidth(line))
 	}
 	return width
@@ -46,25 +60,22 @@ func (o *Online) columnContentWidth(col onlineLevel) int {
 // fixed, so the column width never depends on the selection state.
 //
 // entryLine 生成一个条目的行文本与样式。标记宽度固定，列宽与选中状态无关。
-func (o *Online) entryLine(entry onlineEntry, isCursor bool, set map[string]bool) (string, string) {
+func (o *Media) entryLine(entry mediaEntry, isCursor bool, set map[string]bool, pad int) (string, string) {
 	icon := o.iconFor(entry)
-	line := icon + " " + entry.name
-	style := "\x1b[0m"
-	selected := false
-	switch entry.kind {
-	case onlineEntrySong:
-		selected = set != nil && o.trackInPlaylist(entry.track, set)
-	case onlineEntryPlaylist:
-		selected = set != nil && o.index.AnyTrackIn(entry.trackID, set)
+	name := entry.name
+	if entry.kind == mediaEntrySong || entry.kind == mediaEntryLocalFile {
+		name = displaySongName(name, o.nameDisplayMode, pad)
 	}
-	if entry.kind == onlineEntryPlaylist || entry.kind == onlineEntryFolder {
+	line := icon + " " + name
+	style := "\x1b[0m"
+	if isDirEntry(entry.kind) && entry.kind != mediaEntryAccount {
 		line += "/"
 	}
-	if selected {
+	if o.entrySelected(entry, set) {
 		style += "\x1b[32m"
 	}
-	if entry.kind == onlineEntryLoading {
-		line = "  " + entry.name
+	if entry.kind == mediaEntryLoading {
+		line = "  " + name
 		style = "\x1b[0m\x1b[90m"
 	}
 	if isCursor {
@@ -77,11 +88,11 @@ func (o *Online) entryLine(entry onlineEntry, isCursor bool, set map[string]bool
 // so columns stay aligned whatever mix of entries a level holds.
 //
 // iconFor 返回条目的类型图标。每个图标显示宽度为 1，任何条目组合下列都对齐。
-func (o *Online) iconFor(entry onlineEntry) string {
+func (o *Media) iconFor(entry mediaEntry) string {
 	switch entry.kind {
-	case onlineEntrySong:
+	case mediaEntrySong, mediaEntryLocalFile:
 		return "♫"
-	case onlineEntryPlaylist:
+	case mediaEntryPlaylist:
 		switch {
 		case entry.name == "我喜欢的音乐":
 			return "❤"
@@ -92,11 +103,11 @@ func (o *Online) iconFor(entry onlineEntry) string {
 		default:
 			return "☰"
 		}
-	case onlineEntryFolder:
+	case mediaEntryFolder, mediaEntryLocalDir:
 		return "✦"
-	case onlineEntryLocal:
+	case mediaEntryLocalRoot:
 		return "⌂"
-	case onlineEntryAccount:
+	case mediaEntryAccount:
 		if strings.HasPrefix(entry.name, "退出登录") {
 			return "✕"
 		}
@@ -109,9 +120,9 @@ func (o *Online) iconFor(entry onlineEntry) string {
 // second result reports whether the entry previews anything.
 //
 // previewChildren 列出预览列为一个条目显示的行。第二个结果报告该条目是否有预览。
-func (o *Online) previewChildren(entry onlineEntry) ([]onlineEntry, bool) {
+func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 	switch entry.kind {
-	case onlineEntryFolder:
+	case mediaEntryFolder:
 		playlists := o.index.PlaylistList()
 		if len(playlists) == 0 {
 			return nil, false
@@ -120,23 +131,29 @@ func (o *Online) previewChildren(entry onlineEntry) ([]onlineEntry, bool) {
 		if liked := o.index.LikedPlaylist(); liked != nil {
 			likedID = liked.id
 		}
-		entries := make([]onlineEntry, 0, len(playlists))
+		entries := make([]mediaEntry, 0, len(playlists))
 		for _, pl := range playlists {
 			if pl.id == likedID {
 				continue
 			}
-			entries = append(entries, onlineEntry{name: pl.name, kind: onlineEntryPlaylist, trackID: pl.id})
+			entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id})
 		}
 		return entries, true
-	case onlineEntryPlaylist:
+	case mediaEntryPlaylist:
 		pl := o.index.Playlist(entry.trackID)
 		if pl == nil || !pl.loaded {
 			if o.index.FetchFailed(entry.trackID) {
 				return nil, false
 			}
-			return []onlineEntry{{name: "加载中...", kind: onlineEntryLoading}}, true
+			return []mediaEntry{{name: "加载中...", kind: mediaEntryLoading}}, true
 		}
 		return songEntries(*pl), true
+	case mediaEntryLocalRoot, mediaEntryLocalDir:
+		entries := o.localEntries(entry.path)
+		if len(entries) == 0 {
+			return nil, false
+		}
+		return entries, true
 	}
 	return nil, false
 }
@@ -147,7 +164,7 @@ func (o *Online) previewChildren(entry onlineEntry) ([]onlineEntry, bool) {
 //
 // previewColumn 返回光标所在文件夹的预览，光标不在文件夹上时返回 nil。
 // 预览只列出一层内容，光标不会进入预览列。
-func (o *Online) previewColumn() *onlineLevel {
+func (o *Media) previewColumn() *mediaLevel {
 	entry, ok := o.cursorEntry()
 	if !ok {
 		return nil
@@ -156,13 +173,13 @@ func (o *Online) previewColumn() *onlineLevel {
 	if !ok {
 		return nil
 	}
-	return &onlineLevel{title: entry.name, entries: children, cursor: -1, offset: 0}
+	return &mediaLevel{title: entry.name, entries: children, cursor: -1, offset: 0}
 }
 
-// ancestorOffset recenters an ancestor column on its remembered cursor entry.
+// ancestorMediaOffset recenters an ancestor column on its cursor entry.
 //
-// ancestorOffset 将祖先列重新居中到其记忆的光标条目。
-func ancestorOnlineOffset(col onlineLevel, listHeight int) int {
+// ancestorMediaOffset 将祖先列重新居中到其光标条目。
+func ancestorMediaOffset(col mediaLevel, listHeight int) int {
 	count := len(col.entries)
 	if count <= listHeight {
 		return 0
@@ -180,20 +197,23 @@ func ancestorOnlineOffset(col onlineLevel, listHeight int) int {
 // planColumns 计算可见树列与预览列的几何位置。列以固定间隔从左边缘向右画出，
 // 仅生长到当前列抵达屏幕中部为止。此后当前列位置固定，进入更深层时折叠最左列。
 // 预览列占据下一个导航列本应出现的位置。
-func (o *Online) planColumns(w int) ([]onlineGeometry, *onlineGeometry) {
+func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	cols := o.levels
 	if len(cols) == 0 {
 		return nil, nil
 	}
 	minWidth := GlobalConfig.App.MinColumnWidth
+	pads := make([]int, len(cols))
 	full := make([]int, len(cols))
 	for i, col := range cols {
-		full[i] = o.columnContentWidth(col)
+		pads[i] = nameDisplayPad(o.nameDisplayMode, levelFileNames(col.entries))
+		full[i] = o.columnContentWidth(col, pads[i])
 	}
 	pcol := o.previewColumn()
-	var pfull int
+	var pfull, ppad int
 	if pcol != nil {
-		pfull = o.columnContentWidth(*pcol)
+		ppad = nameDisplayPad(o.nameDisplayMode, levelFileNames(pcol.entries))
+		pfull = o.columnContentWidth(*pcol, ppad)
 	}
 
 	avail := w - 1
@@ -244,13 +264,14 @@ func (o *Online) planColumns(w int) ([]onlineGeometry, *onlineGeometry) {
 	if folded {
 		x = max(mid-total+1, 1)
 	}
-	geoms := make([]onlineGeometry, 0, len(placed))
+	geoms := make([]mediaGeometry, 0, len(placed))
 	for _, i := range slices.Backward(placed) {
-		geoms = append(geoms, onlineGeometry{x: x, width: widths[i], col: cols[i]})
+
+		geoms = append(geoms, mediaGeometry{x: x, width: widths[i], col: cols[i], namePad: pads[i]})
 		x += widths[i] + 1
 	}
 
-	var preview *onlineGeometry
+	var preview *mediaGeometry
 	if pcol != nil && len(geoms) > 0 {
 		lastGeom := geoms[len(geoms)-1]
 		previewX := lastGeom.x + lastGeom.width + 1
@@ -263,7 +284,7 @@ func (o *Online) planColumns(w int) ([]onlineGeometry, *onlineGeometry) {
 			previewWidth = previewAvail
 		}
 		if previewWidth > 0 {
-			preview = &onlineGeometry{x: previewX, width: previewWidth, col: *pcol}
+			preview = &mediaGeometry{x: previewX, width: previewWidth, col: *pcol, namePad: ppad}
 		}
 	}
 	return geoms, preview
@@ -275,7 +296,7 @@ func (o *Online) planColumns(w int) ([]onlineGeometry, *onlineGeometry) {
 //
 // renderColumns 绘制树列：当前列在导航列最右，祖先列居左并淡化，
 // 光标所在文件夹的弱化预览列在其右。每行先擦除再绘制单元。
-func (o *Online) renderColumns(w, listHeight int, set map[string]bool) string {
+func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 	geoms, preview := o.planColumns(w)
 	if len(geoms) == 0 {
 		return ""
@@ -283,7 +304,7 @@ func (o *Online) renderColumns(w, listHeight int, set map[string]bool) string {
 	last := len(geoms) - 1
 	for i := range geoms {
 		if i != last {
-			geoms[i].col.offset = ancestorOnlineOffset(geoms[i].col, listHeight)
+			geoms[i].col.offset = ancestorMediaOffset(geoms[i].col, listHeight)
 		}
 	}
 
@@ -292,24 +313,24 @@ func (o *Online) renderColumns(w, listHeight int, set map[string]bool) string {
 		y := row + 3
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
 		for i := range geoms {
-			buf.WriteString(o.drawOnlineRow(geoms[i], row, i != last, set))
+			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, set))
 		}
 		if preview != nil {
-			buf.WriteString(o.drawOnlineRow(*preview, row, true, set))
+			buf.WriteString(o.drawMediaRow(*preview, row, true, set))
 		}
 	}
 	return buf.String()
 }
 
-// drawOnlineRow draws one visible row of a column.
+// drawMediaRow draws one visible row of a column.
 //
-// drawOnlineRow 绘制列中的一个可见行。
-func (o *Online) drawOnlineRow(geom onlineGeometry, row int, dim bool, set map[string]bool) string {
+// drawMediaRow 绘制列中的一个可见行。
+func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim bool, set map[string]bool) string {
 	col := geom.col
 	idx := col.offset + row
 	if idx < 0 || idx >= len(col.entries) {
 		return ""
 	}
-	line, style := o.entryLine(col.entries[idx], idx == col.cursor, set)
+	line, style := o.entryLine(col.entries[idx], idx == col.cursor, set, geom.namePad)
 	return drawColumnCell(geom.x, geom.width, row+3, line, style, idx == col.cursor, dim)
 }

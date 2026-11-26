@@ -286,7 +286,7 @@ func (p *PlayerPage) displayEmptyState() {
 	fmt.Printf("\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 
 	msg := "PlayList is empty"
-	msg2 := "Add songs from the Library tab"
+	msg2 := "Add songs from the Media tab"
 	msgX := (w - runewidth.StringWidth(msg)) / 2
 	msg2X := (w - runewidth.StringWidth(msg2)) / 2
 	centerRow := h / 2
@@ -730,6 +730,13 @@ func (p *PlayerPage) playSongFromHistory(songPath string, switchToPlayer bool) e
 		return nil
 	}
 
+	if !fileExists(songPath) {
+		if song, ok := p.app.onlineSongFor(songPath); ok {
+			p.app.streamOnlineSong(songPath, song, switchToPlayer, true, false, true)
+			return nil
+		}
+	}
+
 	p.app.stopCurrentPlayback()
 	p.app.invalidatePendingNext()
 
@@ -738,74 +745,7 @@ func (p *PlayerPage) playSongFromHistory(songPath string, switchToPlayer bool) e
 		p.app.MarkFileAsCorrupted(songPath)
 		return fmt.Errorf("Failed to decode audio: %v\n\n解码音频失败: %v", err, err)
 	}
-
-	if p.app.sampleRate != format.SampleRate {
-		if err := speaker.ReInit(format.SampleRate, format.SampleRate.N(time.Second/30)); err != nil {
-			streamer.Close()
-			return fmt.Errorf("Failed to reinit speaker: %v\n\n重新初始化扬声器失败: %v", err, err)
-		}
-		p.app.sampleRate = format.SampleRate
-	}
-
-	audioStream := streamer
-
-	player, err := newAudioPlayer(audioStream, format, p.app.volume, p.app.playbackRate, songPath, p.app.playMode == 0)
-	if err != nil {
-		streamer.Close()
-		return fmt.Errorf("Failed to create player: %v\n\n创建播放器失败: %v", err, err)
-	}
-
-	if player.queue != nil {
-		p.app.armQueueExhaust(player.queue)
-	}
-
-	speaker.Lock()
-	p.app.player = player
-	speaker.Unlock()
-
-	speaker.Play(p.app.player.volume)
-
-	p.app.setCurrentSong(songPath)
-
-	if p.app.mprisServer != nil {
-		p.app.mprisServer.StopService()
-	}
-	mprisServer, err := NewMPRISServer(p.app, player, songPath)
-	if err == nil {
-		if err := mprisServer.Start(); err == nil {
-			mprisServer.StartUpdateLoop()
-			mprisServer.UpdatePlaybackStatus(true)
-			mprisServer.UpdateMetadata()
-		}
-	}
-	speaker.Lock()
-	p.app.mprisServer = mprisServer
-	speaker.Unlock()
-
-	// Reset cover image position and dimensions
-	// 重置封面图片位置和尺寸
-	p.imageTop = 0
-	p.imageHeight = 0
-	p.imageRightEdge = 0
-
-	if switchToPlayer {
-		p.UpdateSong(songPath)
-		fmt.Print("\x1b[2J\x1b[3J\x1b[H")
-		p.app.currentPageIndex = 0
-		p.View()
-	} else {
-		// When not switching to player page, just update the song path without rendering
-		// 当不切换到播放器页面时，只更新歌曲路径而不渲染
-		p.UpdateSong(songPath)
-	}
-
-	if len(p.app.Playlist) > 1 {
-		title, artist, _ := getSongMetadata(songPath)
-		coverPath := saveCoverArt(songPath)
-		p.app.sendNotification(artist, title, coverPath)
-	}
-
-	return nil
+	return p.app.playDecodedSong(songPath, streamer, format, switchToPlayer, true, false, true)
 }
 
 // playNextInRandomMode handles the logic for "next" in random mode by using play history.
@@ -878,6 +818,11 @@ func newAudioPlayer(streamer beep.StreamSeekCloser, format beep.Format, volumeLe
 // If no folder image is found, it uses the default cover image.
 // It returns the path to the temporary file.
 func saveCoverArt(audioPath string) string {
+	if onlineCoverFileFor != nil {
+		if coverPath := onlineCoverFileFor(audioPath); coverPath != "" {
+			return coverPath
+		}
+	}
 	coverImg := getCoverFromAudioFile(audioPath)
 
 	if coverImg == nil && GlobalConfig != nil && GlobalConfig.App.EnableFolderCovers {
@@ -1327,6 +1272,12 @@ type songMeta struct {
 func getSongMetadata(flacPath string) (title, artist, album string) {
 	if m, ok := songMetaCache[flacPath]; ok {
 		return m.title, m.artist, m.album
+	}
+	if onlineMetaFor != nil {
+		if song, ok := onlineMetaFor(flacPath); ok {
+			songMetaCache[flacPath] = songMeta{song.Name, song.Artists, song.Album}
+			return song.Name, song.Artists, song.Album
+		}
 	}
 	title, artist, album = readSongMetadata(flacPath)
 	songMetaCache[flacPath] = songMeta{title, artist, album}

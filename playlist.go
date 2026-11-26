@@ -354,12 +354,8 @@ func (p *PlayList) removeCurrentSong() {
 	p.app.removeFromPlayHistory(songPath)
 
 	for _, page := range p.app.pages {
-		if libPage, ok := page.(*Library); ok {
-			delete(libPage.selected, songPath)
-			libPage.dirSelectionCache = make(map[string]bool)
-			if libPage.searchQuery != "" {
-				libPage.filterSongs()
-			}
+		if mediaPage, ok := page.(*Media); ok {
+			mediaPage.dirSelectionCache = nil
 			break
 		}
 	}
@@ -449,7 +445,7 @@ func (p *PlayList) View() {
 		if p.searchQuery != "" {
 			msg = "No songs match your search"
 		}
-		msg2 := "Add songs from the Library tab"
+		msg2 := "Add songs from the Media tab"
 		msgX := (w - len(msg)) / 2
 		msg2X := (w - len(msg2)) / 2
 		centerRow := h / 2

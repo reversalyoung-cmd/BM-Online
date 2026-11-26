@@ -102,14 +102,13 @@ type App struct {
 	pages            []Page
 	currentPageIndex int
 
-	// ncmClient talks to NetEase Cloud Music, onlineCache holds its downloads
-	// and onlinePage is the page that drives both.
+	// ncmClient talks to NetEase Cloud Music, onlineIndex holds the catalog
+	// and mediaPage is the page that drives both.
 	//
-	// ncmClient 对接网易云音乐，onlineCache 保存其下载内容，onlinePage 是驱动两者的页面。
+	// ncmClient 对接网易云音乐，onlineIndex 保存曲库索引，mediaPage 是驱动两者的页面。
 	ncmClient      *ncm.Client
-	onlineCache    *onlineCache
 	onlineIndex    *onlineIndex
-	onlinePage     *Online
+	mediaPage      *Media
 	onlinePending  map[string]bool
 	onlineAttempts map[string]int
 
@@ -219,7 +218,7 @@ type Page interface {
 func (a *App) switchToPage(index int) {
 	if index >= 0 && index < len(a.pages) && index != a.currentPageIndex {
 		a.currentPageIndex = index
-		if GlobalConfig.App.DefaultPage == 4 {
+		if GlobalConfig.App.DefaultPage == 3 {
 			if err := SavePage(index); err != nil {
 				l.Warnf("failed to save page: %v\n\n警告: 保存页面失败: %v", err, err)
 			}
@@ -312,18 +311,6 @@ func (a *App) PlaylistLen() int {
 	return int(a.playlistLen.Load())
 }
 
-// libraryPage returns the library page wherever it sits in the page list.
-//
-// libraryPage 返回媒体库页面，无论它在页面列表中的哪个位置。
-func (a *App) libraryPage() (*Library, bool) {
-	for _, page := range a.pages {
-		if library, ok := page.(*Library); ok {
-			return library, true
-		}
-	}
-	return nil, false
-}
-
 // refreshCurrentView redraws the current page after background data changed,
 // unless an overlay owns the screen.
 //
@@ -336,14 +323,14 @@ func (a *App) refreshCurrentView() {
 }
 
 // libraryPollDelay returns the delay until the next library auto-refresh
-// pass: the foreground interval on the library page and the background
+// pass: the foreground interval on the media page and the background
 // interval elsewhere. A non-positive interval disables the pass.
 //
 // libraryPollDelay 返回距下一次媒体库自动刷新的等待时间：媒体库页面用前台间隔，
 // 其他页面用后台间隔。间隔取非正数时禁用该刷新。
 func (a *App) libraryPollDelay() time.Duration {
 	ms := GlobalConfig.App.LibraryRefreshBgMs
-	if _, ok := a.pages[a.currentPageIndex].(*Library); ok {
+	if _, ok := a.pages[a.currentPageIndex].(*Media); ok {
 		ms = GlobalConfig.App.LibraryRefreshMs
 	}
 	if ms <= 0 {
@@ -370,21 +357,16 @@ func (a *App) resetPollTimer() {
 	}
 }
 
-// pollLibrary runs one auto-refresh pass: it drops playlist and history
-// entries whose files vanished, re-reads the visible library listings and
-// schedules a background rebuild of the search cache.
+// pollMedia runs one auto-refresh pass: it drops playlist and history entries
+// whose files vanished, re-reads the visible local listings of the media tree
+// and invalidates the media search corpus.
 //
-// pollLibrary 执行一次自动刷新：清除文件已消失的播放列表和播放历史条目，
-// 重读媒体库可见列表，并调度搜索缓存的后台重建。
-func (a *App) pollLibrary() {
+// pollMedia 执行一次自动刷新：清除文件已消失的播放列表和播放历史条目，
+// 重读媒体库树中可见的本地列表，并使媒体库搜索语料失效。
+func (a *App) pollMedia() {
 	changed := a.cleanupMissingPlaylistEntries()
-	if library, ok := a.pages[a.currentPageIndex].(*Library); ok {
-		if library.refreshBrowsing() {
-			changed = true
-		}
-	}
-	if library, ok := a.libraryPage(); ok {
-		library.scheduleGlobalCacheRefresh()
+	if a.mediaPage != nil && a.mediaPage.refreshLocalLevels() {
+		changed = true
 	}
 	if changed {
 		a.refreshCurrentView()
@@ -508,13 +490,12 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 		if switchToPlayer {
 			a.switchToPage(0) // PlayerPage
 		}
-		a.ensureOnlineUpgrade(songPath)
 		return nil
 	}
 
 	if !fileExists(songPath) {
 		if song, ok := a.onlineSongFor(songPath); ok {
-			a.playOnlineWhenReady(songPath, song, switchToPlayer, forceRender)
+			a.streamOnlineSong(songPath, song, switchToPlayer, forceRender, true, false)
 			return nil
 		}
 	}
@@ -529,7 +510,18 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 		a.MarkFileAsCorrupted(songPath)
 		return fmt.Errorf("Failed to decode audio: %v\n\n解码音频失败: %v", err, err)
 	}
+	return a.playDecodedSong(songPath, streamer, format, switchToPlayer, forceRender, true, false)
+}
 
+// playDecodedSong installs an already decoded song as the current playback: it
+// rebuilds the playback chain, restarts the MPRIS service and repaints the
+// player page. recordHistory controls the play history entry and notify sends
+// the song change notification.
+//
+// playDecodedSong 把已解码的歌曲安装为当前播放：重建播放链、重启 MPRIS 服务
+// 并重绘播放器页面。recordHistory 控制是否写入播放历史，notify 控制是否发送
+// 歌曲变更通知。
+func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, format beep.Format, switchToPlayer, forceRender, recordHistory, notify bool) error {
 	var playerPage *PlayerPage
 	if page, ok := a.pages[0].(*PlayerPage); ok {
 		playerPage = page
@@ -557,12 +549,14 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 
 	speaker.Lock()
 	a.player = player
-	a.currentSongPath = songPath
 	speaker.Unlock()
 
 	speaker.Play(a.player.volume)
 
-	a.addToPlayHistory(songPath)
+	a.setCurrentSong(songPath)
+	if recordHistory {
+		a.addToPlayHistory(songPath)
+	}
 
 	if a.mprisServer != nil {
 		a.mprisServer.StopService()
@@ -579,28 +573,40 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 	a.mprisServer = mprisServer
 	speaker.Unlock()
 
+	if playerPage != nil {
+		playerPage.imageTop = 0
+		playerPage.imageHeight = 0
+		playerPage.imageRightEdge = 0
+	}
 	if switchToPlayer {
 		a.currentPageIndex = 0 // Directly set the page index
-		playerPage.UpdateSong(songPath)
+		if playerPage != nil {
+			playerPage.UpdateSong(songPath)
+		}
 
 		if forceRender {
 			// This is for song changes during runtime.
 			// Clear the screen and redraw the page.
 			a.beginFrame()
 			fmt.Print("\x1b[2J\x1b[3J\x1b[H")
-			playerPage.Init()
-			playerPage.View()
+			if playerPage != nil {
+				playerPage.Init()
+				playerPage.View()
+			}
 			a.endFrame()
 		}
 		// If forceRender is false (autostart), do nothing more.
 		// The initial render is handled by app.Run().
-	} else {
+	} else if playerPage != nil {
 		// When not switching to player page, just update the song path without rendering
 		playerPage.UpdateSong(songPath)
 	}
 
-	a.ensureOnlineUpgrade(songPath)
-	a.prefetchOnlinePath(songPath)
+	if notify && len(a.Playlist) > 1 {
+		title, artist, _ := getSongMetadata(songPath)
+		coverPath := saveCoverArt(songPath)
+		a.sendNotification(artist, title, coverPath)
+	}
 	return nil
 }
 
@@ -1053,7 +1059,7 @@ func (a *App) Run() error {
 
 		case <-a.pollTimer.C:
 			a.beginFrame()
-			a.pollLibrary()
+			a.pollMedia()
 			a.redrawOverlay()
 			a.endFrame()
 			a.resetPollTimer()
@@ -1074,8 +1080,8 @@ func (a *App) Run() error {
 //
 // isActivelySearching 检查用户当前是否正在输入搜索提示。
 func isActivelySearching(page Page) bool {
-	if lib, ok := page.(*Library); ok {
-		return lib.isSearching
+	if media, ok := page.(*Media); ok {
+		return media.searching
 	}
 	if pl, ok := page.(*PlayList); ok {
 		return pl.isSearching
@@ -1091,11 +1097,9 @@ func isActivelySearching(page Page) bool {
 // 返回值表示页面是否还有可后退的空间；为 false 时转而执行退出流程。
 func tryPageBack(page Page) bool {
 	switch p := page.(type) {
-	case *Library:
-		return p.escapeBack()
 	case *PlayList:
 		return p.escapeBack()
-	case *Online:
+	case *Media:
 		return p.escapeBack()
 	}
 	return false
@@ -1372,12 +1376,15 @@ func runApplication(dirPath string, songPath string) error {
 	app.forcedTextMode = inMultiplexer
 	app.diffRender = inMultiplexer
 
-	if GlobalConfig.App.DefaultPage == 4 {
+	if GlobalConfig.App.DefaultPage == 3 {
 		savedPage, err := LoadPage()
 		if err != nil {
 			l.Warnf("Could not load saved page: %v\n\n无法加载已保存的页面: %v", err, err)
 			app.currentPageIndex = 0
 		} else {
+			if savedPage >= 3 {
+				savedPage = 2
+			}
 			app.currentPageIndex = savedPage
 		}
 	} else {
@@ -1415,14 +1422,14 @@ func runApplication(dirPath string, songPath string) error {
 	playerPage := NewPlayerPage(app, "", cellW, cellH, initialLayout)
 	playListPage := NewPlayList(app)
 	app.ncmClient = ncm.NewClient()
-	app.onlineCache = newOnlineCache(GlobalConfig.Online.CacheSize)
 	app.onlineIndex = newOnlineIndex()
 	app.onlinePending = make(map[string]bool)
 	app.onlineAttempts = make(map[string]int)
-	onlinePage := NewOnline(app)
-	app.onlinePage = onlinePage
-	libraryPage := NewLibraryWithPath(app, dirPath)
-	app.pages = []Page{playerPage, playListPage, onlinePage, libraryPage}
+	mediaPage := NewMedia(app)
+	app.mediaPage = mediaPage
+	app.pages = []Page{playerPage, playListPage, mediaPage}
+	app.installOnlinePathHooks()
+	app.migrateLegacyOnlinePaths()
 	go app.cacheDailyCovers()
 
 	if app.currentPageIndex < 0 || app.currentPageIndex >= len(app.pages) {
@@ -1441,7 +1448,9 @@ func runApplication(dirPath string, songPath string) error {
 
 		var songToPlay string
 		if currentSong != "" {
-			songToPlay = currentSong
+			if got, ok := app.resolveLegacyCachePath(currentSong); ok {
+				songToPlay = got
+			}
 		} else if len(app.playHistory) > 0 {
 			songToPlay = app.playHistory[len(app.playHistory)-1]
 		}
@@ -1466,12 +1475,15 @@ func runApplication(dirPath string, songPath string) error {
 	return app.Run()
 }
 
-// MarkFileAsCorrupted marks a file as corrupted.
+// MarkFileAsCorrupted marks a file as corrupted. Online placeholder paths
+// count their failed stream attempts instead; after two failures the advance
+// stops retrying the path.
 //
-// MarkFileAsCorrupted 标记一个文件为已损坏。
+// MarkFileAsCorrupted 标记文件为已损坏。在线占位路径改为累计串流失败次数；
+// 连续两次失败后推进流程不再重试该路径。
 func (a *App) MarkFileAsCorrupted(filePath string) {
 	if _, ok := a.onlineSongFor(filePath); ok {
-		a.dropIncompleteOnline(filePath)
+		a.markOnlineFailure(filePath)
 		return
 	}
 	a.corruptedFiles[filePath] = true

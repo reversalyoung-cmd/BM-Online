@@ -50,7 +50,7 @@ func resolveNameDisplayMode(mode int) int {
 func initialNameDisplayMode(library bool) int {
 	configured := GlobalConfig.App.DefaultNameDisplayPlaylist
 	if library {
-		configured = GlobalConfig.App.DefaultNameDisplayLibrary
+		configured = GlobalConfig.App.DefaultNameDisplayMedia
 	}
 	if configured == nameDisplayMemory {
 		saved, err := LoadNameDisplay(library)
@@ -156,29 +156,4 @@ func displaySongName(name string, mode int, pad int) string {
 		first += strings.Repeat(" ", pad-runewidth.StringWidth(first))
 	}
 	return first + " - " + second
-}
-
-// entryNames returns the file names of a listing; directories never take
-// part in the song name display.
-//
-// entryNames 返回列表中的文件名；目录不参与歌曲名显示。
-func entryNames(entries []LibraryEntry) []string {
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.isDir {
-			names = append(names, entry.entry.Name())
-		}
-	}
-	return names
-}
-
-// itemBaseNames returns the base names of search result paths.
-//
-// itemBaseNames 返回搜索结果路径的基础名。
-func itemBaseNames(items []string) []string {
-	names := make([]string, 0, len(items))
-	for _, item := range items {
-		names = append(names, filepath.Base(item))
-	}
-	return names
 }

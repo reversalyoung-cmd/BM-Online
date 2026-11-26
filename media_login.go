@@ -10,7 +10,7 @@ import (
 // startLogin requests a QR code and switches to the login view.
 //
 // startLogin 获取二维码并切换到登录视图。
-func (o *Online) startLogin() {
+func (o *Media) startLogin() {
 	o.view = onlineViewQR
 	o.qrKey = ""
 	o.qrCells = nil
@@ -46,14 +46,20 @@ func (o *Online) startLogin() {
 // qrExpires returns the expiry moment of the current QR code.
 //
 // qrExpires 返回当前二维码的过期时刻。
-func (o *Online) qrExpires() time.Time {
+func (o *Media) qrExpires() time.Time {
 	return o.qrPolled.Add(3 * time.Minute)
 }
 
-// Tick drives the QR login polling.
+// Tick drives the QR login polling and the footer display timers.
 //
-// Tick 驱动二维码登录轮询。
-func (o *Online) Tick() {
+// Tick 驱动二维码登录轮询与页脚显示计时器。
+func (o *Media) Tick() {
+	if o.sortDisplayTimer > 0 {
+		o.sortDisplayTimer--
+	}
+	if o.nameDisplayTimer > 0 {
+		o.nameDisplayTimer--
+	}
 	if o.view != onlineViewQR || o.qrKey == "" || o.qrPolling {
 		return
 	}
@@ -61,7 +67,7 @@ func (o *Online) Tick() {
 		return
 	}
 	if time.Now().After(o.qrExpires()) {
-		o.qrMessage = "二维码已过期，按 esc 返回"
+		o.qrMessage = "二维码已过期，请返回重试"
 		o.qrKey = ""
 		o.redraw()
 		return
@@ -81,7 +87,7 @@ func (o *Online) Tick() {
 // applyQRCode updates the login view from a poll result.
 //
 // applyQRCode 根据轮询结果更新登录视图。
-func (o *Online) applyQRCode(code int, err error) {
+func (o *Media) applyQRCode(code int, err error) {
 	if o.view != onlineViewQR {
 		return
 	}
@@ -99,7 +105,7 @@ func (o *Online) applyQRCode(code int, err error) {
 		o.finishLogin()
 		return
 	case 800:
-		o.qrMessage = "二维码已过期，按 esc 返回"
+		o.qrMessage = "二维码已过期，请返回重试"
 		o.qrKey = ""
 	default:
 		o.qrMessage = fmt.Sprintf("登录状态码 %d", code)
@@ -111,7 +117,7 @@ func (o *Online) applyQRCode(code int, err error) {
 // playlist list.
 //
 // finishLogin 保存 cookie，返回树并加载账号歌单列表。
-func (o *Online) finishLogin() {
+func (o *Media) finishLogin() {
 	if err := o.client.Save(); err != nil {
 		l.Warnf("failed to save netease cookies: %v\n\n警告: 保存网易云 cookie 失败: %v", err, err)
 	}
@@ -126,7 +132,7 @@ func (o *Online) finishLogin() {
 // browsable.
 //
 // logout 清除登录状态并重建根层。已缓存的歌单仍可浏览。
-func (o *Online) logout() {
+func (o *Media) logout() {
 	if err := o.client.Logout(); err != nil {
 		o.setStatus("退出登录失败：" + err.Error())
 		return
