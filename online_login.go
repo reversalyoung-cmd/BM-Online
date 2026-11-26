@@ -1,0 +1,137 @@
+package main
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/skip2/go-qrcode"
+)
+
+// startLogin requests a QR code and switches to the login view.
+//
+// startLogin 获取二维码并切换到登录视图。
+func (o *Online) startLogin() {
+	o.view = onlineViewQR
+	o.qrKey = ""
+	o.qrCells = nil
+	o.qrMessage = "正在获取二维码..."
+	o.qrPolled = time.Now()
+	o.redraw()
+	go func() {
+		key, err := o.client.LoginQRKey()
+		o.app.actionQueue <- func() {
+			if o.view != onlineViewQR {
+				return
+			}
+			if err != nil {
+				o.qrMessage = "获取二维码失败：" + err.Error()
+				o.redraw()
+				return
+			}
+			qr, qrErr := qrcode.New(o.client.LoginQRURL(key), qrcode.Low)
+			if qrErr != nil {
+				o.qrMessage = "生成二维码失败：" + qrErr.Error()
+				o.redraw()
+				return
+			}
+			o.qrKey = key
+			o.qrCells = qr.Bitmap()
+			o.qrMessage = "请用网易云音乐 App 扫码"
+			o.qrPolled = time.Now()
+			o.redraw()
+		}
+	}()
+}
+
+// qrExpires returns the expiry moment of the current QR code.
+//
+// qrExpires 返回当前二维码的过期时刻。
+func (o *Online) qrExpires() time.Time {
+	return o.qrPolled.Add(3 * time.Minute)
+}
+
+// Tick drives the QR login polling.
+//
+// Tick 驱动二维码登录轮询。
+func (o *Online) Tick() {
+	if o.view != onlineViewQR || o.qrKey == "" || o.qrPolling {
+		return
+	}
+	if time.Since(o.qrPolled) < qrPollIntervalMs*time.Millisecond {
+		return
+	}
+	if time.Now().After(o.qrExpires()) {
+		o.qrMessage = "二维码已过期，按 esc 返回"
+		o.qrKey = ""
+		o.redraw()
+		return
+	}
+	o.qrPolling = true
+	o.qrPolled = time.Now()
+	key := o.qrKey
+	go func() {
+		code, err := o.client.LoginQRCheck(key)
+		o.app.actionQueue <- func() {
+			o.qrPolling = false
+			o.applyQRCode(code, err)
+		}
+	}()
+}
+
+// applyQRCode updates the login view from a poll result.
+//
+// applyQRCode 根据轮询结果更新登录视图。
+func (o *Online) applyQRCode(code int, err error) {
+	if o.view != onlineViewQR {
+		return
+	}
+	if err != nil {
+		o.qrMessage = "查询登录状态失败：" + err.Error()
+		o.redraw()
+		return
+	}
+	switch code {
+	case 801:
+		o.qrMessage = "等待扫描"
+	case 802:
+		o.qrMessage = "已扫描，请在手机上确认"
+	case 803:
+		o.finishLogin()
+		return
+	case 800:
+		o.qrMessage = "二维码已过期，按 esc 返回"
+		o.qrKey = ""
+	default:
+		o.qrMessage = fmt.Sprintf("登录状态码 %d", code)
+	}
+	o.redraw()
+}
+
+// finishLogin persists the cookies, returns to the tree and loads the account
+// playlist list.
+//
+// finishLogin 保存 cookie，返回树并加载账号歌单列表。
+func (o *Online) finishLogin() {
+	if err := o.client.Save(); err != nil {
+		l.Warnf("failed to save netease cookies: %v\n\n警告: 保存网易云 cookie 失败: %v", err, err)
+	}
+	o.view = onlineViewTree
+	o.qrKey = ""
+	o.qrCells = nil
+	o.setStatus("登录成功")
+	o.refreshUser()
+}
+
+// logout clears the login session and rebuilds the root. Cached playlists stay
+// browsable.
+//
+// logout 清除登录状态并重建根层。已缓存的歌单仍可浏览。
+func (o *Online) logout() {
+	if err := o.client.Logout(); err != nil {
+		o.setStatus("退出登录失败：" + err.Error())
+		return
+	}
+	o.index.ResetFailed()
+	o.setStatus("已退出登录")
+	o.rebuildRoot()
+}

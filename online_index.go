@@ -1,0 +1,603 @@
+package main
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"bm-online/ncm"
+)
+
+// Index text files live in <cache>/index and use tab separated lines. Line
+// parsing is a plain split, so a whole account loads in milliseconds.
+//
+// 索引文本文件位于 <cache>/index，使用制表符分隔的行。解析只做切分，
+// 整个账号的数据在几毫秒内加载完成。
+const (
+	indexUserFile   = "user.txt"
+	indexDailyFile  = "daily.txt"
+	dailyPlaylistID = int64(-1)
+)
+
+// idxTrack is one song of a playlist as stored in the index.
+//
+// idxTrack 是索引中歌单的一首歌。
+type idxTrack struct {
+	id      int64
+	artists string
+	title   string
+	album   string
+	cover   string
+	path    string
+}
+
+// display returns the row text of a track.
+//
+// display 返回曲目的行文本。
+func (t idxTrack) display() string {
+	if t.artists == "" {
+		return t.title
+	}
+	return t.artists + " - " + t.title
+}
+
+// songItem converts the stored track into an API song record.
+//
+// songItem 把存储的曲目转成接口歌曲记录。
+func (t idxTrack) songItem() ncm.SongItem {
+	return ncm.SongItem{
+		ID:       t.id,
+		Name:     t.title,
+		Artists:  t.artists,
+		Album:    t.album,
+		CoverURL: t.cover,
+	}
+}
+
+// idxPlaylist is one playlist folder of the tree.
+//
+// idxPlaylist 是树中的一个歌单文件夹。
+type idxPlaylist struct {
+	id     int64
+	name   string
+	count  int
+	tracks []idxTrack
+	loaded bool
+	stale  bool
+}
+
+// snapshot returns a copy whose track slice shares the backing array.
+//
+// snapshot 返回副本，其曲目切片与原数组共享存储。
+func (p idxPlaylist) snapshot() idxPlaylist {
+	return p
+}
+
+// onlineIndex keeps the account structure and song names in memory, backed by
+// flat text files for the next start.
+//
+// onlineIndex 在内存中保存账号结构与歌曲名，并用纯文本文件供下次启动读取。
+type onlineIndex struct {
+	mu sync.Mutex
+
+	dir        string
+	userName   string
+	userID     int64
+	playlists  []idxPlaylist
+	byID       map[int64]int
+	standalone map[int64]*idxPlaylist
+
+	pathSongs map[string]idxTrack
+	fetching  map[int64][]func(idxPlaylist, error)
+	failed    map[int64]bool
+}
+
+// onlineCacheDir returns the directory that holds the downloaded songs.
+//
+// onlineCacheDir 返回存放已下载歌曲的目录。
+func onlineCacheDir() string {
+	return filepath.Join(userCacheDir(), "BM-online", "online")
+}
+
+// newOnlineIndex opens the index directory and loads every stored file.
+//
+// newOnlineIndex 打开索引目录并加载全部已存文件。
+func newOnlineIndex() *onlineIndex {
+	ix := &onlineIndex{
+		dir:        filepath.Join(userCacheDir(), "BM-online", "index"),
+		byID:       make(map[int64]int),
+		standalone: make(map[int64]*idxPlaylist),
+		pathSongs:  make(map[string]idxTrack),
+		fetching:   make(map[int64][]func(idxPlaylist, error)),
+		failed:     make(map[int64]bool),
+	}
+	os.MkdirAll(ix.dir, 0755)
+	ix.loadAll()
+	return ix
+}
+
+// dedupeTrackPaths gives colliding display names a song id suffix so every
+// track keeps its own file name. The result is deterministic per file, so a
+// reload produces the same paths.
+//
+// dedupeTrackPaths 给重名的曲目加上歌曲 id 后缀，让每首歌有自己的文件名。
+// 结果按文件确定，重新加载得到相同的路径。
+func dedupeTrackPaths(tracks []idxTrack) {
+	seen := make(map[string]bool, len(tracks))
+	for i := range tracks {
+		path := tracks[i].path
+		if path == "" {
+			continue
+		}
+		if !seen[path] {
+			seen[path] = true
+			continue
+		}
+		ext := filepath.Ext(path)
+		tracks[i].path = strings.TrimSuffix(path, ext) + " [" + strconv.FormatInt(tracks[i].id, 10) + "]" + ext
+		seen[tracks[i].path] = true
+	}
+}
+
+// sanitizeField keeps one value on a single tab separated line.
+//
+// sanitizeField 保证一个字段不破坏制表符分隔的单行结构。
+func sanitizeField(value string) string {
+	value = strings.ReplaceAll(value, "\t", " ")
+	value = strings.ReplaceAll(value, "\n", " ")
+	value = strings.ReplaceAll(value, "\r", " ")
+	return value
+}
+
+// placeholderPath computes the future prebuffer file name of a track.
+//
+// placeholderPath 计算曲目未来的垫播文件名。
+func placeholderPath(track idxTrack) string {
+	name := ncm.BuildOutputName(GlobalConfig.Online.NameFormat, track.songItem())
+	if name == "" {
+		name = sanitizeIndexName(track.title)
+	}
+	return filepath.Join(onlineCacheDir(), "low", name+".mp3")
+}
+
+// sanitizeIndexName strips characters that are invalid in file names.
+//
+// sanitizeIndexName 删除文件名中不允许出现的字符。
+func sanitizeIndexName(name string) string {
+	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
+	return strings.TrimSpace(replacer.Replace(name))
+}
+
+// splitLine splits one tab separated line.
+//
+// splitLine 切分一行制表符分隔的数据。
+func splitLine(line string) []string {
+	return strings.Split(line, "\t")
+}
+
+// loadAll reads the user file and every playlist file into memory.
+//
+// loadAll 把用户文件与全部歌单文件读进内存。
+func (ix *onlineIndex) loadAll() {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+
+	if data, err := os.ReadFile(filepath.Join(ix.dir, indexUserFile)); err == nil {
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if len(lines) > 0 {
+			head := splitLine(lines[0])
+			if len(head) >= 2 {
+				ix.userName = head[0]
+				ix.userID, _ = strconv.ParseInt(head[1], 10, 64)
+			}
+			for _, line := range lines[1:] {
+				fields := splitLine(line)
+				if len(fields) < 3 {
+					continue
+				}
+				id, _ := strconv.ParseInt(fields[0], 10, 64)
+				count, _ := strconv.ParseInt(fields[2], 10, 64)
+				ix.byID[id] = len(ix.playlists)
+				ix.playlists = append(ix.playlists, idxPlaylist{id: id, name: fields[1], count: int(count)})
+			}
+		}
+	}
+
+	entries, err := os.ReadDir(ix.dir)
+	if err != nil {
+		return
+	}
+	files := make(map[int64]*idxPlaylist)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		var id int64
+		switch {
+		case strings.HasPrefix(name, "p_") && strings.HasSuffix(name, ".txt"):
+			parsed, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(name, "p_"), ".txt"), 10, 64)
+			if err != nil {
+				continue
+			}
+			id = parsed
+		case name == indexDailyFile:
+			id = dailyPlaylistID
+		default:
+			continue
+		}
+		if pl := ix.parseTracksFile(name, id); pl != nil {
+			if id == dailyPlaylistID || id == int64(GlobalConfig.Online.RadarPlaylistID) {
+				if stat, err := os.Stat(filepath.Join(ix.dir, name)); err == nil && time.Since(stat.ModTime()) > dailyStaleAfter {
+					pl.stale = true
+				}
+			}
+			files[id] = pl
+		}
+	}
+
+	for i := range ix.playlists {
+		if pl, ok := files[ix.playlists[i].id]; ok {
+			ix.playlists[i].tracks = pl.tracks
+			ix.playlists[i].loaded = true
+			ix.playlists[i].stale = pl.stale
+			if ix.playlists[i].count == 0 {
+				ix.playlists[i].count = len(pl.tracks)
+			}
+			delete(files, ix.playlists[i].id)
+		}
+	}
+	maps.Copy(ix.standalone, files)
+}
+
+// parseTracksFile parses one playlist file and registers its paths.
+//
+// parseTracksFile 解析一个歌单文件并登记其路径。
+func (ix *onlineIndex) parseTracksFile(fileName string, id int64) *idxPlaylist {
+	data, err := os.ReadFile(filepath.Join(ix.dir, fileName))
+	if err != nil {
+		return nil
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) == 0 {
+		return nil
+	}
+	head := splitLine(lines[0])
+	pl := &idxPlaylist{id: id, loaded: true}
+	if len(head) >= 1 {
+		pl.name = head[0]
+	}
+	if len(head) >= 2 {
+		parsed, _ := strconv.ParseInt(head[1], 10, 64)
+		pl.count = int(parsed)
+	}
+	for _, line := range lines[1:] {
+		fields := splitLine(line)
+		if len(fields) < 3 {
+			continue
+		}
+		track := idxTrack{}
+		track.id, _ = strconv.ParseInt(fields[0], 10, 64)
+		track.artists = fields[1]
+		track.title = fields[2]
+		track.path = placeholderPath(track)
+		if len(fields) >= 4 {
+			track.album = fields[3]
+		}
+		if len(fields) >= 5 {
+			track.cover = fields[4]
+		}
+		pl.tracks = append(pl.tracks, track)
+	}
+	dedupeTrackPaths(pl.tracks)
+	for _, track := range pl.tracks {
+		ix.pathSongs[track.path] = track
+	}
+	if pl.name == "" {
+		if id == dailyPlaylistID {
+			pl.name = "每日推荐"
+		} else {
+			pl.name = "私人雷达"
+		}
+	}
+	return pl
+}
+
+// saveUser writes the account file with the playlist folder list.
+//
+// saveUser 写入带歌单文件夹列表的账号文件。
+func (ix *onlineIndex) saveUser() {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\t%d\n", sanitizeField(ix.userName), ix.userID)
+	for _, pl := range ix.playlists {
+		fmt.Fprintf(&b, "%d\t%s\t%d\n", pl.id, sanitizeField(pl.name), pl.count)
+	}
+	os.WriteFile(filepath.Join(ix.dir, indexUserFile), []byte(b.String()), 0644)
+}
+
+// saveTracks writes one playlist file.
+//
+// saveTracks 写入一个歌单文件。
+func (ix *onlineIndex) saveTracks(fileName string, pl *idxPlaylist) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\t%d\n", sanitizeField(pl.name), pl.count)
+	for _, track := range pl.tracks {
+		fmt.Fprintf(&b, "%d\t%s\t%s\t%s\t%s\n", track.id,
+			sanitizeField(track.artists), sanitizeField(track.title),
+			sanitizeField(track.album), sanitizeField(track.cover))
+	}
+	os.WriteFile(filepath.Join(ix.dir, fileName), []byte(b.String()), 0644)
+}
+
+// tracksFileName returns the text file of a playlist.
+//
+// tracksFileName 返回一个歌单的文本文件。
+func tracksFileName(id int64) string {
+	if id == dailyPlaylistID {
+		return indexDailyFile
+	}
+	return "p_" + strconv.FormatInt(id, 10) + ".txt"
+}
+
+// User returns the account name for the tree header.
+//
+// User 返回树顶部显示的账号名。
+func (ix *onlineIndex) User() string {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	return ix.userName
+}
+
+// SongForPath resolves a placeholder path back to its track. Only paths that
+// were written by a playlist load resolve, so a library file with the same
+// name never matches.
+//
+// SongForPath 把占位路径解析回曲目。只有歌单加载时写入的路径才匹配，
+// 同名的媒体库文件不会命中。
+func (ix *onlineIndex) SongForPath(path string) (ncm.SongItem, bool) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	track, ok := ix.pathSongs[path]
+	if !ok {
+		return ncm.SongItem{}, false
+	}
+	return track.songItem(), true
+}
+
+// locateLocked returns the playlist record for an id. The caller holds the lock.
+//
+// locateLocked 返回 id 对应的歌单记录。调用方持有锁。
+func (ix *onlineIndex) locateLocked(id int64) *idxPlaylist {
+	if pos, ok := ix.byID[id]; ok && pos >= 0 && pos < len(ix.playlists) && ix.playlists[pos].id == id {
+		return &ix.playlists[pos]
+	}
+	if pl, ok := ix.standalone[id]; ok {
+		return pl
+	}
+	return nil
+}
+
+// Playlist returns a snapshot of one playlist folder, or nil when unknown.
+//
+// Playlist 返回一个歌单文件夹的快照，未知时返回 nil。
+func (ix *onlineIndex) Playlist(id int64) *idxPlaylist {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if pl := ix.locateLocked(id); pl != nil {
+		snap := pl.snapshot()
+		return &snap
+	}
+	return nil
+}
+
+// CoverPath returns the cached cover image of a song when it exists.
+//
+// CoverPath 返回歌曲已缓存的封面图片路径。
+func (ix *onlineIndex) CoverPath(id int64) (string, bool) {
+	for _, ext := range []string{".jpg", ".png"} {
+		path := filepath.Join(ix.dir, indexCoverDir, strconv.FormatInt(id, 10)+ext)
+		if fileExists(path) {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+// FetchFailed reports whether the last load of a playlist failed. The preview
+// stays empty instead of showing a loading row forever.
+//
+// FetchFailed 报告歌单上次加载是否失败。预览保持为空，不再一直显示加载中。
+func (ix *onlineIndex) FetchFailed(id int64) bool {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	return ix.failed[id]
+}
+
+// ResetFailed clears the load failures, called when the login state changes.
+//
+// ResetFailed 清除加载失败记录，在登录状态变化时调用。
+func (ix *onlineIndex) ResetFailed() {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.failed = make(map[int64]bool)
+}
+
+// AnyTrackIn reports whether any song of a playlist sits in the given set.
+//
+// AnyTrackIn 报告一个歌单的任一歌曲是否在给定集合内。
+func (ix *onlineIndex) AnyTrackIn(id int64, set map[string]bool) bool {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	pl := ix.locateLocked(id)
+	if pl == nil || !pl.loaded {
+		return false
+	}
+	for _, track := range pl.tracks {
+		if set[track.path] {
+			return true
+		}
+	}
+	return false
+}
+
+// LikedPlaylist returns the liked songs playlist of the account, falling back
+// to the first playlist. NetEase keeps the liked list at the top.
+//
+// LikedPlaylist 返回账号的我喜欢的音乐歌单，缺失时回退到第一个歌单。
+// 网易云把红心歌单排在最前。
+func (ix *onlineIndex) LikedPlaylist() *idxPlaylist {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	for i := range ix.playlists {
+		if strings.Contains(ix.playlists[i].name, "喜欢的音乐") {
+			snap := ix.playlists[i].snapshot()
+			return &snap
+		}
+	}
+	if len(ix.playlists) > 0 {
+		snap := ix.playlists[0].snapshot()
+		return &snap
+	}
+	return nil
+}
+
+// PlaylistList returns the user playlist folders in account order.
+//
+// PlaylistList 按账号顺序返回用户的歌单文件夹。
+func (ix *onlineIndex) PlaylistList() []idxPlaylist {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	out := make([]idxPlaylist, len(ix.playlists))
+	copy(out, ix.playlists)
+	return out
+}
+
+// RefreshUser fetches the account playlist list from the server and keeps the
+// track files that are already stored.
+//
+// RefreshUser 从服务器取回账号歌单列表，并保留已存的歌单文件内容。
+func (ix *onlineIndex) RefreshUser(client *ncm.Client) error {
+	items, err := client.UserPlaylists()
+	if err != nil {
+		return err
+	}
+	name, _ := client.Account()
+	ix.mu.Lock()
+	ix.failed = make(map[int64]bool)
+	ix.userName = name
+	ix.playlists = nil
+	ix.byID = make(map[int64]int)
+	for _, item := range items {
+		ix.byID[item.ID] = len(ix.playlists)
+		ix.playlists = append(ix.playlists, idxPlaylist{id: item.ID, name: item.Name, count: item.TrackCount})
+	}
+	ix.saveUser()
+	ix.mu.Unlock()
+	return nil
+}
+
+// fetchTracks loads the song list of one playlist and stores it.
+//
+// fetchTracks 取回一个歌单的歌曲列表并保存。
+func (ix *onlineIndex) fetchTracks(client *ncm.Client, id int64) (idxPlaylist, error) {
+	if id == dailyPlaylistID {
+		songs, err := client.DailyRecommend()
+		if err != nil {
+			return idxPlaylist{}, err
+		}
+		return ix.storeTracks(id, "每日推荐", songs), nil
+	}
+	_, ids, err := client.PlaylistDetail(id)
+	if err != nil {
+		return idxPlaylist{}, err
+	}
+	songs, err := client.SongsOrdered(ids)
+	if err != nil {
+		return idxPlaylist{}, err
+	}
+	name := ""
+	if pl := ix.Playlist(id); pl != nil {
+		name = pl.name
+	}
+	return ix.storeTracks(id, name, songs), nil
+}
+
+// storeTracks converts API songs into index tracks and writes the file.
+//
+// storeTracks 把接口歌曲转成索引曲目并写入文件。
+func (ix *onlineIndex) storeTracks(id int64, name string, songs []ncm.SongItem) idxPlaylist {
+	pl := idxPlaylist{id: id, name: name, count: len(songs), loaded: true}
+	pl.tracks = make([]idxTrack, 0, len(songs))
+	ix.mu.Lock()
+	for _, song := range songs {
+		track := idxTrack{id: song.ID, artists: song.Artists, title: song.Name, album: song.Album, cover: song.CoverURL}
+		track.path = placeholderPath(track)
+		pl.tracks = append(pl.tracks, track)
+	}
+	dedupeTrackPaths(pl.tracks)
+	for _, track := range pl.tracks {
+		ix.pathSongs[track.path] = track
+	}
+	if name != "" {
+		pl.name = name
+	}
+	switch {
+	case id == dailyPlaylistID:
+		ix.standalone[id] = &pl
+	case ix.byID[id] >= 0 && ix.byID[id] < len(ix.playlists) && ix.playlists[ix.byID[id]].id == id:
+		pos := ix.byID[id]
+		pl.name = ix.playlists[pos].name
+		if pl.count == 0 {
+			pl.count = ix.playlists[pos].count
+		}
+		ix.playlists[pos].tracks = pl.tracks
+		ix.playlists[pos].loaded = true
+		ix.playlists[pos].stale = false
+		pl = ix.playlists[pos]
+	default:
+		ix.standalone[id] = &pl
+	}
+	ix.mu.Unlock()
+	ix.saveTracks(tracksFileName(id), &pl)
+	return pl
+}
+
+// FetchTracks loads a playlist in the background and runs done when it is
+// ready. Concurrent callers of the same playlist share one request.
+//
+// FetchTracks 在后台加载歌单，就绪后执行 done。同一歌单的并发请求共用一次网络调用。
+func (ix *onlineIndex) FetchTracks(client *ncm.Client, id int64, done func(idxPlaylist, error)) {
+	if pl := ix.Playlist(id); pl != nil && pl.loaded && !pl.stale {
+		go done(*pl, nil)
+		return
+	}
+	ix.mu.Lock()
+	if waiters, busy := ix.fetching[id]; busy {
+		ix.fetching[id] = append(waiters, done)
+		ix.mu.Unlock()
+		return
+	}
+	ix.fetching[id] = []func(idxPlaylist, error){done}
+	ix.mu.Unlock()
+
+	go func() {
+		pl, err := ix.fetchTracks(client, id)
+		ix.mu.Lock()
+		waiters := ix.fetching[id]
+		delete(ix.fetching, id)
+		if err != nil {
+			ix.failed[id] = true
+		} else {
+			delete(ix.failed, id)
+		}
+		ix.mu.Unlock()
+		for _, waiter := range waiters {
+			waiter(pl, err)
+		}
+	}()
+}

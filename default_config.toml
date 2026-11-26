@@ -1,0 +1,619 @@
+# BM-online Music Player Configuration File
+# Configuration path: ~/.config/BM-online/config.toml
+# Restart the program for changes to take effect.
+#
+# BM-online 音乐播放器配置文件
+# 配置文件路径: ~/.config/BM-online/config.toml
+# 修改配置后重启程序生效
+
+[app]
+# Maximum number of history entries - limits the maximum number of playback history records.
+#
+# 最大历史记录数量 - 限制播放历史记录的最大条数
+max_history_size = 100
+
+# Song switching debounce time (milliseconds) - prevents rapid continuous song switching, avoiding misoperation.
+#
+# 切歌防抖时间（毫秒）- 防止快速连续切歌，避免误操作
+switch_debounce_ms = 50
+
+# Layout switching debounce time (milliseconds) - prevents rapid layout switching.
+#
+# 布局切换防抖时间（毫秒）- 防止快速连续切换布局。
+layout_debounce_ms = 200
+
+# Default starting page - the page displayed when the program starts.
+# 0 = Player page, 1 = PlayList page, 2 = Online page, 3 = Library page, 4 = memory (use saved page from last session).
+#
+# 默认启动页面 - 程序启动时显示的页面。
+# 0 = 播放器页面, 1 = 播放列表页面, 2 = 在线页面, 3 = 媒体库页面, 4 = 记忆（使用上次保存的页面）。
+default_page = 4
+
+# Default play mode - the playback mode when the program starts.
+# 0 = repeat one, 1 = repeat all, 2 = random, 3 = memory (use saved play mode from last session).
+# Memory falls back to repeat one when no play mode has been saved yet.
+#
+# 默认播放模式 - 程序启动时的播放模式。
+# 0 = 单曲循环, 1 = 列表循环, 2 = 随机播放, 3 = 记忆（使用上次保存的播放模式）。
+# 记忆模式在尚未保存播放模式时使用单曲循环。
+default_play_mode = 3
+
+# Default sort mode - the sort order of the Library browsing lists when the program starts.
+# 0 = default (directories first, by name), 1 = modified time with the newest on top, 2 = selected on top, 3 = memory (use saved sort from last session).
+# Memory falls back to the default sort when no sort mode has been saved yet.
+# The sort mode can be changed at runtime from the Library page and the memory mode keeps that choice.
+#
+# 默认排序方式 - 程序启动时媒体库浏览列表的排序。
+# 0 = 默认（目录在前，按名称）, 1 = 按修改时间新的在上, 2 = 选中的在上, 3 = 记忆（使用上次保存的排序方式）。
+# 记忆模式在尚未保存排序方式时使用默认排序。
+# 排序方式可在媒体库页面运行时切换，记忆模式会沿用该选择。
+default_sort = 3
+
+# Default song name display mode of the Library lists - how song file names are shown in the browsing lists and the search results.
+# 0 = default (file name as is), 1 = hide the file extension, 2 = force align, 3 = hide the extension with the title before the artist, 4 = hide the extension with the title before the artist and force align, 5 = memory (use saved mode from last session).
+# Force align pads the first name field so the separator and the second field start in the same column in every listing.
+# Names without a " - " separator are always shown unchanged. The mode can be changed at runtime and the memory mode keeps that choice.
+# The Library and the PlayList keep separate settings and their search results follow their page.
+#
+# 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲文件名的显示方式。
+# 0 = 默认（原文件名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 记忆（使用上次保存的模式）。
+# 强制对齐会填充第一个名称字段，使分隔符和第二个字段在每个列表内各列对齐。
+# 不含 " - " 分隔符的名称始终原样显示。模式可在运行时切换，记忆模式会沿用该选择。
+# 媒体库与播放列表各自独立设置，搜索结果跟随所在页面。
+default_name_display_library = 5
+
+# Default song name display mode of the PlayList - see default_name_display_library for the mode values.
+# The PlayList keeps its own setting and its search results follow it.
+#
+# 播放列表的默认歌曲名显示模式 - 模式取值见 default_name_display_library。
+# 播放列表独立设置，其搜索结果跟随该设置。
+default_name_display_playlist = 5
+
+# Player page layout - the layout displayed when the program starts.
+# 0 = auto, 1 = narrow style, 2 = text only, 3 = cover only, 4 = memory (use saved layout from last session).
+#
+# 播放页布局 - 程序启动时播放页显示的布局。
+# 0 = 自动, 1 = 窄屏样式, 2 = 仅文本, 3 = 仅封面, 4 = 记忆（使用上次保存的布局）。
+default_layout = 4
+
+# Progress bar width in columns - the shared width of the progress bar and the cover on the player page.
+# Shrinks on terminals too narrow for it.
+#
+# 进度条宽度（列）- 播放页进度条与封面共用的宽度。
+# 终端过窄时随终端收缩。
+progress_bar_width = 70
+
+# Session memory - how much state to restore on startup.
+# 0 = nothing, 1 = remember the music folder, 2 = also the playlist, 3 = also resume the last played song.
+#
+# 会话记忆 - 启动时恢复多少状态。
+# 0 = 不记忆, 1 = 记住音乐文件夹, 2 = 同时记住播放列表, 3 = 同时继续播放上次的歌曲。
+session_memory = 3
+
+# Whether to show a quit confirmation prompt on the Player page.
+# Press enter to quit and esc to close the prompt.
+#
+# 是否在播放器页面退出时显示确认提示。
+# 按 enter 退出程序，按 esc 关闭提示。
+confirm_quit_player = true
+
+# Whether to show a quit confirmation prompt on the PlayList page.
+# Press enter to quit and esc to close the prompt.
+#
+# 是否在播放列表页面退出时显示确认提示。
+# 按 enter 退出程序，按 esc 关闭提示。
+confirm_quit_playlist = true
+
+# Whether to show a quit confirmation prompt on the Library page.
+# Press enter to quit and esc to close the prompt.
+#
+# 是否在媒体库页面退出时显示确认提示。
+# 按 enter 退出程序，按 esc 关闭提示。
+confirm_quit_library = true
+
+# Whether to show a quit confirmation prompt on the Online page.
+# Press enter to quit and esc to close the prompt.
+#
+# 是否在在线页面退出时显示确认提示。
+# 按 enter 退出程序，按 esc 关闭提示。
+confirm_quit_online = true
+
+# Language of the keyboard shortcuts help page - "en" for English, "zh" for Chinese.
+#
+# 快捷键帮助页的语言 - "en" 为英文，"zh" 为中文。
+help_language = "en"
+
+# Whether to remember the volume of the last playback
+#
+# 是否记住上次播放的音量
+remember_volume = true
+
+# Whether to remember the playback rate
+#
+# 是否记录播放速度
+remember_playback_rate = true
+
+# Default text color - the color used for text display when no suitable color is found from album art.
+# RGB values range from 0 to 255.
+#
+# 默认文字颜色 - 当从专辑封面中找不到合适的颜色时，用于文字显示的颜色。
+# RGB 值的范围是 0 到 255。
+default_color_r = 100
+default_color_g = 149
+default_color_b = 237
+
+# Image rendering protocol - determines which terminal protocol to use for displaying album art.
+# Available options: "auto", "kitty", "sixel", "iterm2"
+# "auto" will automatically detect the best available protocol.
+#
+# 图像渲染协议 - 决定使用哪种终端协议来显示专辑封面。
+# 可用选项: "auto", "kitty", "sixel", "iterm2"
+# "auto" 会自动检测最佳可用协议。
+image_protocol = "auto"
+
+# Enable desktop notifications - whether to show desktop notifications when songs change.
+# If true, the program will send desktop notifications using the freedesktop.org standard.
+#
+# 启用桌面通知 - 是否在歌曲切换时显示桌面通知。
+# 如果为true，程序将使用freedesktop.org标准发送桌面通知。
+enable_notifications = true
+
+# Storage file path - used to save full path information entered by the user.
+#
+# 存储文件路径 - 用于保存用户输入的完整路径信息。
+storage = "~/.config/BM-online/storage.json"
+
+# Target audio sample rate (Hz) - the sample rate of the audio output device when the program starts.
+# Common values: 44100 (CD), 48000 (professional audio/video).
+# Changing this value can optimize playback performance for specific sample rates and reduce unnecessary resampling.
+#
+# Default cover art path - the image file to use when a song has no embedded cover art.
+# Supports JPG and PNG formats. If empty or the file doesn't exist, no cover will be shown.
+#
+# 默认封面图片路径 - 当歌曲没有内嵌封面时使用的图片文件。
+# 支持 JPG 和 PNG 格式。如果为空或文件不存在，则不显示封面。
+default_cover_path = "~/.config/BM-online/default.jpg"
+
+# Enable folder cover art - when a song has no embedded cover art, search for image files
+# (jpg, jpeg, png) in the same folder and use one as the cover.
+# If multiple images are found, one is randomly selected.
+# Priority is given to files with names containing cover-related keywords (cover, folder, album, etc.)
+#
+# 启用文件夹封面功能 - 当歌曲没有内嵌封面时，在相同文件夹中搜索图片文件
+# (jpg, jpeg, png) 并使用其中一张作为封面。
+# 如果找到多个图片，随机选择一张。
+# 优先选择文件名包含封面相关关键词的图片（cover、folder、album等）
+enable_folder_covers = true
+
+# Icon set - which icon set to use for player UI elements (play, pause, progress bar, etc.).
+# Set to "auto" to auto-detect based on $TERM and $TERM_PROGRAM.
+# Set to a named set like "default" or "nerd_font" to use that specific set.
+# Named icon sets are defined in [icons.<name>] sections below.
+#
+# 图标集 - 播放器UI元素使用哪套图标（播放、暂停、进度条等）。
+# 设置为 "auto" 时根据 $TERM 和 $TERM_PROGRAM 自动检测。
+# 设置为 "default" 或 "nerd_font" 等命名集合直接使用对应图标集。
+# 命名图标集定义在下方 [icons.<name>] 节中。
+icons = "auto"
+
+# Shuffle history window - when in random play mode, exclude the last N unique songs from play history
+# from the random selection to avoid frequent repeats.
+# 0 = disabled (pure random).
+# -1 or value >= playlist length = never repeat until all songs in the playlist have been played.
+# Positive value = exclude the last N unique songs from history.
+#
+# 随机播放历史窗口 - 在随机播放模式下，从播放历史的最近 N 首不重复歌曲中排除，
+# 避免频繁重复。设为 0 禁用此功能（纯随机）。负值或大于等于歌单长度的值表示歌单内
+# 所有歌曲都听过一遍之前不重复。
+shuffle_history_window = -1
+
+# Maximum number of directory results to show in search - limits the visible directory entries
+# in search results on the Library page. The rest of the directories are still accessible via scrolling.
+# Files below the separator are not limited.
+#
+# 搜索结果中最多显示的目录数量 - 限制媒体库页面搜索结果中可见的目录条目。
+# 其余目录仍可通过滚动访问。分割线下的文件不受此限制。
+max_search_dirs = 15
+
+# Minimum column width in the Library multi-column view - a column narrower than this
+# would cut too many file names short, so the view falls back to fewer columns instead.
+#
+# 媒体库多列视图的单列最小宽度 - 列宽低于该值时会截断过多文件名，
+# 此时改为显示更少的列。
+min_column_width = 15
+
+# Library auto-refresh interval (milliseconds) - how often the music folder is checked for added or removed songs while the Library page is shown.
+# 0 disables the check. Values between 1 and 49 are raised to the 50 millisecond floor.
+# The full library scan for the search index runs in the background, so very small intervals on huge libraries add disk reads.
+#
+# 媒体库自动刷新间隔（毫秒）- 显示媒体库页面时检查音乐文件夹新增或删除歌曲的频率。
+# 0 表示禁用检查。1 至 49 之间的取值提升为 50 毫秒下限。
+# 搜索索引的全库扫描在后台运行，超大媒体库使用过小的间隔会增加磁盘读取。
+library_refresh_ms = 500
+
+# Library auto-refresh interval in background (milliseconds) - how often the music folder is checked for added or removed songs on every page other than the Library page.
+# The same 0 = disabled and 50 millisecond floor rules apply.
+#
+# 媒体库后台自动刷新间隔（毫秒）- 在媒体库以外的页面时检查音乐文件夹新增或删除歌曲的频率。
+# 同样适用 0 表示禁用和 50 毫秒下限的规则。
+library_refresh_bg_ms = 5000
+
+# Online page settings - streaming and caching of NetEase Cloud Music songs.
+#
+# 在线页面设置 - 网易云音乐歌曲的串流与缓存。
+[online]
+
+# Online cache size - how many downloaded online songs stay in ~/.cache/BM-online/online.
+# The least recently used file is deleted first. Files that are in the playlist or playing are kept.
+#
+# 在线缓存数量 - ~/.cache/BM-online/online 中保留多少首已下载的在线歌曲。
+# 最久未使用的文件先删除。在播放列表内或正在播放的文件保留。
+cache_size = 20
+
+# Download file name format - "artist - title" or "title - artist".
+#
+# 下载文件名格式 - "artist - title" 或 "title - artist"。
+name_format = "artist - title"
+
+# Personal radar playlist id - opens the 私人雷达 playlist with this id.
+# 0 means the entry is not configured yet.
+#
+# 私人雷达歌单 ID - 用该 ID 打开私人雷达歌单。
+# 0 表示尚未配置。
+radar_playlist_id = 3136952023
+
+# Keymap settings - defines all keybindings for the application.
+#
+# 键位映射设置 - 定义应用程序的所有按键绑定。
+[keymap]
+
+  # Global keybindings - effective across all pages.
+  #
+  # 全局快捷键 - 在所有页面都有效。
+  [keymap.global]
+
+    # Quit the program.
+    #
+    # 退出程序。
+    Quit = ["esc"]
+
+    # Show the keyboard shortcuts help page.
+    #
+    # 显示快捷键帮助页面。
+    ShowHelp = ["?"]
+
+    # Cycle through pages.
+    #
+    # 循环切换页面。
+    CyclePages = ["tab"]
+
+    # Switch to the Player page.
+    #
+    # 切换到播放器页面。
+    SwitchToPlayer = ["1"]
+
+    # Switch to the PlayList page.
+    #
+    # 切换到播放列表页面。
+    SwitchToPlayList = ["2"]
+
+    # Switch to the Online page.
+    #
+    # 切换到在线页面。
+    SwitchToOnline = ["3"]
+
+    # Switch to the Library page.
+    #
+    # 切换到音乐库页面。
+    SwitchToLibrary = ["4"]
+
+  # Player page keybindings.
+  #
+  # 播放器页面快捷键。
+  [keymap.player]
+
+    # Toggle play/pause.
+    #
+    # 播放/暂停。
+    TogglePause = ["space"]
+
+    # Seek forward by 5 seconds.
+    #
+    # 快进5秒。
+    SeekForward = ["e", "l"]
+
+    # Seek backward by 5 seconds.
+    #
+    # 快退5秒。
+    SeekBackward = ["q", "h"]
+
+    # Increase volume.
+    #
+    # 音量增加。
+    VolumeUp = ["w", "up"]
+
+    # Decrease volume.
+    #
+    # 音量减少。
+    VolumeDown = ["s", "down"]
+
+    # Increase playback rate.
+    #
+    # 播放速度增加。
+    RateUp = ["x", "k"]
+
+    # Decrease playback rate.
+    #
+    # 播放速度减少。
+    RateDown = ["z", "j"]
+
+    # Play the next song.
+    #
+    # 下一首歌曲。
+    NextSong = ["d", "right"]
+
+    # Play the previous song.
+    #
+    # 上一首歌曲。
+    PrevSong = ["a", "left"]
+
+    # Toggle play mode.
+    #
+    # 切换播放模式。
+    TogglePlayMode = ["r"]
+
+    # Toggle text color (album cover color/white).
+    #
+    # 切换文字颜色（专辑封面颜色/白色）。
+    ToggleTextColor = ["c"]
+
+    # Reset volume and playback rate.
+    #
+    # 重置音量和播放速度。
+    Reset = ["backspace"]
+
+    # Toggle layout mode (only works in wide/narrow mode).
+    #
+    # 切换布局模式（仅在宽/窄模式下有效）。
+    ToggleLayout = ["o"]
+
+    # Toggle desktop notifications for song changes (runtime only, the
+    # startup state comes from enable_notifications).
+    #
+    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。
+    ToggleNotifications = ["n"]
+
+  # Library page keybindings.
+  #
+  # 媒体库页面快捷键。
+  [keymap.library]
+
+    # Navigate up.
+    #
+    # 向上导航。
+    NavUp = ["k", "w", "up"]
+
+    # Navigate down.
+    #
+    # 向下导航。
+    NavDown = ["j", "s", "down"]
+
+    # Enter directory.
+    #
+    # 进入目录。
+    NavEnterDir = ["l", "d", "right"]
+
+    # Exit directory.
+    #
+    # 退出目录。
+    NavExitDir = ["h", "a", "left"]
+
+    # Toggle selection for the current item.
+    #
+    # 切换选择当前项目。
+    ToggleSelect = ["space"]
+
+    # Toggle selection for all items.
+    #
+    # 切换选择所有项目。
+    ToggleSelectAll = ["e"]
+
+    # Enter search mode.
+    #
+    # 进入搜索模式。
+    Search = ["/", "f"]
+
+    # Toggle the sort mode of the browsing lists - cycles default, modified time and selected.
+    # Does not affect search results.
+    #
+    # 切换浏览列表的排序方式 - 在默认、按修改时间、按选中之间循环。
+    # 不影响搜索结果。
+    Sort = [","]
+
+    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.
+    # Names without a " - " separator are always shown unchanged.
+    #
+    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。
+    # 不含 " - " 分隔符的名称始终原样显示。
+    NameDisplay = ["."]
+    
+    # Search mode keybindings.
+    #
+    # 搜索模式快捷键。
+    [keymap.library.SearchMode]
+
+      # Confirm search.
+      #
+      # 确认搜索。
+      ConfirmSearch = ["enter"]
+
+      # Exit search.
+      #
+      # 退出搜索。
+      EscapeSearch = ["esc"]
+
+      # Backspace in search box.
+      #
+      # 搜索框退格。
+      SearchBackspace = ["backspace"]
+
+  # Playlist page keybindings.
+  #
+  # 播放列表页面快捷键。
+  [keymap.playlist]
+
+    # Navigate up.
+    #
+    # 向上导航。
+    NavUp = ["k", "w", "up"]
+
+    # Navigate down.
+    #
+    # 向下导航。
+    NavDown = ["j", "s", "down"]
+
+    # Remove the selected song from the playlist.
+    #
+    # 从播放列表中移除歌曲。
+    RemoveSong = ["space"]
+
+    # Play the selected song.
+    #
+    # 播放选中的歌曲。
+    PlaySong = ["enter"]
+
+    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.
+    # Names without a " - " separator are always shown unchanged.
+    #
+    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。
+    # 不含 " - " 分隔符的名称始终原样显示。
+    NameDisplay = ["."]
+
+    # Enter search mode.
+    #
+    # 进入搜索模式。
+    Search = ["/", "f"]
+    
+    # Search mode keybindings.
+    #
+    # 搜索模式快捷键。
+    [keymap.playlist.SearchMode]
+
+      # Confirm search.
+      #
+      # 确认搜索。
+      ConfirmSearch = ["enter"]
+
+      # Exit search.
+      #
+      # 退出搜索。
+      EscapeSearch = ["esc"]
+
+      # Backspace in search box.
+      #
+      # 搜索框退格。
+      SearchBackspace = ["backspace"]
+
+  # Online page keybindings.
+  #
+  # 在线页面快捷键。
+  [keymap.online]
+
+    # Navigate up.
+    #
+    # 向上导航。
+    NavUp = ["k", "w", "up"]
+
+    # Navigate down.
+    #
+    # 向下导航。
+    NavDown = ["j", "s", "down"]
+
+    # Enter the folder or run the entry. Entering a playlist folder replaces
+    # the whole playlist with that folder's songs.
+    #
+    # 进入文件夹或执行条目。进入歌单文件夹时用该文件夹的全部歌曲替换播放列表。
+    PlaySong = ["enter"]
+
+    # Go back one level.
+    #
+    # 向外退回一层。
+    Back = ["h", "left"]
+
+    # Add the current song to the playlist or remove it. On a playlist folder
+    # it toggles every song of that folder.
+    #
+    # 把当前歌曲加入播放列表或移出。光标在歌单文件夹上时切换该文件夹的全部歌曲。
+    ToggleSelect = ["space"]
+
+    # Toggle selection of all songs.
+    #
+    # 全选或取消全选。
+    ToggleSelectAll = ["e"]
+
+    # Download the selected songs into the music library.
+    #
+    # 把选中的歌曲下载进音乐库。
+    Download = ["d"]
+
+    # Red heart the current song.
+    #
+    # 给当前歌曲加红心。
+    Like = ["l"]
+
+
+# Icon sets - customizable icons for player UI elements.
+# Define named sets under [icons.<name>]. The "default" set is used as fallback.
+# You can create terminal-specific sets like [icons.foot] or [icons.kitty].
+#
+# 图标集 - 播放器UI元素的可自定义图标。
+# 在 [icons.<name>] 下定义命名集合。"default" 集合用作回退。
+# 可以创建终端专用集合如 [icons.foot] 或 [icons.kitty]。
+
+[icons.default]
+# Play icon - shown when paused.
+# 播放图标 - 暂停时显示。
+play = "▶"
+
+# Pause icon - shown when playing.
+# 暂停图标 - 播放时显示。
+pause = "⏸"
+
+# Progress bar filled character.
+# 进度条已播放部分字符。
+progress_filled = "█"
+
+# Progress bar empty character.
+# 进度条未播放部分字符。
+progress_empty = "░"
+
+# Single song repeat mode icon.
+# 单曲循环模式图标。
+repeat_one = "🗘"
+
+# List repeat mode icon.
+# 列表循环模式图标。
+repeat_all = "⇆"
+
+# Shuffle/random mode icon.
+# 随机播放模式图标。
+shuffle = "⤮"
+
+# Song change notifications enabled icon.
+# 歌曲变更通知开启图标。
+notifications_on = "🕭"
+
+# Song change notifications disabled icon.
+# 歌曲变更通知关闭图标。
+notifications_off = "✗"
+
+[icons.xterm-ghostty]
+play = "▶"
+pause = "𐽕"
+progress_filled = "█"
+progress_empty = "░"
+repeat_one = "🗘"
+repeat_all = "⇆"
+shuffle = "⤮"
+notifications_on = "🕭"
+notifications_off = "✗"
