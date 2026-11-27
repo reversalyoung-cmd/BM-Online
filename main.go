@@ -35,11 +35,14 @@ func songExistsInPlaylist(songPath string, playlist []string) bool {
 	return slices.Contains(playlist, songPath)
 }
 
-// Key constants for special keys.
+// Key constants for special keys. They sit above every Unicode code point so
+// a real character is never mistaken for a special key: CJK, kana and Cyrillic
+// all carry code points above the old 1000 boundary.
 //
-// 特殊按键的常量定义。
+// 特殊按键的常量定义。取值高于所有 Unicode 码点，真实字符不会被误判为特殊键：
+// 中日韩、假名、西里尔字符的码点都在旧的 1000 边界之上。
 const (
-	KeyArrowUp = 1000 + iota
+	KeyArrowUp = 0x110000 + iota
 	KeyArrowDown
 	KeyArrowLeft
 	KeyArrowRight
@@ -107,12 +110,21 @@ type App struct {
 	// and mediaPage is the page that drives both.
 	//
 	// ncmClient 对接网易云音乐，onlineIndex 保存曲库索引，mediaPage 是驱动两者的页面。
-	ncmClient      *ncm.Client
-	onlineIndex    *onlineIndex
-	mediaPage      *Media
-	onlinePending  map[string]bool
-	onlineAttempts map[string]int
-	warmer         *streamWarmer
+	ncmClient        *ncm.Client
+	onlineIndex      *onlineIndex
+	mediaPage        *Media
+	onlinePending    map[string]bool
+	onlineAttempts   map[string]int
+	warmer           *streamWarmer
+	switchMu         sync.Mutex
+	switchPaused     bool
+	switchesInFlight int
+	playGen          int
+	logRedrawPending atomic.Bool
+	notifyMu         sync.Mutex
+	notifyPending    [3]string
+	notifyTimer      *time.Timer
+	covers           *coverScheduler
 
 	// helpOpen marks that the full-screen keyboard shortcuts help is shown.
 	//
@@ -141,14 +153,16 @@ type App struct {
 	// 不得直接读取本字段。
 	Playlist        []string
 	playlistLen     atomic.Int64
-	LibraryPath     string        // Root path of the music library. / 音乐库的根路径。
-	currentSongPath string        // Path of the currently playing song. / 当前播放歌曲的路径。
-	playMode        int           // Play mode: 0=repeat one, 1=repeat all, 2=random. / 播放模式: 0=单曲循环, 1=列表循环, 2=随机播放。
-	volume          float64       // Saved volume setting. / 保存的音量设置。
-	linearVolume    float64       // 0.0 to 1.0 linear volume for display. / 用于显示的线性音量（0.0到1.0）。
-	playbackRate    float64       // Saved playback rate setting. / 保存的播放速度设置。
-	actionQueue     chan func()   // Action queue for thread-safe UI updates. / 用于线程安全UI更新的操作队列。
-	quitChan        chan struct{} // Closed to request a graceful exit from Run. / 关闭以请求 Run 优雅退出。
+	coverTrimAt     atomic.Int64               // Nanotime of the last cover cache trim. / 上次封面缓存清理的纳秒时间。
+	coverState      atomic.Pointer[coverState] // Playback snapshot cover workers read. / 封面工作协程读取的播放快照。
+	LibraryPath     string                     // Root path of the music library. / 音乐库的根路径。
+	currentSongPath string                     // Path of the currently playing song. / 当前播放歌曲的路径。
+	playMode        int                        // Play mode: 0=repeat one, 1=repeat all, 2=random. / 播放模式: 0=单曲循环, 1=列表循环, 2=随机播放。
+	volume          float64                    // Saved volume setting. / 保存的音量设置。
+	linearVolume    float64                    // 0.0 to 1.0 linear volume for display. / 用于显示的线性音量（0.0到1.0）。
+	playbackRate    float64                    // Saved playback rate setting. / 保存的播放速度设置。
+	actionQueue     chan func()                // Action queue for thread-safe UI updates. / 用于线程安全UI更新的操作队列。
+	quitChan        chan struct{}              // Closed to request a graceful exit from Run. / 关闭以请求 Run 优雅退出。
 	sampleRate      beep.SampleRate
 	deviceLocked    bool
 
@@ -219,9 +233,7 @@ func (a *App) switchToPage(index int) {
 	if index >= 0 && index < len(a.pages) && index != a.currentPageIndex {
 		a.currentPageIndex = index
 		if GlobalConfig.App.DefaultPage == 3 {
-			if err := SavePage(index); err != nil {
-				l.Warnf("failed to save page: %v\n\n警告: 保存页面失败: %v", err, err)
-			}
+			SavePage(index)
 		}
 		newPage := a.pages[a.currentPageIndex]
 		a.beginFrame()
@@ -286,12 +298,14 @@ func (a *App) stopPlaybackAndClear() {
 // cross-goroutine readers. It is the only allowed writer of App.Playlist.
 // Every change drops any prepared next song, so a queued pick never outlives
 // the list it was drawn from. When CanGoNext/CanGoPrevious flip, a
-// PropertiesChanged signal is emitted.
+// PropertiesChanged signal is emitted. Every change also queues the covers of
+// the first uncached online songs of the new list.
 //
 // setPlaylist 替换播放列表并为跨 goroutine 读取方重新发布长度。它是
 // App.Playlist 唯一允许的写入方。每次变更都会丢弃已准备的下一首，
 // 保证排入的歌曲始终来自当前歌单。CanGoNext/CanGoPrevious 翻转时发送
-// PropertiesChanged 信号。
+// PropertiesChanged 信号。每次变更还会排队新列表中前若干首未缓存的在线
+// 歌曲的封面。
 func (a *App) setPlaylist(pl []string) {
 	old := a.playlistLen.Load()
 	a.Playlist = pl
@@ -300,6 +314,8 @@ func (a *App) setPlaylist(pl []string) {
 	if a.mprisServer != nil && (old > 1) != (int64(len(pl)) > 1) {
 		a.mprisServer.UpdateProperties()
 	}
+	a.publishCoverPlaylist()
+	a.prefetchPlaylistCovers()
 }
 
 // PlaylistLen returns the current playlist length. Safe to call from any
@@ -358,11 +374,11 @@ func (a *App) resetPollTimer() {
 }
 
 // pollMedia runs one auto-refresh pass: it drops playlist and history entries
-// whose files vanished, re-reads the visible local listings of the media tree
-// and invalidates the media search corpus.
+// whose files vanished and re-reads the visible local listings of the media
+// tree.
 //
 // pollMedia 执行一次自动刷新：清除文件已消失的播放列表和播放历史条目，
-// 重读媒体库树中可见的本地列表，并使媒体库搜索语料失效。
+// 并重读媒体库树中可见的本地列表。
 func (a *App) pollMedia() {
 	changed := a.cleanupMissingPlaylistEntries()
 	if a.mediaPage != nil && a.mediaPage.refreshLocalLevels() {
@@ -419,9 +435,7 @@ func (a *App) cleanupMissingPlaylistEntries() bool {
 	for songPath := range missing {
 		a.removeFromPlayHistory(songPath)
 	}
-	if err := SavePlaylist(a.Playlist, a.LibraryPath); err != nil {
-		l.Warnf("failed to save playlist: %v\n\n警告: 保存播放列表失败: %v", err, err)
-	}
+	SavePlaylist(a.Playlist, a.LibraryPath)
 
 	if !wasPlayingRemoved {
 		return true
@@ -434,7 +448,9 @@ func (a *App) cleanupMissingPlaylistEntries() bool {
 	if nextIndex >= len(a.Playlist) {
 		nextIndex = len(a.Playlist) - 1
 	}
-	a.PlaySongWithSwitchAndRender(a.Playlist[nextIndex], false, false)
+	if err := a.PlaySongWithSwitchAndRender(a.Playlist[nextIndex], false, false); err != nil {
+		a.handlePlayFailure(a.Playlist[nextIndex], uiText("Playback failed: ", "播放失败：")+err.Error())
+	}
 	return true
 }
 
@@ -500,12 +516,8 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 		}
 	}
 
-	streamer, format, err := decodeAudioFile(songPath)
-	if err != nil {
-		a.MarkFileAsCorrupted(songPath)
-		return fmt.Errorf("Failed to decode audio: %v\n\n解码音频失败: %v", err, err)
-	}
-	return a.playDecodedSong(songPath, streamer, format, switchToPlayer, forceRender, true, false)
+	a.decodeLocalAsync(songPath, switchToPlayer, forceRender, true, false)
+	return nil
 }
 
 // playDecodedSong installs an already decoded song as the current playback: it
@@ -621,9 +633,7 @@ func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, f
 func (a *App) addToPlayHistory(songPath string) {
 	if a.playMode != 2 {
 		a.isNavigatingHistory = false
-		if err := SaveCurrentSong(songPath, a.LibraryPath); err != nil {
-			l.Warnf("failed to save current song: %v\n\n警告: 保存当前歌曲失败: %v", err, err)
-		}
+		SaveCurrentSong(songPath, a.LibraryPath)
 		return
 	}
 
@@ -654,12 +664,8 @@ func (a *App) addToPlayHistory(songPath string) {
 	a.isNavigatingHistory = false
 
 	// Save both play history and current song
-	if err := SavePlayHistory(a.playHistory, a.LibraryPath); err != nil {
-		l.Warnf("failed to save play history: %v\n\n警告: 保存播放历史失败: %v", err, err)
-	}
-	if err := SaveCurrentSong(songPath, a.LibraryPath); err != nil {
-		l.Warnf("failed to save current song: %v\n\n警告: 保存当前歌曲失败: %v", err, err)
-	}
+	SavePlayHistory(a.playHistory, a.LibraryPath)
+	SaveCurrentSong(songPath, a.LibraryPath)
 }
 
 // removeFromPlayHistory removes all occurrences of a song from the play history.
@@ -690,9 +696,7 @@ func (a *App) removeFromPlayHistory(songPath string) {
 	a.playHistory = newHistory
 	a.historyIndex = newIndex
 
-	if err := SavePlayHistory(a.playHistory, a.LibraryPath); err != nil {
-		l.Warnf("failed to save play history: %v\n\n警告: 保存播放历史失败: %v", err, err)
-	}
+	SavePlayHistory(a.playHistory, a.LibraryPath)
 }
 
 // recordCurrentSongToHistory records the current song to play history.
@@ -727,9 +731,7 @@ func (a *App) recordCurrentSongToHistory() {
 
 	a.historyIndex = len(a.playHistory) - 1
 
-	if err := SavePlayHistory(a.playHistory, a.LibraryPath); err != nil {
-		l.Warnf("failed to save play history: %v\n\n警告: 保存播放历史失败: %v", err, err)
-	}
+	SavePlayHistory(a.playHistory, a.LibraryPath)
 }
 
 // getEffectiveHistorySize returns the effective history size limit.
@@ -753,9 +755,8 @@ func (a *App) getEffectiveHistorySize() int {
 // setCurrentSong 更新当前歌曲路径并保存到存储。
 func (a *App) setCurrentSong(songPath string) {
 	a.currentSongPath = songPath
-	if err := SaveCurrentSong(songPath, a.LibraryPath); err != nil {
-		l.Warnf("failed to save current song: %v\n\n警告: 保存当前歌曲失败: %v", err, err)
-	}
+	a.publishCoverPlayback()
+	SaveCurrentSong(songPath, a.LibraryPath)
 }
 
 // playingSongPath returns the song the audio chain is actually streaming.
@@ -855,9 +856,7 @@ func (a *App) setPlayMode(mode int) {
 	} else {
 		a.switchedToRandom = false
 	}
-	if err := SavePlayMode(mode); err != nil {
-		l.Warnf("failed to save play mode: %v\n\n警告: 保存播放模式失败: %v", err, err)
-	}
+	SavePlayMode(mode)
 	a.rebuildChainForPlaybackMode()
 	if a.mprisServer != nil {
 		a.mprisServer.updatePlayMode(mode)
@@ -1008,7 +1007,7 @@ func (a *App) Run() error {
 					}
 					return nil
 				}
-			} else if isActivelySearching(currentPage) {
+			} else if isActivelySearching(currentPage) && !allowsSearchPageCycle(currentPage, key) {
 				// In search mode, pass all keys to the page's handler first.
 				// 在搜索模式下，优先将所有按键传递给页面的处理器。
 				_, needsRedraw, err := currentPage.HandleKey(key)
@@ -1066,6 +1065,9 @@ func (a *App) Run() error {
 			a.resetPollTimer()
 
 		case <-ticker.C:
+			if a.logRedrawPending.Swap(false) {
+				a.refreshCurrentView()
+			}
 			a.beginFrame()
 			a.tickPlayback()
 			if !a.helpOpen {
@@ -1082,12 +1084,26 @@ func (a *App) Run() error {
 // isActivelySearching 检查用户当前是否正在输入搜索提示。
 func isActivelySearching(page Page) bool {
 	if media, ok := page.(*Media); ok {
-		return media.searching
+		return media.searchMode != searchNone
 	}
 	if pl, ok := page.(*PlayList); ok {
 		return pl.isSearching
 	}
 	return false
+}
+
+// allowsSearchPageCycle reports whether the page-cycle key may pass through
+// while a page's search input is active. The media search input lets tab
+// switch pages; other inputs keep the key away from the query text.
+//
+// allowsSearchPageCycle 报告页面循环键在搜索输入激活时是否放行。
+// 媒体库搜索输入允许 tab 切页，其他输入框不把该键当作查询内容。
+func allowsSearchPageCycle(page Page, key rune) bool {
+	if !IsKey(key, GlobalConfig.Keymap.Global.CyclePages) {
+		return false
+	}
+	_, ok := page.(*Media)
+	return ok
 }
 
 // tryPageBack performs one outward step on the given page: leave the search
@@ -1113,6 +1129,7 @@ const version = "v0.1.0"
 
 func main() {
 	defer cleanupTempCoverFiles()
+	defer flushStorageWrites()
 
 	if len(os.Args) >= 2 {
 		arg := os.Args[1]
@@ -1289,17 +1306,13 @@ func validateInputsAndConfig() (string, error) {
 			return "", fmt.Errorf("Unable to access path: %v\n\n无法访问路径: %v", err, err)
 		case err != nil:
 			l.Warnf("The saved music library folder %s is gone, clearing the record\n\n已保存的音乐库目录 %s 已不存在，清除该记录", dirPath, dirPath)
-			if clearErr := SaveLibraryPath(""); clearErr != nil {
-				l.Warnf("Unable to clear the saved music library path: %v\n\n警告: 无法清除已保存的音乐库路径: %v", clearErr, clearErr)
-			}
+			SaveLibraryPath("")
 			dirPath = ""
 		case !info.IsDir() && fromArg:
 			return "", fmt.Errorf("Input path must be a directory, not a file\n\n输入路径必须是目录，而不是文件")
 		case !info.IsDir():
 			l.Warnf("The saved music library path %s is no longer a directory, clearing the record\n\n已保存的音乐库路径 %s 不再是目录，清除该记录", dirPath, dirPath)
-			if clearErr := SaveLibraryPath(""); clearErr != nil {
-				l.Warnf("Unable to clear the saved music library path: %v\n\n警告: 无法清除已保存的音乐库路径: %v", clearErr, clearErr)
-			}
+			SaveLibraryPath("")
 			dirPath = ""
 		}
 	}
@@ -1317,9 +1330,7 @@ func validateInputsAndConfig() (string, error) {
 		if err != nil {
 			l.Warnf("Unable to get absolute path: %v\n\n警告: 无法获取绝对路径: %v", err, err)
 		} else {
-			if err := SaveLibraryPath(absPath); err != nil {
-				l.Warnf("Unable to save music library path: %v\n\n警告: 无法保存音乐库路径: %v", err, err)
-			}
+			SaveLibraryPath(absPath)
 		}
 	}
 
@@ -1415,6 +1426,7 @@ func promptLibraryDir() (string, error) {
 // runApplication 为给定音乐库运行完整播放器。songPath 非空时，
 // 该歌曲会被加入播放列表并立即播放，同时切换到单曲循环模式。
 func runApplication(dirPath string, songPath string) error {
+	flushStorageWrites()
 	storageData, err := loadStorageData()
 	if err != nil {
 		return fmt.Errorf("Error loading storage data: %v\n\n加载存储数据时出错: %v", err, err)
@@ -1436,9 +1448,7 @@ func runApplication(dirPath string, songPath string) error {
 
 	if songPath != "" && !slices.Contains(playlist, songPath) {
 		playlist = append(playlist, songPath)
-		if err := SavePlaylist(playlist, dirPath); err != nil {
-			l.Warnf("Could not save playlist: %v\n\n警告: 无法保存播放列表: %v", err, err)
-		}
+		SavePlaylist(playlist, dirPath)
 	}
 
 	playHistory, err := LoadPlayHistory(dirPath)
@@ -1448,9 +1458,7 @@ func runApplication(dirPath string, songPath string) error {
 	}
 
 	playHistory = sanitizePlayHistory(playHistory, playlist)
-	if err := SavePlayHistory(playHistory, dirPath); err != nil {
-		l.Warnf("Could not save sanitized play history: %v\n\n警告: 无法保存清理后的播放历史: %v", err, err)
-	}
+	SavePlayHistory(playHistory, dirPath)
 
 	app := &App{
 		player:               nil,
@@ -1473,6 +1481,19 @@ func runApplication(dirPath string, songPath string) error {
 		notificationsEnabled: GlobalConfig.App.EnableNotifications,
 	}
 	app.setPlaylist(playlist)
+
+	// Repaint the current page after every log write so wrapped log text never
+	// lingers over the interface.
+	//
+	// 每次日志写入后重绘当前页面，避免换行的残留文字压在界面上。
+	l.SetAfterWrite(func() {
+		select {
+		case app.actionQueue <- app.refreshCurrentView:
+		default:
+			app.logRedrawPending.Store(true)
+		}
+	})
+	defer l.SetAfterWrite(nil)
 	inMultiplexer := inTerminalMultiplexer()
 	app.forcedTextMode = inMultiplexer
 	app.diffRender = inMultiplexer
@@ -1526,12 +1547,15 @@ func runApplication(dirPath string, songPath string) error {
 	app.onlineIndex = newOnlineIndex()
 	app.onlinePending = make(map[string]bool)
 	app.onlineAttempts = make(map[string]int)
-	app.warmer = newStreamWarmer(app.ncmClient, app.onlineIndex)
+	app.covers = newCoverScheduler(app)
+	app.prefetchPlaylistCovers()
+	app.warmer = newStreamWarmer(app)
 	mediaPage := NewMedia(app)
 	app.mediaPage = mediaPage
 	app.pages = []Page{playerPage, playListPage, mediaPage}
 	app.installOnlinePathHooks()
 	app.migrateLegacyOnlinePaths()
+	flushStorageWrites()
 	go app.cacheDailyCovers()
 	go app.refreshDailyFeeds()
 	go app.startupCacheMaintenance()

@@ -3,12 +3,13 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gopxl/beep/v2"
+	"github.com/gopxl/beep/v2/speaker"
 
 	"bm-online/ncm"
 )
@@ -113,12 +114,8 @@ func (a *App) migrateLegacyOnlinePaths() {
 		a.setPlaylist(playlist)
 		a.playHistory = history
 		a.historyIndex = max(len(history)-1, 0)
-		if err := SavePlaylist(a.Playlist, a.LibraryPath); err != nil {
-			l.Warnf("failed to save playlist: %v\n\n警告: 保存播放列表失败: %v", err, err)
-		}
-		if err := SavePlayHistory(a.playHistory, a.LibraryPath); err != nil {
-			l.Warnf("failed to save play history: %v\n\n警告: 保存播放历史失败: %v", err, err)
-		}
+		SavePlaylist(a.Playlist, a.LibraryPath)
+		SavePlayHistory(a.playHistory, a.LibraryPath)
 	}
 	if err := os.RemoveAll(onlineCacheDir()); err != nil {
 		l.Warnf("failed to remove retired online cache: %v\n\n警告: 无法删除已下线的在线缓存: %v", err, err)
@@ -148,6 +145,99 @@ func (a *App) markOnlinePending(path string) bool {
 	}
 	a.onlinePending[path] = true
 	return true
+}
+
+// handlePlayFailure hides a song that cannot play: the failure goes out as a
+// system notification and playback continues with the next playlist entry, so
+// a switch never leaves silence behind. It runs on the main thread.
+//
+// handlePlayFailure 隐藏无法播放的歌：失败以系统通知发出，播放从播放列表的
+// 下一条继续，切歌不会留下静音。在主线程运行。
+func (a *App) handlePlayFailure(songPath, message string) {
+	a.MarkFileAsCorrupted(songPath)
+	a.sendErrorNotification(message)
+	a.skipFailedSong(songPath)
+}
+
+// skipFailedSong starts the first playable playlist entry after the failed
+// one. Paths already marked corrupted and the failed path itself are passed
+// over, so a playlist full of broken songs ends in silence instead of a loop.
+//
+// skipFailedSong 从失败条目之后第一条可播放的歌开始播放。已标记损坏的路径与
+// 失败路径本身跳过，整份歌单都损坏时以静音收场而不是死循环。
+func (a *App) skipFailedSong(failedPath string) {
+	if len(a.Playlist) == 0 {
+		a.stopPlaybackAndClear()
+		return
+	}
+	start := 0
+	if idx := slices.Index(a.Playlist, failedPath); idx >= 0 {
+		start = idx + 1
+	}
+	for i := range a.Playlist {
+		cand := a.Playlist[(start+i)%len(a.Playlist)]
+		if cand == failedPath || cand == a.currentSongPath || a.IsFileCorrupted(cand) {
+			continue
+		}
+		if err := a.PlaySongWithSwitchAndRender(cand, false, false); err != nil {
+			a.handlePlayFailure(cand, uiText("Playback failed: ", "播放失败：")+err.Error())
+			return
+		}
+		return
+	}
+	a.stopPlaybackAndClear()
+}
+
+// nextPlayGen starts a new play generation. Every async install remembers its
+// generation and drops itself when a newer request started, so a slower
+// request can never overwrite a newer choice.
+//
+// nextPlayGen 开始新的播放世代。每个异步安装记住自己的世代，发现更新的请求已
+// 开始就丢弃自己，较慢的请求不会覆盖更新的选择。
+func (a *App) nextPlayGen() int {
+	a.playGen++
+	return a.playGen
+}
+
+// isCurrentPlayGen reports whether a captured play generation is still the
+// newest. It runs on the main thread only.
+//
+// isCurrentPlayGen 报告捕获的播放世代是否仍是最新的。只在主线程使用。
+func (a *App) isCurrentPlayGen(gen int) bool {
+	return gen == a.playGen
+}
+
+// decodeLocalAsync decodes a local file off the main thread and installs it on
+// the main thread, so a slow MP3 frame scan never freezes the interface. The
+// switch mutes the current song at once like the online path, and a request
+// that a newer one replaced is dropped.
+//
+// decodeLocalAsync 在主线程之外解码本地文件，在主线程安装，使 MP3 的慢帧扫描
+// 不卡界面。与在线路径一样切歌瞬间先静音；被更新请求作废的安装丢弃。
+func (a *App) decodeLocalAsync(songPath string, switchToPlayer, forceRender, recordHistory, notify bool) {
+	gen := a.nextPlayGen()
+	a.pauseForSwitch()
+	go func() {
+		streamer, format, err := decodeAudioFile(songPath)
+		a.actionQueue <- func() {
+			if !a.isCurrentPlayGen(gen) {
+				if streamer != nil {
+					streamer.Close()
+				}
+				a.settleSwitch(true)
+				return
+			}
+			if err != nil {
+				a.settleSwitch(true)
+				a.handlePlayFailure(songPath, uiText("Playback failed: ", "播放失败：")+err.Error())
+				return
+			}
+			a.settleSwitch(false)
+			if playErr := a.playDecodedSong(songPath, streamer, format, switchToPlayer, forceRender, recordHistory, notify); playErr != nil {
+				a.handlePlayFailure(songPath, uiText("Playback failed: ", "播放失败：")+playErr.Error())
+			}
+		}
+	}()
 }
 
 // markOnlineFailure records one failed stream attempt of an online path; after
@@ -189,7 +279,6 @@ func (a *App) refreshDailyFeeds() {
 	}
 }
 
-
 // streamWarmer keeps one online song stream warm in the background: the URL
 // resolves, the connection opens and the opening bytes download, so the next
 // play starts almost at once. Only the newest request matters and only one
@@ -199,6 +288,7 @@ func (a *App) refreshDailyFeeds() {
 // 字节，下一次播放几乎立即开始。只保留最新请求和一条预热流，被顶替的流关闭。
 type streamWarmer struct {
 	requests chan string
+	app      *App
 	client   *ncm.Client
 	index    *onlineIndex
 
@@ -228,8 +318,8 @@ const (
 // newStreamWarmer starts the warm worker.
 //
 // newStreamWarmer 启动预热工作协程。
-func newStreamWarmer(client *ncm.Client, index *onlineIndex) *streamWarmer {
-	w := &streamWarmer{requests: make(chan string, 1), client: client, index: index}
+func newStreamWarmer(a *App) *streamWarmer {
+	w := &streamWarmer{requests: make(chan string, 1), app: a, client: a.ncmClient, index: a.onlineIndex}
 	go w.loop()
 	return w
 }
@@ -308,6 +398,7 @@ func (w *streamWarmer) warm(path string) {
 	if !ok {
 		return
 	}
+	w.app.covers.request(song, path, coverPriUpcoming)
 	streamer, format, err := openSongStream(song, w.client)
 	if err != nil {
 		return
@@ -334,29 +425,25 @@ func (a *App) warmStream(path string) {
 	a.warmer.request(path)
 }
 
-// cacheOnlineCover downloads the cover of an online song into the index cover
-// directory when it is not cached yet. It must run off the main thread.
+// updateCover repaints the player after a late cover arrived: the cached
+// cover result of the song is dropped and the page redraws with the new file.
+// It compares against the song the audio chain plays, which leads
+// App.currentSongPath right after a seamless handoff.
 //
-// cacheOnlineCover 在索引封面目录中没有缓存时下载在线歌曲的封面。
-// 不能在主线程上运行。
-func (a *App) cacheOnlineCover(song ncm.SongItem) {
-	if song.CoverURL == "" || a.onlineIndex == nil {
+// updateCover 在封面晚到后重绘播放器：丢弃该歌的封面缓存结果，
+// 用新文件重画。它比对的是音频链正在播放的歌曲；无缝换源刚发生时，
+// 该路径领先于 App.currentSongPath。
+func (a *App) updateCover(path string) {
+	if a.playingSongPath() != path || len(a.pages) == 0 {
 		return
 	}
-	if _, ok := a.onlineIndex.CoverPath(song.ID); ok {
+	page, ok := a.pages[0].(*PlayerPage)
+	if !ok {
 		return
 	}
-	data := ncm.FetchBytes(song.CoverURL)
-	ext := coverExt(data)
-	if ext == "" {
-		return
-	}
-	coverDir := filepath.Join(a.onlineIndex.dir, indexCoverDir)
-	if err := os.MkdirAll(coverDir, 0755); err != nil {
-		return
-	}
-	os.WriteFile(filepath.Join(coverDir, strconv.FormatInt(song.ID, 10)+ext), data, 0644)
-	a.trimCovers()
+	page.coverCacheValid = false
+	page.coverCacheFromCover = false
+	a.refreshCurrentView()
 }
 
 // takeWarmedStream delivers a warmed stream for a path when one is ready.
@@ -387,7 +474,50 @@ func (o *Media) playEntry(entry mediaEntry) {
 		o.commitPlaylist(updated)
 	}
 	if err := o.app.PlaySongWithSwitchAndRender(path, true, true); err != nil {
-		o.setStatus(uiText("Playback failed: ", "播放失败：") + err.Error())
+		o.app.handlePlayFailure(path, uiText("Playback failed: ", "播放失败：")+err.Error())
+	}
+}
+
+// pauseForSwitch silences the current playback the moment a switch is
+// requested, so every press answers at once even while the next stream is
+// still opening. Repeat presses stay allowed.
+//
+// pauseForSwitch 在请求切歌的瞬间让当前播放静音，即使下一条流还在打开，
+// 每次按键都立即得到回应。重复按键照常生效。
+func (a *App) pauseForSwitch() {
+	speaker.Lock()
+	wasPaused := true
+	if a.player != nil {
+		wasPaused = a.player.ctrl.Paused
+		a.player.ctrl.Paused = true
+	}
+	speaker.Unlock()
+	a.switchMu.Lock()
+	a.switchesInFlight++
+	if !wasPaused {
+		a.switchPaused = true
+	}
+	a.switchMu.Unlock()
+}
+
+// settleSwitch records that one switch finished. When the last in-flight
+// switch failed it undoes the pause, so the current song keeps playing.
+//
+// settleSwitch 记录一次切歌落定。最后一条在途切歌失败时撤销暂停，
+// 当前歌曲继续播放。
+func (a *App) settleSwitch(failed bool) {
+	a.switchMu.Lock()
+	a.switchesInFlight--
+	last := a.switchesInFlight <= 0
+	resume := failed && last && a.switchPaused
+	if last || !failed {
+		a.switchPaused = false
+	}
+	a.switchMu.Unlock()
+	if resume && a.player != nil {
+		speaker.Lock()
+		a.player.ctrl.Paused = false
+		speaker.Unlock()
 	}
 }
 
@@ -401,9 +531,11 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 	if !a.markOnlinePending(placeholder) {
 		return
 	}
+	gen := a.nextPlayGen()
+	a.pauseForSwitch()
 	a.onlineStatus(uiText("Connecting: ", "连接中：") + song.Artists + " - " + song.Name)
 	go func() {
-		go a.cacheOnlineCover(song)
+		a.covers.request(song, placeholder, coverPriPlaying)
 		dec, format, ok := a.takeWarmedStream(placeholder)
 		var err error
 		if !ok {
@@ -411,15 +543,23 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 		}
 		a.actionQueue <- func() {
 			delete(a.onlinePending, placeholder)
-			if err != nil {
-				a.markOnlineFailure(placeholder)
-				l.Warnf("online stream failed: %v (song %s)\n\n在线串流失败: %v（歌曲 %s）", err, song.Name, err, song.Name)
-				a.onlineStatus(uiText("Connection failed: ", "连接失败：") + err.Error())
+			if !a.isCurrentPlayGen(gen) {
+				if dec != nil {
+					dec.Close()
+				}
+				a.settleSwitch(true)
 				return
 			}
+			if err != nil {
+				a.markOnlineFailure(placeholder)
+				a.settleSwitch(true)
+				a.handlePlayFailure(placeholder, uiText("Connection failed: ", "连接失败：")+err.Error())
+				return
+			}
+			a.settleSwitch(false)
 			if playErr := a.playDecodedSong(placeholder, dec, format, switchToPlayer, forceRender, recordHistory, notify); playErr != nil {
 				dec.Close()
-				a.onlineStatus(uiText("Playback failed: ", "播放失败：") + playErr.Error())
+				a.handlePlayFailure(placeholder, uiText("Playback failed: ", "播放失败：")+playErr.Error())
 			}
 		}
 	}()
@@ -434,6 +574,7 @@ func (a *App) startOnlineAdvance(path string) {
 	if !a.markOnlinePending(path) {
 		return
 	}
+	gen := a.playGen
 	song, ok := a.onlineSongFor(path)
 	if !ok {
 		delete(a.onlinePending, path)
@@ -441,7 +582,7 @@ func (a *App) startOnlineAdvance(path string) {
 	}
 	a.onlineStatus(uiText("Connecting: ", "连接中：") + song.Artists + " - " + song.Name)
 	go func() {
-		go a.cacheOnlineCover(song)
+		a.covers.request(song, path, coverPriPlaying)
 		dec, format, ok := a.takeWarmedStream(path)
 		var err error
 		if !ok {
@@ -449,10 +590,15 @@ func (a *App) startOnlineAdvance(path string) {
 		}
 		a.actionQueue <- func() {
 			delete(a.onlinePending, path)
+			if !a.isCurrentPlayGen(gen) {
+				if dec != nil {
+					dec.Close()
+				}
+				return
+			}
 			if err != nil {
 				a.markOnlineFailure(path)
-				l.Warnf("online advance stream failed: %v (song %s)\n\n在线推进串流失败: %v（歌曲 %s）", err, song.Name, err, song.Name)
-				a.onlineStatus(uiText("Connection failed: ", "连接失败：") + err.Error())
+				a.handlePlayFailure(path, uiText("Connection failed: ", "连接失败：")+err.Error())
 				return
 			}
 			if a.player == nil || a.player.queue == nil {

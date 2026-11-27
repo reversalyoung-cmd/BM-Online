@@ -179,6 +179,18 @@ func (q *gaplessQueue) takeNext() *queuedSong {
 	return n
 }
 
+// nextPath returns the path of the prepared next song, if any.
+//
+// nextPath 返回已预备的下一首歌曲路径（如果有）。
+func (q *gaplessQueue) nextPath() string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.next == nil {
+		return ""
+	}
+	return q.next.path
+}
+
 // hasNext reports whether a handoff is armed.
 //
 // hasNext 报告是否已排入接续解码器。
@@ -229,6 +241,7 @@ func (q *gaplessQueue) takeErroredPath() string {
 // tickPlayback 每个 UI tick 执行一次，与当前可见页面无关：在队列无缝换源后
 // 同步状态、武装后台预解码，并在真实 EOF 时驱动兜底推进。
 func (a *App) tickPlayback() {
+	a.publishCoverPlayback()
 	if a.player == nil || len(a.Playlist) == 0 {
 		return
 	}
@@ -336,6 +349,9 @@ func (a *App) prepareNextIfNeeded() {
 			return
 		}
 
+		if song, ok := a.onlineSongFor(path); ok {
+			a.covers.request(song, path, coverPriUpcoming)
+		}
 		a.pendingMu.Lock()
 		if token != a.pendingToken {
 			a.pendingMu.Unlock()
@@ -439,6 +455,7 @@ func (a *App) handleAutoAdvance() {
 			break
 		}
 		a.MarkFileAsCorrupted(nextPath)
+		a.sendErrorNotification(uiText("Playback failed: ", "播放失败：") + err.Error())
 		np, ok2 := a.computeNextPath(nextPath)
 		if !ok2 || tried[np] {
 			dec = nil
@@ -472,6 +489,9 @@ func (a *App) handleAutoAdvance() {
 // finishAutoSongSwitch 在音频已切换歌曲（队列换源或推进）后应用播放历史、
 // 存储、MPRIS 与界面状态。
 func (a *App) finishAutoSongSwitch(path string) {
+	if song, ok := a.onlineSongFor(path); ok {
+		a.covers.request(song, path, coverPriPlaying)
+	}
 	if path == a.currentSongPath {
 		return
 	}

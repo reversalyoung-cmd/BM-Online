@@ -63,6 +63,14 @@ var errStreamStall = errors.New("stream stalled without data\n\n流停顿且无�
 // 超时后回退到静音。
 const streamPrerollTimeout = 400 * time.Millisecond
 
+// streamStopWait bounds how long a stop or a reposition waits for the fill
+// goroutine before it hands the work to a reaper, so a stalled network never
+// freezes the caller.
+//
+// streamStopWait 限制停止或重定位等待填充协程的时长，超时后把工作交给收割
+// 协程，使停顿的网络不会冻住调用方。
+const streamStopWait = 50 * time.Millisecond
+
 // httpRangeStream reads a remote file with open-ended HTTP range requests and
 // caches the chunks inside a moving window in memory, so playback never
 // touches the disk. One request streams continuously instead of one request
@@ -260,6 +268,9 @@ func (s *httpRangeStream) fetchStartLocked() (int64, bool) {
 // storeLocked 把流式字节追加到块缓存的指定偏移。流恢复后同一块可由多次追加
 // 填满。调用方必须持有 s.mu。
 func (s *httpRangeStream) storeLocked(at int64, data []byte) {
+	if s.closed || s.chunks == nil {
+		return
+	}
 	for len(data) > 0 {
 		idx := at / streamChunkSize
 		off := at - idx*streamChunkSize
@@ -381,8 +392,10 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from int64) (int64, er
 		n, err := readStalled(resp.Body, buf)
 		if n > 0 {
 			s.mu.Lock()
-			s.storeLocked(at, buf[:n])
-			s.cond.Broadcast()
+			if !s.closed {
+				s.storeLocked(at, buf[:n])
+				s.cond.Broadcast()
+			}
 			s.mu.Unlock()
 			at += int64(n)
 		}
@@ -394,10 +407,13 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from int64) (int64, er
 
 // readStalled fills one buffer from the body and aborts when no byte arrives
 // within the stall timeout. Every byte received resets the timeout, so a slow
-// but progressing network is never cut off while a true stall fails fast.
+// but progressing network is never cut off while a true stall fails fast. A
+// timed out read leaves its goroutine behind until the caller closes the
+// body, which releases it immediately.
 //
 // readStalled 从响应体填充一个缓冲区，停顿时限内无字节到达时中止。每收到字节
-// 就重置时限，慢但有进展的网络不会被切断，真停顿则快速失败。
+// 就重置时限，慢但有进展的网络不会被切断，真停顿则快速失败。超时的读取会留下
+// 一个协程，调用方关闭响应体后它立即退出。
 func readStalled(body io.Reader, buf []byte) (int, error) {
 	type readResult struct {
 		n   int
@@ -439,20 +455,22 @@ func readStalled(body io.Reader, buf []byte) (int, error) {
 // 停顿后的静音会保持到重新积攒 resumeAt 个采样，网络慢时表现为一次缓冲停顿，
 // 而不是断续。
 type bufferedStream struct {
-	src     beep.StreamSeekCloser
+	src      beep.StreamSeekCloser
 	resumeAt int64
 
-	mu       sync.Mutex
-	ch       chan [][2]float64
-	cur      [][2]float64
-	curOff   int
-	passed   int
-	queued   atomic.Int64
-	srcDone  atomic.Bool
+	mu        sync.Mutex
+	ch        chan [][2]float64
+	cur       [][2]float64
+	curOff    int
+	passed    int
+	queued    atomic.Int64
+	srcDone   atomic.Bool
 	buffering bool
-	quit     chan struct{}
-	done     chan struct{}
-	stopped  bool
+	quit      chan struct{}
+	done      chan struct{}
+	wantPos   int
+	stopped   bool
+	srcMu     sync.Mutex
 }
 
 // streamResumeBuffer is how much audio the buffer must hold again before
@@ -510,15 +528,6 @@ func (s *bufferedStream) startFillLocked() {
 	go s.fill(s.quit, s.done, s.ch)
 }
 
-// stopFillLocked stops the fill goroutine and waits for it to exit. The caller
-// must hold s.mu.
-//
-// stopFillLocked 停止填充协程并等待其退出。调用方必须持有 s.mu。
-func (s *bufferedStream) stopFillLocked() {
-	close(s.quit)
-	<-s.done
-}
-
 // fill pulls fixed size sample chunks from the source and queues them until
 // the generation is cancelled or the source ends.
 //
@@ -532,7 +541,9 @@ func (s *bufferedStream) fill(quit chan struct{}, done chan struct{}, ch chan []
 			return
 		default:
 		}
+		s.srcMu.Lock()
 		n, ok := s.src.Stream(buf)
+		s.srcMu.Unlock()
 		if n > 0 {
 			chunk := make([][2]float64, n)
 			copy(chunk, buf[:n])
@@ -617,28 +628,67 @@ func (s *bufferedStream) Position() int {
 	return s.passed
 }
 
-// Seek restarts the buffering at another sample position.
+// Seek repositions the stream. The wait for the fill goroutine is bounded:
+// when a stalled network keeps it blocked, a reaper finishes the reposition
+// later and the stream plays silence until the new position is in place. The
+// last requested position wins.
 //
-// Seek 在另一个采样位置重新开始缓冲。
+// Seek 重定位流。等待填充协程的时长有限：网络停顿卡住它时，收割协程稍后完成
+// 重定位，落地之前流输出静音。最后一次请求的位置生效。
 func (s *bufferedStream) Seek(p int) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stopped {
+		s.mu.Unlock()
 		return fmt.Errorf("stream is closed\n\n流已关闭")
 	}
-	s.stopFillLocked()
+	quit := s.quit
+	done := s.done
+	s.quit = nil
+	s.ch = nil
 	s.cur = nil
 	s.curOff = 0
 	s.buffering = false
-	s.queued.Store(0)
-	if err := s.src.Seek(p); err != nil {
-		s.startFillLocked()
-		return err
-	}
 	s.passed = p
-	s.startFillLocked()
-	s.prerollLocked()
+	s.wantPos = p
+	s.mu.Unlock()
+
+	if quit != nil {
+		close(quit)
+	}
+	if done == nil || waitDone(done, streamStopWait) {
+		s.finishSeek()
+		return nil
+	}
+	go func() {
+		<-done
+		s.finishSeek()
+	}()
 	return nil
+}
+
+// finishSeek repositions the source and restarts the fill. Source access is
+// serialized with the fill goroutine and it always targets the newest
+// requested position.
+//
+// finishSeek 重定位源并重启填充。源访问与填充协程串行化，
+// 目标始终是最新请求的位置。
+func (s *bufferedStream) finishSeek() {
+	s.mu.Lock()
+	pos := s.wantPos
+	s.mu.Unlock()
+	s.srcMu.Lock()
+	err := s.src.Seek(pos)
+	s.srcMu.Unlock()
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || s.ch != nil {
+		return
+	}
+	s.queued.Store(0)
+	s.startFillLocked()
 }
 
 // Err reports the last decode error of the source.
@@ -648,19 +698,41 @@ func (s *bufferedStream) Err() error {
 	return s.src.Err()
 }
 
-// Close stops the fill goroutine and closes the source stream.
+// Close stops the fill goroutine and closes the source stream. The source
+// closes first so a fill blocked on the network returns at once, and the wait
+// is bounded so a stalled network never freezes the caller.
 //
-// Close 停止填充协程并关闭源流。
+// Close 停止填充协程并关闭源流。先关源使阻塞在网络上的填充立即返回，
+// 等待时长有限，停顿的网络不会冻住调用方。
 func (s *bufferedStream) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stopped {
+		s.mu.Unlock()
 		return nil
 	}
 	s.stopped = true
-	s.stopFillLocked()
+	quit := s.quit
+	done := s.done
 	s.cur = nil
-	return s.src.Close()
+	s.mu.Unlock()
+
+	s.src.Close()
+	close(quit)
+	waitDone(done, streamStopWait)
+	return nil
+}
+
+// waitDone waits for a goroutine to finish at most the given duration and
+// reports whether it did.
+//
+// waitDone 等待协程结束最多给定时长，并报告它是否结束。
+func waitDone(done <-chan struct{}, timeout time.Duration) bool {
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // openSongStream resolves the playable URL of one online song and decodes it
@@ -757,11 +829,16 @@ func (r *rateStream) Position() int {
 	return r.scale(r.src.Position())
 }
 
-// Seek moves to a device rate sample position.
+// Seek moves to a device rate sample position and drops the resampler state
+// collected before the seek.
 //
-// Seek 跳到设备采样率单位的采样位置。
+// Seek 跳到设备采样率单位的采样位置，并丢弃跳转前积累的重采样状态。
 func (r *rateStream) Seek(p int) error {
-	return r.src.Seek(r.unscale(p))
+	if err := r.src.Seek(r.unscale(p)); err != nil {
+		return err
+	}
+	r.res.Reset()
+	return nil
 }
 
 // Close closes the source decoder.

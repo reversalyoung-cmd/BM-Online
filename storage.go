@@ -20,6 +20,8 @@ type StorageData struct {
 	PlaybackRate        *float64 `json:"playback_rate,omitempty"`
 	PlayMode            *int     `json:"play_mode,omitempty"`
 	Sort                *int     `json:"sort,omitempty"`
+	LyricsOpen          *bool    `json:"lyrics_open,omitempty"`
+	TransOpen           *bool    `json:"trans_open,omitempty"`
 	NameDisplayLibrary  *int     `json:"name_display_library,omitempty"`
 	NameDisplayPlaylist *int     `json:"name_display_playlist,omitempty"`
 	Page                *int     `json:"page,omitempty"`
@@ -73,6 +75,46 @@ func loadStorageData() (*StorageData, error) {
 // saveStorageData saves data to the storage.json file.
 //
 // saveStorageData 将数据保存到 storage.json 文件。
+// storageWriteQueue serializes the read-modify-write cycles of storage.json on
+// one background goroutine so slow disks never stall the interface. Jobs run
+// in the order they were queued.
+//
+// storageWriteQueue 在一个后台协程上串行执行 storage.json 的读改写，
+// 慢盘不阻塞界面。任务按入队顺序执行。
+var storageWriteQueue = make(chan func(), 64)
+
+func init() {
+	go func() {
+		for job := range storageWriteQueue {
+			job()
+		}
+	}()
+}
+
+// queueStorageWrite schedules a storage read-modify-write on the writer
+// goroutine. Failures are reported to the log.
+//
+// queueStorageWrite 把一次存储读改写投给写入协程。失败写入日志。
+func queueStorageWrite(job func() error) {
+	storageWriteQueue <- func() {
+		if err := job(); err != nil {
+			l.Warnf("storage write failed: %v\n\n存储写入失败: %v", err, err)
+		}
+	}
+}
+
+// flushStorageWrites waits until every queued storage write finished. The
+// startup reads and the exit path use it so no change is lost or read back
+// stale.
+//
+// flushStorageWrites 等待全部排入的存储写入完成。启动读取与退出路径使用它，
+// 避免丢变更或读回旧值。
+func flushStorageWrites() {
+	done := make(chan struct{})
+	storageWriteQueue <- func() { close(done) }
+	<-done
+}
+
 func saveStorageData(data *StorageData) error {
 	storagePath, err := getStoragePath()
 	if err != nil {
@@ -104,21 +146,80 @@ func saveStorageData(data *StorageData) error {
 // SaveLibraryPath saves the library path to the storage.json file.
 //
 // SaveLibraryPath 将音乐库路径保存到 storage.json 文件。
-func SaveLibraryPath(path string) error {
-	if GlobalConfig.App.SessionMemory < 1 {
+// SaveLyricsOpen remembers the lyric panel state across runs.
+//
+// SaveLyricsOpen 跨次运行记忆歌词面板状态。
+func SaveLyricsOpen(open bool) {
+	queueStorageWrite(func() error {
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for lyrics: %v\n\n无法加载歌词开关的存储数据: %v", err, err)
+		}
+		storageData.LyricsOpen = &open
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save lyrics state: %v\n\n无法保存歌词开关状态: %v", err, err)
+		}
 		return nil
-	}
+	})
+}
+
+// SaveTransOpen remembers whether lyric translations show across runs.
+//
+// SaveTransOpen 跨次运行记忆歌词翻译的显示状态。
+func SaveTransOpen(open bool) {
+	queueStorageWrite(func() error {
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for translation: %v\n\n无法加载翻译开关的存储数据: %v", err, err)
+		}
+		storageData.TransOpen = &open
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save translation state: %v\n\n无法保存翻译开关状态: %v", err, err)
+		}
+		return nil
+	})
+}
+
+// LoadTransOpen returns the translation display state of the last run. It is
+// on when nothing was saved yet.
+//
+// LoadTransOpen 返回上次运行的翻译显示状态。未保存时默认开启。
+func LoadTransOpen() bool {
 	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data: %v\n\n无法加载存储数据: %v", err, err)
+	if err != nil || storageData.TransOpen == nil {
+		return true
 	}
+	return *storageData.TransOpen
+}
 
-	storageData.LibraryPath = path
-
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save storage data: %v\n\n无法保存存储数据: %v", err, err)
+// LoadLyricsOpen returns the lyric panel state of the last run.
+//
+// LoadLyricsOpen 返回上次运行的歌词面板状态。
+func LoadLyricsOpen() bool {
+	storageData, err := loadStorageData()
+	if err != nil || storageData.LyricsOpen == nil {
+		return false
 	}
-	return nil
+	return *storageData.LyricsOpen
+}
+
+func SaveLibraryPath(path string) {
+	queueStorageWrite(func() error {
+		if GlobalConfig.App.SessionMemory < 1 {
+			return nil
+		}
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data: %v\n\n无法加载存储数据: %v", err, err)
+		}
+
+		storageData.LibraryPath = path
+
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save storage data: %v\n\n无法保存存储数据: %v", err, err)
+		}
+		return nil
+	})
 }
 
 // SavePlaylist saves the current playlist to the storage.json file.
@@ -141,27 +242,29 @@ func storedPath(libraryPath, songPath string) string {
 	return relPath
 }
 
-func SavePlaylist(playlist []string, libraryPath string) error {
-	if GlobalConfig.App.SessionMemory < 2 {
+func SavePlaylist(playlist []string, libraryPath string) {
+	queueStorageWrite(func() error {
+		if GlobalConfig.App.SessionMemory < 2 {
+			return nil
+		}
+
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for playlist: %v\n\n无法加载播放列表的存储数据: %v", err, err)
+		}
+
+		relativePlaylist := make([]string, len(playlist))
+		for i, songPath := range playlist {
+			relativePlaylist[i] = storedPath(libraryPath, songPath)
+		}
+
+		storageData.Playlist = relativePlaylist
+
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save playlist data: %v\n\n无法保存播放列表数据: %v", err, err)
+		}
 		return nil
-	}
-
-	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data for playlist: %v\n\n无法加载播放列表的存储数据: %v", err, err)
-	}
-
-	relativePlaylist := make([]string, len(playlist))
-	for i, songPath := range playlist {
-		relativePlaylist[i] = storedPath(libraryPath, songPath)
-	}
-
-	storageData.Playlist = relativePlaylist
-
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save playlist data: %v\n\n无法保存播放列表数据: %v", err, err)
-	}
-	return nil
+	})
 }
 
 // LoadPlaylist loads the playlist from the storage.json file.
@@ -200,27 +303,29 @@ func LoadPlaylist(libraryPath string) ([]string, error) {
 //
 // SavePlayHistory 将当前播放历史记录保存到 storage.json 文件。
 // 它将绝对路径转换为相对于音乐库根目录的相对路径。
-func SavePlayHistory(playHistory []string, libraryPath string) error {
-	if GlobalConfig.App.SessionMemory < 3 {
+func SavePlayHistory(playHistory []string, libraryPath string) {
+	queueStorageWrite(func() error {
+		if GlobalConfig.App.SessionMemory < 3 {
+			return nil
+		}
+
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for play history: %v\n\n无法加载播放历史的存储数据: %v", err, err)
+		}
+
+		relativePlayHistory := make([]string, len(playHistory))
+		for i, songPath := range playHistory {
+			relativePlayHistory[i] = storedPath(libraryPath, songPath)
+		}
+
+		storageData.PlayHistory = relativePlayHistory
+
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save play history data: %v\n\n无法保存播放历史数据: %v", err, err)
+		}
 		return nil
-	}
-
-	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data for play history: %v\n\n无法加载播放历史的存储数据: %v", err, err)
-	}
-
-	relativePlayHistory := make([]string, len(playHistory))
-	for i, songPath := range playHistory {
-		relativePlayHistory[i] = storedPath(libraryPath, songPath)
-	}
-
-	storageData.PlayHistory = relativePlayHistory
-
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save play history data: %v\n\n无法保存播放历史数据: %v", err, err)
-	}
-	return nil
+	})
 }
 
 // SaveCurrentSong saves the current playing song to the storage.json file.
@@ -228,28 +333,30 @@ func SavePlayHistory(playHistory []string, libraryPath string) error {
 //
 // SaveCurrentSong 将当前播放的歌曲保存到 storage.json 文件。
 // 它将绝对路径转换为相对于音乐库根目录的相对路径。
-func SaveCurrentSong(songPath string, libraryPath string) error {
-	if GlobalConfig.App.SessionMemory < 3 {
+func SaveCurrentSong(songPath string, libraryPath string) {
+	queueStorageWrite(func() error {
+		if GlobalConfig.App.SessionMemory < 3 {
+			return nil
+		}
+
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for current song: %v\n\n无法加载当前歌曲的存储数据: %v", err, err)
+		}
+
+		var relativePath string
+		if songPath != "" {
+			relativePath = storedPath(libraryPath, songPath)
+			storageData.CurrentSong = &relativePath
+		} else {
+			storageData.CurrentSong = nil
+		}
+
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save current song data: %v\n\n无法保存当前歌曲数据: %v", err, err)
+		}
 		return nil
-	}
-
-	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data for current song: %v\n\n无法加载当前歌曲的存储数据: %v", err, err)
-	}
-
-	var relativePath string
-	if songPath != "" {
-		relativePath = storedPath(libraryPath, songPath)
-		storageData.CurrentSong = &relativePath
-	} else {
-		storageData.CurrentSong = nil
-	}
-
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save current song data: %v\n\n无法保存当前歌曲数据: %v", err, err)
-	}
-	return nil
+	})
 }
 
 // LoadCurrentSong loads the current playing song from the storage.json file.
@@ -326,17 +433,19 @@ func resolveSortMode(mode int) int {
 // SaveSort saves the library sort mode to the storage.json file.
 //
 // SaveSort 将媒体库排序方式保存到 storage.json 文件。
-func SaveSort(sort int) error {
-	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data for sort: %v\n\n无法加载排序方式的存储数据: %v", err, err)
-	}
-	sortMode := resolveSortMode(sort)
-	storageData.Sort = &sortMode
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save sort data: %v\n\n无法保存排序方式数据: %v", err, err)
-	}
-	return nil
+func SaveSort(sort int) {
+	queueStorageWrite(func() error {
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for sort: %v\n\n无法加载排序方式的存储数据: %v", err, err)
+		}
+		sortMode := resolveSortMode(sort)
+		storageData.Sort = &sortMode
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save sort data: %v\n\n无法保存排序方式数据: %v", err, err)
+		}
+		return nil
+	})
 }
 
 // LoadSort returns the saved library sort mode, or the default sort when
@@ -359,21 +468,23 @@ func LoadSort() (int, error) {
 //
 // SaveNameDisplay 将歌曲名显示模式保存到 storage.json 文件。
 // 媒体库与播放列表各自独立设置。
-func SaveNameDisplay(library bool, mode int) error {
-	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data for name display: %v\n\n无法加载歌曲名显示模式的存储数据: %v", err, err)
-	}
-	value := resolveNameDisplayMode(mode)
-	if library {
-		storageData.NameDisplayLibrary = &value
-	} else {
-		storageData.NameDisplayPlaylist = &value
-	}
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save name display data: %v\n\n无法保存歌曲名显示模式数据: %v", err, err)
-	}
-	return nil
+func SaveNameDisplay(library bool, mode int) {
+	queueStorageWrite(func() error {
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for name display: %v\n\n无法加载歌曲名显示模式的存储数据: %v", err, err)
+		}
+		value := resolveNameDisplayMode(mode)
+		if library {
+			storageData.NameDisplayLibrary = &value
+		} else {
+			storageData.NameDisplayPlaylist = &value
+		}
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save name display data: %v\n\n无法保存歌曲名显示模式数据: %v", err, err)
+		}
+		return nil
+	})
 }
 
 // LoadNameDisplay returns the saved song name display mode for a page, or the
@@ -400,23 +511,25 @@ func LoadNameDisplay(library bool) (int, error) {
 // SavePlayMode saves the current play mode to the storage.json file.
 //
 // SavePlayMode 将当前播放模式保存到 storage.json 文件。
-func SavePlayMode(playMode int) error {
-	// Don't save mode 3 (memory) - it's not a real play mode
-	if playMode == 3 {
+func SavePlayMode(playMode int) {
+	queueStorageWrite(func() error {
+		// Don't save mode 3 (memory) - it's not a real play mode
+		if playMode == 3 {
+			return nil
+		}
+
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for play mode: %v\n\n无法加载播放模式的存储数据: %v", err, err)
+		}
+
+		storageData.PlayMode = &playMode
+
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save play mode data: %v\n\n无法保存播放模式数据: %v", err, err)
+		}
 		return nil
-	}
-
-	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data for play mode: %v\n\n无法加载播放模式的存储数据: %v", err, err)
-	}
-
-	storageData.PlayMode = &playMode
-
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save play mode data: %v\n\n无法保存播放模式数据: %v", err, err)
-	}
-	return nil
+	})
 }
 
 // LoadPlayMode loads the play mode from the storage.json file.
@@ -458,18 +571,20 @@ func LoadPlayMode() (int, error) {
 // SavePage saves the current page index to the storage.json file.
 //
 // SavePage 将当前页面索引保存到 storage.json 文件。
-func SavePage(page int) error {
-	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data for page: %v\n\n无法加载页面的存储数据: %v", err, err)
-	}
+func SavePage(page int) {
+	queueStorageWrite(func() error {
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for page: %v\n\n无法加载页面的存储数据: %v", err, err)
+		}
 
-	storageData.Page = &page
+		storageData.Page = &page
 
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save page data: %v\n\n无法保存页面数据: %v", err, err)
-	}
-	return nil
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save page data: %v\n\n无法保存页面数据: %v", err, err)
+		}
+		return nil
+	})
 }
 
 // LoadPage loads the page index from the storage.json file.
@@ -493,18 +608,20 @@ func LoadPage() (int, error) {
 // SaveOverrideLayout saves the player page layout override to the storage.json file.
 //
 // SaveOverrideLayout 将播放页布局覆盖保存到 storage.json 文件。
-func SaveOverrideLayout(overrideLayout int) error {
-	storageData, err := loadStorageData()
-	if err != nil {
-		return fmt.Errorf("could not load storage data for layout: %v\n\n无法加载布局的存储数据: %v", err, err)
-	}
+func SaveOverrideLayout(overrideLayout int) {
+	queueStorageWrite(func() error {
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for layout: %v\n\n无法加载布局的存储数据: %v", err, err)
+		}
 
-	storageData.OverrideLayout = &overrideLayout
+		storageData.OverrideLayout = &overrideLayout
 
-	if err := saveStorageData(storageData); err != nil {
-		return fmt.Errorf("could not save layout data: %v\n\n无法保存布局数据: %v", err, err)
-	}
-	return nil
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save layout data: %v\n\n无法保存布局数据: %v", err, err)
+		}
+		return nil
+	})
 }
 
 // LoadOverrideLayout loads the player page layout override from the

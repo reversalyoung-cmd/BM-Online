@@ -7,6 +7,7 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	_ "image/png"
+	"io"
 	"math"
 	"math/rand"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,24 +47,31 @@ type PlayerPage struct {
 	cellW, cellH                          int
 	imageTop, imageHeight, imageRightEdge int
 	coverColorR, coverColorG, coverColorB int
+	coverColorFromCover                   bool
 	useCoverColor                         bool
 	volumeDisplayTimer                    int
 	rateDisplayTimer                      int
 	notifDisplayTimer                     int
 	layoutIndicatorTicks                  int
 	overrideLayout                        LayoutType // Override layout (-1=none). / 覆盖布局（-1=无）。
+	showLyrics                            bool
+	showTrans                             bool
+	coverCacheFile                        string
+	lyrics                                playerLyrics
 	currentLayout                         LayoutType
 	lastLayoutSwitchTime                  time.Time // Debounce for layout switching. / 布局切换防抖。
 
 	// Per-song cover cache: decoded image, 960x960 normalized version and
 	// dominant color, keyed by song path to avoid re-decoding on every redraw.
-	coverCachePath  string
-	coverCacheImg   image.Image
-	coverCacheNorm  image.Image
-	coverCacheR     int
-	coverCacheG     int
-	coverCacheB     int
-	coverCacheValid bool
+	coverCachePath      string
+	coverCacheImg       image.Image
+	coverCacheR         int
+	coverCacheG         int
+	coverCacheB         int
+	coverCacheFromCover bool
+	coverCacheValid     bool
+	coverPrepPath       string
+	coverPrepRunning    bool
 
 	// Debounce mechanism for song switching. / 切歌防抖机制。
 	lastSwitchTime time.Time
@@ -79,6 +88,8 @@ func NewPlayerPage(app *App, flacPath string, cellW, cellH int, overrideLayout i
 		cellW:          cellW,
 		cellH:          cellH,
 		overrideLayout: LayoutType(overrideLayout),
+		showLyrics:     LoadLyricsOpen(),
+		showTrans:      LoadTransOpen(),
 		lastSwitchTime: time.Now().Add(-2 * time.Second),
 	}
 }
@@ -96,6 +107,32 @@ func (p *PlayerPage) UpdateSong(songPath string) {
 	p.imageTop = 0
 	p.imageHeight = 0
 	p.imageRightEdge = 0
+	p.lyrics = playerLyrics{}
+	if p.showLyrics && songPath != "" {
+		p.loadLyricsFor(songPath)
+	}
+}
+
+// ensureLyrics loads the lyrics of the current song when the panel opens
+// before they were needed.
+//
+// ensureLyrics 在面板先于需要打开时加载当前歌曲的歌词。
+func (p *PlayerPage) ensureLyrics() {
+	if p.lyrics.state == lyricsIdle && p.flacPath != "" {
+		p.loadLyricsFor(p.flacPath)
+	}
+}
+
+// songLineText returns the one line song name of the lyric layouts: the title
+// with the artist.
+//
+// songLineText 返回歌词版式的一行歌名：标题加歌手。
+func songLineText(songPath string) string {
+	title, artist, _ := getSongMetadata(songPath)
+	if artist == "" {
+		return title
+	}
+	return title + " - " + artist
 }
 
 // HandleKey handles user key presses for the player page.
@@ -123,6 +160,7 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 		if err := player.streamer.Seek(newPos); err != nil {
 			// ignore seek errors
 		}
+		player.resampler.Reset()
 		speaker.Unlock()
 		if mprisServer != nil {
 			mprisServer.NotifySeek(p.currentPositionInMicroseconds())
@@ -136,6 +174,7 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 		if err := player.streamer.Seek(newPos); err != nil {
 			// ignore seek errors
 		}
+		player.resampler.Reset()
 		speaker.Unlock()
 		if mprisServer != nil {
 			mprisServer.NotifySeek(p.currentPositionInMicroseconds())
@@ -220,6 +259,25 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 		}
 	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleLayout) && !p.app.forcedTextMode {
 		p.cycleLayout()
+	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleLyrics) {
+		p.showLyrics = !p.showLyrics
+		SaveLyricsOpen(p.showLyrics)
+		if p.showLyrics {
+			p.ensureLyrics()
+		}
+		// The lyric panel changes the shape of the text block, so the partial
+		// text refresh would leave the old rows on screen.
+		//
+		// 歌词面板改变文字块的形状，局部文字刷新会把旧行留在屏上。
+		p.View()
+		needsRedraw = false
+	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleTranslation) {
+		if p.showLyrics {
+			p.showTrans = !p.showTrans
+			SaveTransOpen(p.showTrans)
+		} else {
+			needsRedraw = false
+		}
 	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleNotifications) {
 		p.app.notificationsEnabled = !p.app.notificationsEnabled
 		p.notifDisplayTimer = 10
@@ -280,12 +338,12 @@ func (p *PlayerPage) displayEmptyState() {
 
 	fmt.Print("\x1b[2J\x1b[3J\x1b[H")
 
-	title := "Player"
-	titleX := (w - len(title)) / 2
+	title := uiText("Player", "播放器")
+	titleX := (w - runewidth.StringWidth(title)) / 2
 	fmt.Printf("\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 
-	msg := "PlayList is empty"
-	msg2 := "Add songs from the Media tab"
+	msg := uiText("PlayList is empty", "播放列表为空")
+	msg2 := uiText("Add songs from the Media tab", "从媒体库页面添加歌曲")
 	msgX := (w - runewidth.StringWidth(msg)) / 2
 	msg2X := (w - runewidth.StringWidth(msg2)) / 2
 	centerRow := h / 2
@@ -322,9 +380,7 @@ func (p *PlayerPage) cycleLayout() {
 	}
 
 	p.overrideLayout = nextLayout
-	if err := SaveOverrideLayout(int(nextLayout)); err != nil {
-		l.Warnf("Could not save layout: %v\n\n无法保存布局: %v", err, err)
-	}
+	SaveOverrideLayout(int(nextLayout))
 	p.layoutIndicatorTicks = layoutIndicatorTicks
 	p.View()
 }
@@ -377,7 +433,29 @@ func (p *PlayerPage) showLayoutIndicator() {
 // Tick is called periodically by the main loop to update dynamic elements like timers and progress bars.
 //
 // Tick 由主循环定期调用，以更新计时器和进度条等动态元素。
+// refreshLateCover reports whether the cover of the current song landed after
+// its render, so the fallback picture never sticks. The tick reconciles the
+// two every half second and catches any missed event.
+//
+// refreshLateCover 报告当前歌曲的封面是否在渲染之后才落盘，兜底图不会赖着
+// 不走。tick 每半秒对账一次，补上任何错过的事件。
+func (p *PlayerPage) refreshLateCover() bool {
+	if p.flacPath == "" || onlineCoverFileFor == nil {
+		return false
+	}
+	coverPath := onlineCoverFileFor(p.flacPath)
+	if coverPath == "" || coverPath == p.coverCacheFile {
+		return false
+	}
+	p.coverCacheValid = false
+	p.coverCacheFromCover = false
+	return true
+}
+
 func (p *PlayerPage) Tick() {
+	if p.refreshLateCover() {
+		p.app.refreshCurrentView()
+	}
 	if p.volumeDisplayTimer > 0 {
 		p.volumeDisplayTimer--
 	}
@@ -490,6 +568,7 @@ func (p *PlayerPage) tryPlayNextSong(currentIndex, nextIndex int) {
 			return
 		}
 		p.app.MarkFileAsCorrupted(nextSong)
+		p.app.sendErrorNotification(uiText("Playback failed: ", "播放失败：") + err.Error())
 
 		nextIndex = (nextIndex + 1) % len(p.app.Playlist)
 
@@ -571,6 +650,7 @@ func (p *PlayerPage) tryPlayPreviousSong(currentIndex, prevIndex int) {
 			return
 		}
 		p.app.MarkFileAsCorrupted(prevSong)
+		p.app.sendErrorNotification(uiText("Playback failed: ", "播放失败：") + err.Error())
 
 		if prevIndex == 0 {
 			prevIndex = len(p.app.Playlist) - 1
@@ -706,7 +786,9 @@ func (p *PlayerPage) playRandomSong() {
 
 	randomIndex := p.app.pickRandomIndex(p.flacPath)
 
-	p.app.PlaySongWithSwitchAndRender(p.app.Playlist[randomIndex], true, true)
+	if err := p.app.PlaySongWithSwitchAndRender(p.app.Playlist[randomIndex], true, true); err != nil {
+		p.app.handlePlayFailure(p.app.Playlist[randomIndex], uiText("Playback failed: ", "播放失败：")+err.Error())
+	}
 
 	p.lastSwitchTime = time.Now()
 }
@@ -736,12 +818,8 @@ func (p *PlayerPage) playSongFromHistory(songPath string, switchToPlayer bool) e
 		}
 	}
 
-	streamer, format, err := decodeAudioFile(songPath)
-	if err != nil {
-		p.app.MarkFileAsCorrupted(songPath)
-		return fmt.Errorf("Failed to decode audio: %v\n\n解码音频失败: %v", err, err)
-	}
-	return p.app.playDecodedSong(songPath, streamer, format, switchToPlayer, true, false, true)
+	p.app.decodeLocalAsync(songPath, switchToPlayer, true, false, true)
+	return nil
 }
 
 // playNextInRandomMode handles the logic for "next" in random mode by using play history.
@@ -856,10 +934,13 @@ func saveCoverArt(audioPath string) string {
 }
 
 // tempCoverFiles tracks temporary cover files created at runtime so they can
-// be removed on exit.
+// be removed on exit. The main thread and the MPRIS goroutines share it under
+// tempCoverMu.
 //
 // tempCoverFiles 记录运行时创建的临时封面文件，以便退出时删除。
+// 主线程与 MPRIS 协程在 tempCoverMu 保护下共享。
 var tempCoverFiles []string
+var tempCoverMu sync.Mutex
 
 // tempCoverKeep is the number of newest temporary cover files kept during a
 // run: the current cover, the cover of the prepared next song and slack for a
@@ -875,6 +956,8 @@ const tempCoverKeep = 4
 // trackTempCoverFile 登记临时封面文件用于退出时清理，并删除比最新 tempCoverKeep
 // 个更旧的封面文件。
 func trackTempCoverFile(path string) {
+	tempCoverMu.Lock()
+	defer tempCoverMu.Unlock()
 	tempCoverFiles = append(tempCoverFiles, path)
 	if len(tempCoverFiles) <= tempCoverKeep {
 		return
@@ -889,6 +972,8 @@ func trackTempCoverFile(path string) {
 //
 // cleanupTempCoverFiles 删除所有已登记的临时封面文件。
 func cleanupTempCoverFiles() {
+	tempCoverMu.Lock()
+	defer tempCoverMu.Unlock()
 	for _, path := range tempCoverFiles {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			l.Warnf("could not remove temp cover file: %v\n\n警告: 无法删除临时封面文件: %v", err, err)
@@ -971,6 +1056,9 @@ func (p *PlayerPage) updateRightPanel(w int) {
 	titleRow := p.imageTop + partHeight + partHeight/2 - 1
 	albumRow := titleRow + 2
 	progressRow := p.imageTop + (2 * partHeight) + partHeight/2
+	if p.showLyrics {
+		progressRow += lyricNameGapRows
+	}
 
 	if progressRow-albumRow < 1 {
 		return
@@ -982,7 +1070,13 @@ func (p *PlayerPage) updateRightPanel(w int) {
 		progressRow = p.imageTop + p.imageHeight - 1
 	}
 
-	p.drawSongInfo(titleRow, centerCol, panelWidth-2)
+	if p.showLyrics {
+		nameRow := progressRow - 2
+		p.drawSongLine(nameRow, centerCol, panelWidth-2, songLineText(p.flacPath))
+		p.drawLyricsWindow(p.imageTop+1, nameRow-1-(p.imageTop+1), centerCol, panelWidth-2, p.getColorCode())
+	} else {
+		p.drawSongInfo(titleRow, centerCol, panelWidth-2)
+	}
 
 	p.drawProgressBar(progressRow, centerCol-bar/2, bar, p.getColorCode())
 }
@@ -1006,9 +1100,14 @@ func (p *PlayerPage) drawSongInfo(infoRow, centerCol, maxTextWidth int) {
 	artistWidth := runewidth.StringWidth(artist)
 	albumWidth := runewidth.StringWidth(album)
 
-	fmt.Printf("\x1b[%d;%dH\x1b[K%s\x1b[1m%s\x1b[0m", infoRow, centerCol-titleWidth/2, colorCode, title)
-	fmt.Printf("\x1b[%d;%dH\x1b[K%s%s\x1b[0m", infoRow+1, centerCol-artistWidth/2, colorCode, artist)
-	fmt.Printf("\x1b[%d;%dH\x1b[K%s%s\x1b[0m", infoRow+2, centerCol-albumWidth/2, colorCode, album)
+	band := max(maxTextWidth, titleWidth, artistWidth, albumWidth)
+	left := max(centerCol-band/2, 1)
+	fmt.Printf("\x1b[%d;%dH\x1b[K", infoRow, left)
+	fmt.Printf("\x1b[%d;%dH%s\x1b[1m%s\x1b[0m", infoRow, max(centerCol-titleWidth/2, 1), colorCode, title)
+	fmt.Printf("\x1b[%d;%dH\x1b[K", infoRow+1, left)
+	fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", infoRow+1, max(centerCol-artistWidth/2, 1), colorCode, artist)
+	fmt.Printf("\x1b[%d;%dH\x1b[K", infoRow+2, left)
+	fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", infoRow+2, max(centerCol-albumWidth/2, 1), colorCode, album)
 }
 
 // updateNarrowStatus renders text and progress for the narrow layouts. The
@@ -1020,13 +1119,19 @@ func (p *PlayerPage) drawSongInfo(infoRow, centerCol, maxTextWidth int) {
 // 自动窄屏布局与窄屏覆盖模式的元素位置完全一致；行号来自放置封面的同一
 // narrowRows 版面。
 func (p *PlayerPage) updateNarrowStatus(w, h int) {
-	_, infoRow, progressRow := narrowRows(p.imageHeight, h)
+	imageTop, infoRow, progressRow := narrowRows(p.imageHeight, h)
 
 	virtualWidth := min(GlobalConfig.App.ProgressBarWidth+2*progressBarPad, w)
 	offset := (w - virtualWidth) / 2
 	centerCol := offset + virtualWidth/2
 
-	p.drawSongInfo(infoRow, centerCol, virtualWidth-2)
+	if p.showLyrics {
+		nameRow := max(infoRow-lyricNameGapRows, imageTop+1)
+		p.drawSongLine(nameRow, centerCol, virtualWidth-2, songLineText(p.flacPath))
+		p.drawLyricsWindow(infoRow+1, min(4, progressRow-infoRow-1), centerCol, virtualWidth-2, p.getColorCode())
+	} else {
+		p.drawSongInfo(infoRow, centerCol, virtualWidth-2)
+	}
 
 	bar := progressBarWidth(w)
 	progressBarStartCol := centerCol - bar/2
@@ -1049,7 +1154,29 @@ func textBlockStartRow(h, contentHeight int) int {
 // the text-only layout.
 //
 // updateTextOnlyMode 为纯文本布局渲染居中的文本块与进度条。
+// drawTextLyricsLayout renders the lyric form of the plain text layouts: the
+// song name near the top and the progress bar near the bottom with the lyric
+// window between them, one blank row on each side. The window takes about
+// three fifths of the height.
+//
+// drawTextLyricsLayout 渲染纯文本版式的歌词形态：歌名在上部、进度条在下部，
+// 歌词窗居其间，上下各隔一空行。窗口约占高度的五分之三。
+func (p *PlayerPage) drawTextLyricsLayout(w, h int) {
+	bar := progressBarWidth(w)
+	progressBarStartCol := (w - bar) / 2
+	lyricRows := min(max(h*3/5, 3), h-6)
+	top := textBlockStartRow(h, lyricRows+4)
+	p.drawSongLine(top, w/2, w-2, songLineText(p.flacPath))
+	p.drawLyricsWindow(top+2, lyricRows, w/2, w-2, p.getColorCode())
+	p.drawProgressBar(top+lyricRows+3, progressBarStartCol, bar, p.getColorCode())
+}
+
 func (p *PlayerPage) updateTextOnlyMode(w, h int) {
+	if p.showLyrics {
+		p.drawTextLyricsLayout(w, h)
+		return
+	}
+
 	infoRow := textBlockStartRow(h, textOnlyBlockHeight)
 	p.drawSongInfo(infoRow, w/2, w-2)
 
@@ -1067,12 +1194,16 @@ func (p *PlayerPage) updateTextOnlyMode(w, h int) {
 //
 // updateSwitchTextMode 为 O 键循环到的文本布局渲染居中的文字与进度条。
 func (p *PlayerPage) updateSwitchTextMode(w, h int) {
-	infoRow := textBlockStartRow(h, switchTextBlockHeight)
-	p.drawSongInfo(infoRow, w/2, w-2)
-
 	bar := progressBarWidth(w)
 	progressBarStartCol := (w - bar) / 2
 
+	if p.showLyrics {
+		p.drawTextLyricsLayout(w, h)
+		return
+	}
+
+	infoRow := textBlockStartRow(h, switchTextBlockHeight)
+	p.drawSongInfo(infoRow, w/2, w-2)
 	p.drawProgressBar(infoRow+switchTextBlockHeight-1, progressBarStartCol, bar, p.getColorCode())
 }
 
@@ -1186,6 +1317,43 @@ func (p *PlayerPage) getColorCode() string {
 	return "\x1b[37m"
 }
 
+// lyricTransLuma is the Rec.709 brightness that the lyric translation rows keep.
+//
+// lyricTransLuma 是歌词翻译行保持的 Rec.709 亮度。
+const lyricTransLuma = 90.0
+
+// darkCoverColor scales a cover color to the translation brightness while its
+// hue and saturation stay. Channels clamp at 255, so a saturated primary keeps
+// its own darker brightness instead of washing out.
+//
+// darkCoverColor 把封面颜色缩放到翻译行的亮度，色相与饱和度保持不变。
+// 通道上限为 255，饱和的原色维持自身更暗的亮度，不会发白。
+func darkCoverColor(r8, g8, b8 int) (int, int, int) {
+	luma := colorLuma(r8, g8, b8)
+	if luma <= 0 {
+		return r8, g8, b8
+	}
+	scale := lyricTransLuma / luma
+	scaleChannel := func(v int) int {
+		return min(max(int(float64(v)*scale+0.5), 0), 255)
+	}
+	return scaleChannel(r8), scaleChannel(g8), scaleChannel(b8)
+}
+
+// transColorCode returns the ANSI color of the lyric translation rows: the
+// cover color at a fixed dark brightness. Without a color taken from the cover,
+// or while the text color is forced white, it falls back to dim gray.
+//
+// transColorCode 返回歌词翻译行的 ANSI 颜色：封面颜色，亮度固定在深色档。
+// 封面没有给出颜色，或文字颜色被强制为白色时，回退到暗灰。
+func (p *PlayerPage) transColorCode() string {
+	if !p.useCoverColor || !p.coverColorFromCover {
+		return "\x1b[90m\x1b[2m"
+	}
+	r, g, b := darkCoverColor(p.coverColorR, p.coverColorG, p.coverColorB)
+	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", r, g, b)
+}
+
 // --- Misc Helper Functions ---
 
 // parseMetadataFromFilename attempts to extract artist and title from filename.
@@ -1264,12 +1432,13 @@ func getCellSize() (width, height int, err error) {
 }
 
 // songMetaCache caches parsed tags per file path, so repeated draws do not
-// reopen and re-parse the audio file. Populated and read on the main thread
-// only.
+// reopen and re-parse the audio file. The main thread and the MPRIS
+// goroutines share it under songMetaMu.
 //
 // songMetaCache 按文件路径缓存解析出的标签，避免重复绘制时反复打开并解析
-// 音频文件。仅在主线程读写。
+// 音频文件。主线程与 MPRIS 协程在 songMetaMu 保护下共享。
 var songMetaCache = make(map[string]songMeta)
+var songMetaMu sync.RWMutex
 
 type songMeta struct {
 	title, artist, album string
@@ -1281,17 +1450,24 @@ type songMeta struct {
 // getSongMetadata 返回歌曲的标题、艺术家与专辑，必要时回退到从文件名解析；
 // 结果按路径缓存。
 func getSongMetadata(flacPath string) (title, artist, album string) {
-	if m, ok := songMetaCache[flacPath]; ok {
+	songMetaMu.RLock()
+	m, ok := songMetaCache[flacPath]
+	songMetaMu.RUnlock()
+	if ok {
 		return m.title, m.artist, m.album
 	}
 	if onlineMetaFor != nil {
 		if song, ok := onlineMetaFor(flacPath); ok {
+			songMetaMu.Lock()
 			songMetaCache[flacPath] = songMeta{song.Name, song.Artists, song.Album}
+			songMetaMu.Unlock()
 			return song.Name, song.Artists, song.Album
 		}
 	}
 	title, artist, album = readSongMetadata(flacPath)
+	songMetaMu.Lock()
 	songMetaCache[flacPath] = songMeta{title, artist, album}
+	songMetaMu.Unlock()
 	return title, artist, album
 }
 
@@ -1348,26 +1524,64 @@ func readSongMetadata(flacPath string) (title, artist, album string) {
 // 淘汰黑、灰两族，取剩余最大族中最亮的常见颜色，
 // 保证文字在深色终端上可见；封面仅剩暗色族时回退到配置的默认颜色。
 func analyzeCoverColor(img image.Image) (r, g, b int) {
+	r, g, b, ok := analyzeCoverColorSources(img)
+	if !ok {
+		return GlobalConfig.App.DefaultColorR, GlobalConfig.App.DefaultColorG, GlobalConfig.App.DefaultColorB
+	}
+	return r, g, b
+}
+
+// coverAnalyzeSize is the longest side of the image the cover color is
+// analyzed from. A 64 pixel square holds 4096 pixels, so the count map stays
+// small and the analysis costs a fraction of a millisecond instead of walking
+// every pixel of a 1500 pixel cover.
+//
+// coverAnalyzeSize 是封面取色所用图像的最长边。64 像素见方只有 4096 个像素，
+// 计数映射保持很小，取色耗时降到毫秒以下，不再遍历 1500 像素封面的每个像素。
+const coverAnalyzeSize = 64
+
+// coverAnalysisImage returns an image no larger than coverAnalyzeSize on its
+// longest side. Nearest neighbour keeps the exact pixels, so a bright cover
+// pixel still passes the text color filter.
+//
+// coverAnalysisImage 返回最长边不超过 coverAnalyzeSize 的图像。
+// 最近邻保留精确像素，封面里的亮色像素仍能通过文字颜色筛选。
+func coverAnalysisImage(img image.Image) image.Image {
 	bounds := img.Bounds()
-	colorCount := make(map[[3]int]int)
+	if bounds.Dx() <= coverAnalyzeSize && bounds.Dy() <= coverAnalyzeSize {
+		return img
+	}
+	return resize.Thumbnail(coverAnalyzeSize, coverAnalyzeSize, img, resize.NearestNeighbor)
+}
+
+// analyzeCoverColorSources returns the dominant cover color and reports whether
+// the cover itself decided it. A cover with only dark families reports false,
+// so a caller that wants the pure cover color can fall back on its own.
+//
+// analyzeCoverColorSources 返回封面主色，并报告该颜色是否由封面本身决定。
+// 只有暗色族的封面返回 false，需要纯封面色的调用方可以自行回退。
+func analyzeCoverColorSources(img image.Image) (r, g, b int, ok bool) {
+	small := coverAnalysisImage(img)
+	bounds := small.Bounds()
+	colorCount := make(map[[3]int]int, coverAnalyzeSize*coverAnalyzeSize)
 
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			pr, pg, pb, _ := img.At(x, y).RGBA()
+			pr, pg, pb, _ := small.At(x, y).RGBA()
 			r8, g8, b8 := int(pr>>8), int(pg>>8), int(pb>>8)
 			if isTextColorPixel(r8, g8, b8) {
-				colorCount[[3]int{r8, g8, b8}]++
+				colorCount[[3]int{quantizeChannel(r8), quantizeChannel(g8), quantizeChannel(b8)}]++
 			}
 		}
 	}
 
-	if color, ok := mostFrequentColor(colorCount); ok {
-		return color[0], color[1], color[2]
+	if color, found := mostFrequentColor(colorCount); found {
+		return color[0], color[1], color[2], true
 	}
-	if r8, g8, b8, ok := coverGroupColor(img); ok {
-		return r8, g8, b8
+	if r8, g8, b8, found := coverGroupColor(small); found {
+		return r8, g8, b8, true
 	}
-	return GlobalConfig.App.DefaultColorR, GlobalConfig.App.DefaultColorG, GlobalConfig.App.DefaultColorB
+	return 0, 0, 0, false
 }
 
 // mostFrequentColor returns the color with the largest count and reports
@@ -1620,6 +1834,27 @@ func decodeAudioFile(filePath string) (beep.StreamSeekCloser, beep.Format, error
 
 // getCoverFromAudioFile extracts cover art from an audio file.
 //
+// coverDecodeMaxPixels caps the pixels of one image before it is decoded, so a
+// pathological file cannot allocate a raster of hundreds of megabytes. Every
+// music cover stays far below it: a 4000 pixel square is 16 megapixels.
+//
+// coverDecodeMaxPixels 限制一张图片解码前的像素数，异常文件不会分配几百兆的
+// 位图。音乐封面远低于该值：4000 像素见方是 16 兆像素。
+const coverDecodeMaxPixels = 25_000_000
+
+// imageTooLarge reads the header of an image and reports whether its raster
+// would exceed maxPixels. The caller rewinds the reader before decoding.
+//
+// imageTooLarge 读取图片文件头，报告其位图是否会超过 maxPixels。
+// 调用方在解码前把读取器回卷。
+func imageTooLarge(r io.Reader, maxPixels int64) (bool, error) {
+	config, _, err := image.DecodeConfig(r)
+	if err != nil {
+		return false, err
+	}
+	return int64(config.Width)*int64(config.Height) > maxPixels, nil
+}
+
 // getCoverFromAudioFile 从音频文件中提取封面图片。
 func getCoverFromAudioFile(filePath string) image.Image {
 	f, err := os.Open(filePath)
@@ -1635,6 +1870,11 @@ func getCoverFromAudioFile(filePath string) image.Image {
 
 	pic := m.Picture()
 	if pic == nil {
+		return nil
+	}
+
+	tooLarge, err := imageTooLarge(bytes.NewReader(pic.Data), coverDecodeMaxPixels)
+	if err != nil || tooLarge {
 		return nil
 	}
 
@@ -1656,12 +1896,59 @@ func loadImageFile(filePath string) (image.Image, error) {
 	}
 	defer f.Close()
 
+	tooLarge, err := imageTooLarge(f, coverDecodeMaxPixels)
+	if err != nil {
+		return nil, err
+	}
+	if tooLarge {
+		return nil, fmt.Errorf("image %s exceeds %d pixels", filePath, coverDecodeMaxPixels)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+
 	img, _, err := image.Decode(f)
 	if err != nil {
 		return nil, err
 	}
 
 	return img, nil
+}
+
+// folderCoverCacheLimit is the number of directories whose cover choice is
+// remembered. Beyond it the cache starts over.
+//
+// folderCoverCacheLimit 是记住封面选择的目录数量。超出后缓存重新开始。
+const folderCoverCacheLimit = 512
+
+var (
+	folderCoverMu sync.Mutex
+	folderCover   = make(map[string]string, folderCoverCacheLimit)
+)
+
+// folderCoverFor returns the image one directory serves as its cover and picks
+// one at random the first time. The choice is remembered, so every song of an
+// album shows the same picture. A choice missing from the current listing is
+// replaced, and a full cache starts over.
+//
+// folderCoverFor 返回一个目录选作封面的图片，第一次随机选一张。选择被记住，
+// 同一专辑的每首歌显示同一张。已不在当前列表中的选择会被替换，缓存满时重新开始。
+func folderCoverFor(dir string, candidates []string) string {
+	folderCoverMu.Lock()
+	defer folderCoverMu.Unlock()
+	if len(candidates) == 0 {
+		return ""
+	}
+	if path, ok := folderCover[dir]; ok && slices.Contains(candidates, path) {
+		return path
+	}
+	if len(folderCover) >= folderCoverCacheLimit {
+		clear(folderCover)
+	}
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	picked := candidates[rng.Intn(len(candidates))]
+	folderCover[dir] = picked
+	return picked
 }
 
 // getFolderCoverImage searches for image files (jpg, jpeg, png) in the same directory as the audio file.
@@ -1706,14 +1993,12 @@ func getFolderCoverImage(audioPath string) image.Image {
 		}
 	}
 
-	var selectedImage string
+	candidates := imageFiles
 	if len(priorityImageFiles) > 0 {
-		rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-		selectedImage = priorityImageFiles[rng.Intn(len(priorityImageFiles))]
-	} else if len(imageFiles) > 0 {
-		rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-		selectedImage = imageFiles[rng.Intn(len(imageFiles))]
-	} else {
+		candidates = priorityImageFiles
+	}
+	selectedImage := folderCoverFor(dir, candidates)
+	if selectedImage == "" {
 		return nil
 	}
 

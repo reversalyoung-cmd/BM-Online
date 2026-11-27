@@ -48,6 +48,8 @@ var helpDescriptions = map[string][2]string{
 	"Player.Reset":               {"Reset playback", "重置播放进度"},
 	"Player.ToggleLayout":        {"Toggle layout", "切换布局"},
 	"Player.ToggleNotifications": {"Toggle notifications", "切换通知"},
+	"Player.ToggleLyrics":        {"Toggle lyrics", "切换歌词"},
+	"Player.ToggleTranslation":   {"Toggle lyric translation", "切换歌词翻译"},
 
 	"PlayList.NavUp":           {"Navigate up", "向上导航"},
 	"PlayList.NavDown":         {"Navigate down", "向下导航"},
@@ -66,11 +68,11 @@ var helpDescriptions = map[string][2]string{
 	"Media.PlaySong":        {"Run the entry under the cursor", "执行光标处的条目"},
 	"Media.ToggleSelect":    {"Add or remove from playlist", "加入或移出播放列表"},
 	"Media.ToggleSelectAll": {"Toggle select all", "全选/取消全选"},
-	"Media.Search":          {"Search the media library", "搜索媒体库"},
+	"Media.Search":          {"Filter this level or search online on the root", "过滤当前层，根层打开在线搜索"},
 	"Media.Sort":            {"Toggle sort mode", "切换排序方式"},
 	"Media.NameDisplay":     {"Toggle song name display", "切换歌曲名显示"},
-	"Media.ConfirmSearch":   {"Confirm search", "确认搜索"},
-	"Media.EscapeSearch":    {"Exit search", "退出搜索"},
+	"Media.ConfirmSearch":   {"Confirm search, keep the filter", "确认搜索，保留过滤"},
+	"Media.EscapeSearch":    {"Close the search box, then clear the filter", "关闭搜索框，再按一次清除过滤"},
 	"Media.SearchBackspace": {"Delete search character", "删除搜索字符"},
 }
 

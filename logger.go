@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 )
 
 const (
@@ -22,7 +23,35 @@ const (
 )
 
 type Logger struct {
+	mu  sync.Mutex
 	out *os.File
+
+	afterWriteMu sync.Mutex
+	afterWrite   func()
+}
+
+// SetAfterWrite registers a hook that runs after every log write, or clears it
+// with nil. The terminal UI uses it to repaint once a log line landed on the
+// screen, so wrapped log text never lingers over the interface.
+//
+// SetAfterWrite 注册每次日志写入后运行的钩子，传 nil 清除。
+// 终端界面用它在日志落屏后重绘一次，避免换行的残留文字压在界面上。
+func (l *Logger) SetAfterWrite(hook func()) {
+	l.afterWriteMu.Lock()
+	defer l.afterWriteMu.Unlock()
+	l.afterWrite = hook
+}
+
+// runAfterWrite invokes the registered hook outside the write lock.
+//
+// runAfterWrite 在写锁之外调用已注册的钩子。
+func (l *Logger) runAfterWrite() {
+	l.afterWriteMu.Lock()
+	hook := l.afterWrite
+	l.afterWriteMu.Unlock()
+	if hook != nil {
+		hook()
+	}
 }
 
 func newLogger() *Logger {
@@ -33,16 +62,22 @@ func newLogger() *Logger {
 // part with the colored tag, so bilingual messages render with one prefix
 // per language instead of a single shared prefix.
 func (l *Logger) writeLine(prefix, color, msg string) {
+	l.mu.Lock()
 	for part := range strings.SplitSeq(msg, "\n\n") {
 		if strings.TrimSpace(part) == "" {
 			continue
 		}
 		fmt.Fprintln(l.out, color+prefix+colorReset+" "+part)
 	}
+	l.mu.Unlock()
+	l.runAfterWrite()
 }
 
 func (l *Logger) writeNoNewline(prefix, color, msg string) {
+	l.mu.Lock()
 	fmt.Fprint(l.out, color+prefix+colorReset+" "+msg)
+	l.mu.Unlock()
+	l.runAfterWrite()
 }
 
 func (l *Logger) Prompt(msg string)  { l.writeLine(prefixPrompt, colorBlue, msg) }

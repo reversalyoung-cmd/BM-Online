@@ -14,13 +14,15 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Playback speed from 0.1x to 4.0x
 - Speaker sample rate switches for every song
 - Gapless playback. MP3 files get the encoder delay and the end padding trimmed
+- Local files decode in the background, so switching songs never freezes the interface
+- Playback errors show up as system notifications; the broken song is skipped automatically
 
 ### Media library
 
 ![](images/image2.png)
 
 - One tree holds the online catalog and the local music browsing, with a preview column
-- Every row starts with a type icon: `❤` liked songs, `✦` folder, `☰` playlist, `☀` daily recommendations, `⚑` personal radar, `⌂` local music, `♫` song, `✉` QR code login, `✕` log out
+- Every row starts with a type icon: `♥` liked songs, `★` daily recommendations, `⚑` personal radar, `▣` my music and folders, `☰` playlist, `▤` album, `■` local music, `♪` song, `◆` search category, `✉` QR code login, `✕` log out. Every glyph has display width one and the same visual weight
 - QR code login, session stored in `~/.config/BM-online/ncm_cookie.json`
 - Playlist info lives in flat text indexes: the tree and the previews read them without a network wait
 - `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing without opening the song list. In shuffle mode the starting song is picked at random
@@ -31,8 +33,15 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - An underrun buffers silently and playback resumes after 2 seconds of audio, so a thin network shows a pause instead of a stutter
 - The audio device locks to the sample rate of the first song and later songs resample to it, so song switches never reopen the device
 - Hovering a song or a playlist warms its stream in the background; pressing play starts almost at once
-- The search covers local files and online tracks in one result list
+- A song switch silences the current track at once, so every press answers immediately while the next stream opens. Repeat presses switch one song each
+- Desktop notifications collapse to the last song of a burst, so a long press notifies once
+- `/` searches: on the root level it opens the online search screen; on every other level it filters that level in place and only the matching rows stay visible
+- The filter box sits on the last row and matches while you type. `enter` and `esc` both close it and keep the filter; the next `esc` clears the filter
+- The online search screen takes a query on `enter`. The left column lists the five scopes: songs, artists, albums, playlists and lyrics. The right column follows the cursor with that scope's results, with no row limit
+- On the online search screen `/` starts a new query, `esc` walks out to the tree, and `tab` leaves the screen but never enters it
 - The first program start after a boot caches every daily recommend cover
+- Cover downloads run by priority: the playing song first, upcoming songs next and the daily batch last
+- A lyric panel on the player page, toggled with `Y` and remembered across runs. Synced lines follow the playback position. The current line keeps its translation first and the surrounding lines fill the rest by importance. Translation rows use a dark version of the cover color and fall back to dim gray when the cover yields none. Translations can be hidden with `T` and lyrics are cached under the index directory
 
 ### Terminal UI
 
@@ -133,13 +142,13 @@ Tree structure:
 
 ```text
 Media
-├── liked songs/
-├── my music/
-│   ├── playlist A/
+├── liked songs ›
+├── my music ›
+│   ├── playlist A ›
 │   └── ...
-├── daily recommendations/
-├── local music/
-├── personal radar/
+├── daily recommendations ›
+├── local music ›
+├── personal radar ›
 └── QR code login
 ```
 
@@ -182,7 +191,11 @@ The configuration file supports full key remapping with a single key or a list o
 
 ### Icons
 
-Player UI icons configure in the `[icons]` section. Named icon sets per terminal are supported, and `icons = "auto"` picks one automatically.
+Player UI icons and media tree icons configure in the `[icons]` section. Named icon sets per terminal are supported, and `icons = "auto"` picks one automatically.
+
+Player keys: `play`, `pause`, `progress_filled`, `progress_empty`, `repeat_one`, `repeat_all`, `shuffle`, `notifications_on`, `notifications_off`.
+
+Media keys: `media_song`, `media_local_root`, `media_folder`, `media_playlist`, `media_liked`, `media_daily`, `media_radar`, `media_album`, `media_account_in`, `media_account_out`, `media_search_cat`, `media_unknown`. Keep each value one column wide.
 
 ## Data storage
 
@@ -222,7 +235,7 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 | `Enter` | Run the entry: a song joins the playlist and plays, a playlist folder replaces the playlist and starts playing without opening the song list. Shuffle mode picks the starting song at random |
 | `Space` | Add to or remove from the playlist |
 | `E` | Toggle selection of all items |
-| `F` / `/` | Search local files and online tracks |
+| `F` / `/` | Filter the current level; open the online search on the root |
 | `,` | Cycle the sort mode |
 | `.` | Cycle the song name display mode |
 
@@ -244,6 +257,8 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 | `O` | Cycle layout mode |
 | `N` | Toggle desktop notifications |
 | `Backspace` | Reset volume and speed |
+| `Y` | Toggle the lyric panel |
+| `T` | Toggle the lyric translation. Only while the panel is open |
 
 ### PlayList page
 
@@ -259,8 +274,8 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 
 | Key | Action |
 |------|------|
-| `Enter` | Confirm the search |
-| `ESC` | Exit search |
+| `Enter` | Confirm the search: the online screen submits the query, the filter box closes and keeps the filter |
+| `ESC` | Close the input. The filter box keeps the filter, and the next press clears it |
 | `Backspace` | Delete a search character |
 
 ## Cover art

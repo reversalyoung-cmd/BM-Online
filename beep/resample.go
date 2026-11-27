@@ -85,6 +85,20 @@ type Resampler struct {
 	end        int          // end is the position after the last sample in the original data
 }
 
+// Reset clears the resampling state after the underlying streamer was
+// repositioned, so samples buffered before the seek never mix into the output.
+// The caller must keep Stream and Reset from running at the same time.
+//
+// Reset 在底层流被重定位后清空重采样状态，使跳转前缓冲的采样不会混入输出。
+// 调用方必须保证 Stream 与 Reset 不同时运行。
+func (r *Resampler) Reset() {
+	r.buf1 = make([][2]float64, resamplerSingleBufferSize)
+	r.buf2 = make([][2]float64, resamplerSingleBufferSize)
+	r.off = -resamplerSingleBufferSize
+	r.pos = 0.0
+	r.end = math.MaxInt
+}
+
 // Stream streams the original audio resampled according to the current ratio.
 func (r *Resampler) Stream(samples [][2]float64) (n int, ok bool) {
 	for len(samples) > 0 {

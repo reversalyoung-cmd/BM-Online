@@ -69,7 +69,7 @@ func (o *Media) entryLine(entry mediaEntry, isCursor bool, set map[string]bool, 
 	line := icon + " " + name
 	style := "\x1b[0m"
 	if isDirEntry(entry.kind) && entry.kind != mediaEntryAccount {
-		line += "/"
+		line += " ›"
 	}
 	if o.entrySelected(entry, set) {
 		style += "\x1b[32m"
@@ -84,37 +84,44 @@ func (o *Media) entryLine(entry mediaEntry, isCursor bool, set map[string]bool, 
 	return line, style
 }
 
-// iconFor returns the type icon of an entry. Every icon has display width one,
-// so columns stay aligned whatever mix of entries a level holds.
+// iconFor returns the type icon of an entry from the active icon set. Every
+// built-in icon has display width one, so columns stay aligned whatever mix of
+// entries a level holds.
 //
-// iconFor 返回条目的类型图标。每个图标显示宽度为 1，任何条目组合下列都对齐。
+// iconFor 从当前图标集返回条目的类型图标。内置图标的显示宽度都是 1，
+// 任何条目组合下列都对齐。
 func (o *Media) iconFor(entry mediaEntry) string {
+	icons := activeIcons()
 	switch entry.kind {
 	case mediaEntrySong, mediaEntryLocalFile:
-		return "♫"
+		return icons.MediaSong
 	case mediaEntryPlaylist:
 		if liked := o.index.LikedPlaylist(); liked != nil && entry.trackID == liked.id {
-			return "❤"
+			return icons.MediaLiked
 		}
 		switch {
 		case entry.trackID == dailyPlaylistID:
-			return "☀"
-		case GlobalConfig.Online.RadarPlaylistID != 0 && entry.trackID == GlobalConfig.Online.RadarPlaylistID:
-			return "⚑"
+			return icons.MediaDaily
+		case GlobalConfig != nil && GlobalConfig.Online.RadarPlaylistID != 0 && entry.trackID == GlobalConfig.Online.RadarPlaylistID:
+			return icons.MediaRadar
 		default:
-			return "☰"
+			return icons.MediaPlaylist
 		}
-	case mediaEntryFolder, mediaEntryLocalDir:
-		return "✦"
+	case mediaEntryFolder, mediaEntryLocalDir, mediaEntryArtist:
+		return icons.MediaFolder
+	case mediaEntryAlbum:
+		return icons.MediaAlbum
 	case mediaEntryLocalRoot:
-		return "⌂"
+		return icons.MediaLocalRoot
+	case mediaEntrySearchCat:
+		return icons.MediaSearchCat
 	case mediaEntryAccount:
-		if o.client.LoggedIn() {
-			return "✕"
+		if o.client != nil && o.client.LoggedIn() {
+			return icons.MediaAccountOut
 		}
-		return "✉"
+		return icons.MediaAccountIn
 	}
-	return "▸"
+	return icons.MediaUnknown
 }
 
 // previewChildren lists the rows a preview column shows for an entry. The
@@ -151,6 +158,12 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 		return songEntries(*pl), true
 	case mediaEntryLocalRoot, mediaEntryLocalDir:
 		entries := o.localEntries(entry.path)
+		if len(entries) == 0 {
+			return nil, false
+		}
+		return entries, true
+	case mediaEntrySearchCat:
+		_, entries := o.searchCategoryEntries(entry.searchType)
 		if len(entries) == 0 {
 			return nil, false
 		}
@@ -300,7 +313,15 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 	geoms, preview := o.planColumns(w)
 	if len(geoms) == 0 {
-		return ""
+		// The search screen starts without levels; the rows still clear so no
+		// content of the previous view survives on screen.
+		//
+		// 搜索屏初始没有层，行仍要清空，上一屏的内容不留残影。
+		var buf strings.Builder
+		for row := range listHeight {
+			fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", row+mediaListTop)
+		}
+		return buf.String()
 	}
 	last := len(geoms) - 1
 	for i := range geoms {
@@ -318,7 +339,7 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 
 	var buf strings.Builder
 	for row := range listHeight {
-		y := row + 3
+		y := row + mediaListTop
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
 		for i := range geoms {
 			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, set, listHeight))
@@ -379,5 +400,5 @@ func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim bool, set map[stri
 		return ""
 	}
 	line, style := o.entryLine(col.entries[idx], idx == col.cursor, set, geom.namePad)
-	return drawColumnCell(geom.x, geom.width, row+3, line, style, idx == col.cursor, dim)
+	return drawColumnCell(geom.x, geom.width, row+mediaListTop, line, style, idx == col.cursor, dim)
 }

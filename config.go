@@ -41,9 +41,10 @@ func (k *Key) UnmarshalTOML(data []byte) error {
 	return fmt.Errorf("key must be a string or a list of strings\n\n键必须是字符串或字符串列表")
 }
 
-// IconsConfig holds the customizable icons used in the player UI.
+// IconsConfig holds the customizable icons used in the player UI and the
+// media tree.
 //
-// IconsConfig 保存播放器UI中可自定义的图标。
+// IconsConfig 保存播放器UI与媒体库树中可自定义的图标。
 type IconsConfig struct {
 	Play            string `toml:"play"`
 	Pause           string `toml:"pause"`
@@ -54,6 +55,19 @@ type IconsConfig struct {
 	Shuffle         string `toml:"shuffle"`
 	NotificationOn  string `toml:"notifications_on"`
 	NotificationOff string `toml:"notifications_off"`
+
+	MediaSong       string `toml:"media_song"`
+	MediaLocalRoot  string `toml:"media_local_root"`
+	MediaFolder     string `toml:"media_folder"`
+	MediaPlaylist   string `toml:"media_playlist"`
+	MediaLiked      string `toml:"media_liked"`
+	MediaDaily      string `toml:"media_daily"`
+	MediaRadar      string `toml:"media_radar"`
+	MediaAlbum      string `toml:"media_album"`
+	MediaAccountIn  string `toml:"media_account_in"`
+	MediaAccountOut string `toml:"media_account_out"`
+	MediaSearchCat  string `toml:"media_search_cat"`
+	MediaUnknown    string `toml:"media_unknown"`
 }
 
 // Config holds the application's configuration, loaded from a TOML file.
@@ -154,6 +168,8 @@ type PlayerKeymap struct {
 	Reset               Key `toml:"Reset"`
 	ToggleLayout        Key `toml:"ToggleLayout"`
 	ToggleNotifications Key `toml:"ToggleNotifications"`
+	ToggleLyrics        Key `toml:"ToggleLyrics"`
+	ToggleTranslation   Key `toml:"ToggleTranslation"`
 }
 
 // MediaKeymap holds the keybindings of the Media page: the media library
@@ -723,8 +739,22 @@ func updateConfigFile(configPath string) error {
 		{"[keymap.media]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.playlist]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
+		{"[keymap.player]", "ToggleLyrics", "    ToggleLyrics = [\"y\"]", "    # Toggle the lyric panel on the player page.\n    #\n    # 切换播放页的歌词面板。"},
+		{"[keymap.player]", "ToggleTranslation", "    ToggleTranslation = [\"t\"]", "    # Toggle the translation under each lyric line. Only works while the\n    # lyric panel is open.\n    #\n    # 切换歌词下方的翻译。仅在歌词面板打开时有效。"},
 		{"[icons.default]", "notifications_on", "notifications_on = \"🕭\"", "# Song change notifications enabled icon.\n#\n# 歌曲变更通知开启图标。"},
 		{"[icons.default]", "notifications_off", "notifications_off = \"✗\"", "# Song change notifications disabled icon.\n#\n# 歌曲变更通知关闭图标。"},
+		{"[icons.default]", "media_song", "media_song = \"♪\"", "# Media page icons - song row.\n#\n# 媒体库页面图标 - 歌曲行。"},
+		{"[icons.default]", "media_local_root", "media_local_root = \"■\"", "# Local music root row.\n#\n# 本地音乐入口行。"},
+		{"[icons.default]", "media_folder", "media_folder = \"▣\"", "# Folder row: the my music folder, local directories and artists.\n#\n# 文件夹行：我的音乐、本地目录与歌手。"},
+		{"[icons.default]", "media_playlist", "media_playlist = \"☰\"", "# Account playlist row.\n#\n# 账号歌单行。"},
+		{"[icons.default]", "media_liked", "media_liked = \"♥\"", "# Liked music row.\n#\n# 我喜欢的音乐行。"},
+		{"[icons.default]", "media_daily", "media_daily = \"★\"", "# Daily recommendations row.\n#\n# 每日推荐行。"},
+		{"[icons.default]", "media_radar", "media_radar = \"⚑\"", "# Personal radar row.\n#\n# 私人雷达行。"},
+		{"[icons.default]", "media_album", "media_album = \"▤\"", "# Album row of the online search.\n#\n# 在线搜索的专辑行。"},
+		{"[icons.default]", "media_account_in", "media_account_in = \"✉\"", "# Login row while logged out.\n#\n# 未登录时的登录行。"},
+		{"[icons.default]", "media_account_out", "media_account_out = \"✕\"", "# Logout row while logged in.\n#\n# 已登录时的退出登录行。"},
+		{"[icons.default]", "media_search_cat", "media_search_cat = \"◆\"", "# Search result category row.\n#\n# 搜索结果分类行。"},
+		{"[icons.default]", "media_unknown", "media_unknown = \"▸\"", "# Fallback row of the media tree.\n#\n# 媒体库树的回退图标。"},
 		{"[icons.xterm-ghostty]", "notifications_on", "notifications_on = \"🕭\"", ""},
 		{"[icons.xterm-ghostty]", "notifications_off", "notifications_off = \"✗\"", ""},
 		{"[app]", "max_history_size", "max_history_size = 100", "# Maximum number of history entries - limits the maximum number of playback history records.\n#\n# 最大历史记录数量 - 限制播放历史记录的最大条数"},
@@ -750,7 +780,7 @@ func updateConfigFile(configPath string) error {
 		{"[app]", "storage", "storage = \"~/.config/BM-online/storage.json\"", "# Storage file path - used to save full path information entered by the user.\n#\n# 存储文件路径 - 用于保存用户输入的完整路径信息。"},
 		{"[app]", "default_cover_path", "default_cover_path = \"~/.config/BM-online/default.jpg\"", "# Default cover art path - the image file to use when a song has no embedded cover art.\n# Supports JPG and PNG formats. If empty or the file doesn't exist, no cover will be shown.\n#\n# 默认封面图片路径 - 当歌曲没有内嵌封面时使用的图片文件。\n# 支持 JPG 和 PNG 格式。如果为空或文件不存在，则不显示封面。"},
 		{"[app]", "enable_folder_covers", "enable_folder_covers = true", "# Enable folder cover art - when a song has no embedded cover art, search for image files\n# (jpg, jpeg, png) in the same folder and use one as the cover.\n# If multiple images are found, one is randomly selected.\n# Priority is given to files with names containing cover-related keywords (cover, folder, album, etc.)\n#\n# 启用文件夹封面功能 - 当歌曲没有内嵌封面时，在相同文件夹中搜索图片文件\n# (jpg, jpeg, png) 并使用其中一张作为封面。\n# 如果找到多个图片，随机选择一张。\n# 优先选择文件名包含封面相关关键词的图片（cover、folder、album等）"},
-		{"[app]", "icons", "icons = \"auto\"", "# Icon set - which icon set to use for player UI elements (play, pause, progress bar, etc.).\n# Set to \"auto\" to auto-detect based on $TERM and $TERM_PROGRAM.\n# Set to a named set like \"default\" or \"nerd_font\" to use that specific set.\n# Named icon sets are defined in [icons.<name>] sections below.\n#\n# 图标集 - 播放器UI元素使用哪套图标（播放、暂停、进度条等）。\n# 设置为 \"auto\" 时根据 $TERM 和 $TERM_PROGRAM 自动检测。\n# 设置为 \"default\" 或 \"nerd_font\" 等命名集合直接使用对应图标集。\n# 命名图标集定义在下方 [icons.<name>] 节中。"},
+		{"[app]", "icons", "icons = \"auto\"", "# Icon set - which icon set to use for the player UI and the media tree.\n# Set to \"auto\" to auto-detect based on $TERM and $TERM_PROGRAM.\n# Set to a named set like \"default\" or \"nerd_font\" to use that specific set.\n# Named icon sets are defined in [icons.<name>] sections below.\n#\n# 图标集 - 播放器UI与媒体库树使用哪套图标。\n# 设置为 \"auto\" 时根据 $TERM 和 $TERM_PROGRAM 自动检测。\n# 设置为 \"default\" 或 \"nerd_font\" 等命名集合直接使用对应图标集。\n# 命名图标集定义在下方 [icons.<name>] 节中。"},
 		{"[app]", "shuffle_history_window", "shuffle_history_window = -1", "# Shuffle history window - when in random play mode, exclude the last N unique songs from play history\n# from the random selection to avoid frequent repeats.\n# 0 = disabled (pure random).\n# -1 or value >= playlist length = never repeat until all songs in the playlist have been played.\n# Positive value = exclude the last N unique songs from history.\n#\n# 随机播放历史窗口 - 在随机播放模式下，从播放历史的最近 N 首不重复歌曲中排除，\n# 避免频繁重复。设为 0 禁用此功能（纯随机）。负值或大于等于歌单长度的值表示歌单内\n# 所有歌曲都听过一遍之前不重复。"},
 		{"[app]", "max_search_dirs", "max_search_dirs = 15", "# Maximum number of directory results to show in search - limits the visible directory entries\n# in search results on the Media page. The rest of the directories are still accessible via scrolling.\n# Files below the separator are not limited.\n#\n# 搜索结果中最多显示的目录数量 - 限制媒体库搜索结果中可见的目录条目。\n# 其余目录仍可通过滚动访问。分割线下的文件不受此限制。"},
 		{"[app]", "min_column_width", "min_column_width = 15", "# Minimum column width in the Library multi-column view - a column narrower than this\n# would cut too many file names short, so the view falls back to fewer columns instead.\n#\n# 媒体库多列视图的单列最小宽度 - 列宽低于该值时会截断过多文件名，\n# 此时改为显示更少的列。"},
@@ -881,54 +911,6 @@ func validateKeymap(keymap Keymap) error {
 // 如果设置为 "auto"，则从 $TERM 和 $TERM_PROGRAM 环境变量自动检测。
 // 回退到 "default" 集合或硬编码的默认值。
 func resolveIconSet(config *Config) {
-	defaultIcons := IconsConfig{
-		Play:           "▶",
-		Pause:          "⏸",
-		ProgressFilled: "█",
-		ProgressEmpty:  "░",
-		RepeatOne:      "🗘",
-		RepeatAll:      "⇆",
-		Shuffle:        "⤮",
-
-		NotificationOn:  "🕭",
-		NotificationOff: "✗"}
-
-	// fillDefaults replaces unset icon fields with the hardcoded defaults, so
-	// icon sets written before new icons existed keep working.
-	//
-	// fillDefaults 用硬编码默认值替换未设置的图标字段，使新增图标出现之前
-	// 编写的图标集依然可用。
-	fillDefaults := func(set IconsConfig) *IconsConfig {
-		if set.Play == "" {
-			set.Play = defaultIcons.Play
-		}
-		if set.Pause == "" {
-			set.Pause = defaultIcons.Pause
-		}
-		if set.ProgressFilled == "" {
-			set.ProgressFilled = defaultIcons.ProgressFilled
-		}
-		if set.ProgressEmpty == "" {
-			set.ProgressEmpty = defaultIcons.ProgressEmpty
-		}
-		if set.RepeatOne == "" {
-			set.RepeatOne = defaultIcons.RepeatOne
-		}
-		if set.RepeatAll == "" {
-			set.RepeatAll = defaultIcons.RepeatAll
-		}
-		if set.Shuffle == "" {
-			set.Shuffle = defaultIcons.Shuffle
-		}
-		if set.NotificationOn == "" {
-			set.NotificationOn = defaultIcons.NotificationOn
-		}
-		if set.NotificationOff == "" {
-			set.NotificationOff = defaultIcons.NotificationOff
-		}
-		return &set
-	}
-
 	iconSetName := config.App.Icons
 	if iconSetName == "" {
 		iconSetName = "auto"
@@ -939,25 +921,107 @@ func resolveIconSet(config *Config) {
 			if term := os.Getenv(env); term != "" {
 				term = strings.ToLower(term)
 				if icons, ok := config.Icons[term]; ok {
-					config.ActiveIcons = fillDefaults(icons)
+					set := fillIconDefaults(icons)
+					config.ActiveIcons = &set
 					return
 				}
 			}
 		}
 		if icons, ok := config.Icons["default"]; ok {
-			config.ActiveIcons = fillDefaults(icons)
+			set := fillIconDefaults(icons)
+			config.ActiveIcons = &set
 			return
 		}
-		config.ActiveIcons = &defaultIcons
+		set := defaultIcons()
+		config.ActiveIcons = &set
 		return
 	}
 
 	if icons, ok := config.Icons[iconSetName]; ok {
-		config.ActiveIcons = fillDefaults(icons)
+		set := fillIconDefaults(icons)
+		config.ActiveIcons = &set
 		return
 	}
+	set := defaultIcons()
+	config.ActiveIcons = &set
+}
 
-	config.ActiveIcons = &defaultIcons
+// defaultIcons returns the built-in icon set. Every glyph has display width
+// one, so a column keeps its alignment whatever mix of rows it holds.
+//
+// defaultIcons 返回内置图标集。每个图标的显示宽度都是 1，
+// 任何条目组合下列都对齐。
+func defaultIcons() IconsConfig {
+	return IconsConfig{
+		Play:            "▶",
+		Pause:           "⏸",
+		ProgressFilled:  "█",
+		ProgressEmpty:   "░",
+		RepeatOne:       "🗘",
+		RepeatAll:       "⇆",
+		Shuffle:         "⤮",
+		NotificationOn:  "🕭",
+		NotificationOff: "✗",
+		MediaSong:       "♪",
+		MediaLocalRoot:  "■",
+		MediaFolder:     "▣",
+		MediaPlaylist:   "☰",
+		MediaLiked:      "♥",
+		MediaDaily:      "★",
+		MediaRadar:      "⚑",
+		MediaAlbum:      "▤",
+		MediaAccountIn:  "✉",
+		MediaAccountOut: "✕",
+		MediaSearchCat:  "◆",
+		MediaUnknown:    "▸",
+	}
+}
+
+// fillIconDefaults replaces unset icon fields with the built-in ones, so icon
+// sets written before new icons existed keep working.
+//
+// fillIconDefaults 用内置图标替换未设置的字段，
+// 使新增图标出现之前编写的图标集依然可用。
+func fillIconDefaults(set IconsConfig) IconsConfig {
+	defaults := defaultIcons()
+	fill := func(dst *string, def string) {
+		if *dst == "" {
+			*dst = def
+		}
+	}
+	fill(&set.Play, defaults.Play)
+	fill(&set.Pause, defaults.Pause)
+	fill(&set.ProgressFilled, defaults.ProgressFilled)
+	fill(&set.ProgressEmpty, defaults.ProgressEmpty)
+	fill(&set.RepeatOne, defaults.RepeatOne)
+	fill(&set.RepeatAll, defaults.RepeatAll)
+	fill(&set.Shuffle, defaults.Shuffle)
+	fill(&set.NotificationOn, defaults.NotificationOn)
+	fill(&set.NotificationOff, defaults.NotificationOff)
+	fill(&set.MediaSong, defaults.MediaSong)
+	fill(&set.MediaLocalRoot, defaults.MediaLocalRoot)
+	fill(&set.MediaFolder, defaults.MediaFolder)
+	fill(&set.MediaPlaylist, defaults.MediaPlaylist)
+	fill(&set.MediaLiked, defaults.MediaLiked)
+	fill(&set.MediaDaily, defaults.MediaDaily)
+	fill(&set.MediaRadar, defaults.MediaRadar)
+	fill(&set.MediaAlbum, defaults.MediaAlbum)
+	fill(&set.MediaAccountIn, defaults.MediaAccountIn)
+	fill(&set.MediaAccountOut, defaults.MediaAccountOut)
+	fill(&set.MediaSearchCat, defaults.MediaSearchCat)
+	fill(&set.MediaUnknown, defaults.MediaUnknown)
+	return set
+}
+
+// activeIcons returns the resolved icon set, filling gaps with the built-in
+// glyphs when no configuration is loaded yet.
+//
+// activeIcons 返回解析后的图标集；尚未加载配置时用内置图标补齐。
+func activeIcons() IconsConfig {
+	if GlobalConfig == nil || GlobalConfig.ActiveIcons == nil {
+		return defaultIcons()
+	}
+	return fillIconDefaults(*GlobalConfig.ActiveIcons)
 }
 
 // IsKey checks if the given rune matches any of the keys for the given action.

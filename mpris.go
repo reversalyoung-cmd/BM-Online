@@ -603,13 +603,11 @@ func (m *MPRISServer) OpenUri(uri string) *dbus.Error {
 	m.app.actionQueue <- func() {
 		if !slices.Contains(m.app.Playlist, path) {
 			m.app.setPlaylist(append(m.app.Playlist, path))
-			if err := SavePlaylist(m.app.Playlist, m.app.LibraryPath); err != nil {
-				l.Warnf("could not save playlist: %v\n\n警告: 无法保存播放列表: %v", err, err)
-			}
+			SavePlaylist(m.app.Playlist, m.app.LibraryPath)
 		}
 		m.app.setPlayMode(0)
 		if err := m.app.PlaySongWithSwitchAndRender(path, true, true); err != nil {
-			l.Warnf("could not play %s: %v\n\n警告: 无法播放 %s: %v", path, err, path, err)
+			m.app.handlePlayFailure(path, uiText("Playback failed: ", "播放失败：")+err.Error())
 		}
 	}
 	return nil
@@ -931,6 +929,47 @@ func readSongExtraTags(flacPath string, durationUs int64) map[string]dbus.Varian
 	return tags
 }
 
+// albumArtCacheLimit is the number of encoded album art entries kept. Each
+// entry is one file URL, so the cache costs almost nothing and a replayed song
+// does not reopen its audio file.
+//
+// albumArtCacheLimit 是保留的已编码专辑封面条目数。每条只是一个文件 URL，
+// 缓存几乎不占内存，重播的歌不再重新打开音频文件。
+const albumArtCacheLimit = 4
+
+var (
+	albumArtMu    sync.Mutex
+	albumArtOrder []string
+	albumArtCache = make(map[string]string, albumArtCacheLimit)
+)
+
+// cachedAlbumArt returns the encoded album art of a path when it is cached.
+//
+// cachedAlbumArt 在路径的已编码封面仍在缓存时返回它。
+func cachedAlbumArt(path string) (string, bool) {
+	albumArtMu.Lock()
+	defer albumArtMu.Unlock()
+	art, ok := albumArtCache[path]
+	return art, ok
+}
+
+// rememberAlbumArt stores the encoded album art of a path, replacing the oldest
+// entry when the cache is full.
+//
+// rememberAlbumArt 存储路径的已编码封面，缓存满时替换最旧的一条。
+func rememberAlbumArt(path, art string) {
+	albumArtMu.Lock()
+	defer albumArtMu.Unlock()
+	if _, ok := albumArtCache[path]; !ok {
+		albumArtOrder = append(albumArtOrder, path)
+		if len(albumArtOrder) > albumArtCacheLimit {
+			delete(albumArtCache, albumArtOrder[0])
+			albumArtOrder = albumArtOrder[1:]
+		}
+	}
+	albumArtCache[path] = art
+}
+
 // extractAlbumArt extracts the album art.
 // If the audio file has no cover, it uses the default cover image.
 //
@@ -942,7 +981,9 @@ func (m *MPRISServer) extractAlbumArt() string {
 			return "file://" + coverPath
 		}
 	}
-	// Try to get cover from audio file
+	if art, ok := cachedAlbumArt(m.flacPath); ok {
+		return art
+	}
 	f, err := os.Open(m.flacPath)
 	if err != nil {
 		return m.getDefaultCoverArt()
@@ -955,7 +996,11 @@ func (m *MPRISServer) extractAlbumArt() string {
 	}
 
 	if pic := metadata.Picture(); pic != nil {
-		return m.encodePictureToBase64(pic)
+		art := m.encodePictureToBase64(pic)
+		if art != "" {
+			rememberAlbumArt(m.flacPath, art)
+		}
+		return art
 	}
 
 	return m.getDefaultCoverArt()
@@ -1064,19 +1109,32 @@ func (m *MPRISServer) calculateDuration() error {
 			return nil
 		}
 	}
-	streamer, format, err := decodeAudioFile(m.flacPath)
-	if err != nil {
-		return fmt.Errorf("Failed to decode file: %v\n\n解码文件失败: %v", err, err)
-	}
-	defer streamer.Close()
-
-	totalSamples := streamer.Len()
-	duration := int64(float64(totalSamples) / float64(format.SampleRate) * 1e6)
-
-	m.mu.Lock()
-	m.duration = duration
-	m.mu.Unlock()
-
+	// The probe runs off the caller thread; the duration fills in later and a
+	// metadata refresh follows.
+	//
+	// 探测在调用方线程之外运行；时长稍后填充并刷新元数据。
+	go func() {
+		streamer, format, err := decodeAudioFile(m.flacPath)
+		if err != nil {
+			return
+		}
+		defer streamer.Close()
+		totalSamples := streamer.Len()
+		if totalSamples <= 0 || format.SampleRate <= 0 {
+			return
+		}
+		duration := int64(float64(totalSamples) / float64(format.SampleRate) * 1e6)
+		m.mu.Lock()
+		m.duration = duration
+		m.mu.Unlock()
+		m.updateMetadata()
+		m.mu.Lock()
+		metadata := m.metadata
+		m.mu.Unlock()
+		m.sendPropertiesChanged("org.mpris.MediaPlayer2.Player", map[string]any{
+			"Metadata": metadata,
+		})
+	}()
 	return nil
 }
 

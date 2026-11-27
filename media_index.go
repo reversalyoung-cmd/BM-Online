@@ -431,6 +431,30 @@ func (ix *onlineIndex) CleanupOrphans() {
 	}
 }
 
+// Register stores one track under its placeholder path so search results
+// resolve like index songs: playback, metadata, lyrics and covers all find
+// them. Colliding names get a song id suffix.
+//
+// Register 把曲目登记到占位路径下，使搜索结果与索引歌曲一样解析：
+// 播放、元数据、歌词、封面都能找到。重名时加歌曲 ID 后缀。
+func (ix *onlineIndex) Register(track idxTrack) idxTrack {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if track.path == "" {
+		track.path = placeholderPath(track)
+	}
+	for {
+		existing, ok := ix.pathSongs[track.path]
+		if !ok || existing.id == track.id {
+			break
+		}
+		ext := filepath.Ext(track.path)
+		track.path = strings.TrimSuffix(track.path, ext) + " [" + strconv.FormatInt(track.id, 10) + "]" + ext
+	}
+	ix.pathSongs[track.path] = track
+	return track
+}
+
 // AllTracks returns every distinct track of the index.
 //
 // AllTracks 返回索引中全部不重复的曲目。

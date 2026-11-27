@@ -116,6 +116,27 @@ func readStreamAll(s *httpRangeStream, size int) ([]byte, error) {
 	return out, nil
 }
 
+// TestCloseDuringStore checks that bytes arriving after the stream closed are
+// dropped instead of crashing on the released chunk map.
+//
+// TestCloseDuringStore 检查流关闭后到达的字节被丢弃，
+// 不会因写入已释放的块缓存而崩溃。
+func TestCloseDuringStore(t *testing.T) {
+	s := newHTTPRangeStream("http://127.0.0.1:0", streamChunkSize*4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 1000 {
+			s.mu.Lock()
+			s.storeLocked(0, make([]byte, 1024))
+			s.mu.Unlock()
+		}
+	}()
+	time.Sleep(time.Millisecond)
+	s.Close()
+	<-done
+}
+
 // stubStreamer is a sample source with a fixed pattern for the buffered
 // stream tests.
 //
@@ -146,9 +167,9 @@ func (s *stubStreamer) Stream(samples [][2]float64) (int, bool) {
 	return n, s.pos < s.len
 }
 
-func (s *stubStreamer) Err() error     { return nil }
-func (s *stubStreamer) Len() int       { return s.len }
-func (s *stubStreamer) Position() int  { s.mu.Lock(); defer s.mu.Unlock(); return s.pos }
+func (s *stubStreamer) Err() error    { return nil }
+func (s *stubStreamer) Len() int      { return s.len }
+func (s *stubStreamer) Position() int { s.mu.Lock(); defer s.mu.Unlock(); return s.pos }
 func (s *stubStreamer) Seek(p int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -212,14 +233,20 @@ func TestBufferedStreamSeek(t *testing.T) {
 	if s.Position() != 500 {
 		t.Fatalf("position %d, want 500", s.Position())
 	}
-	n, ok := s.Stream(buf)
-	if n == 0 {
-		t.Fatal("no samples after seek")
-	}
-	if buf[0][0] != 501 {
-		t.Fatalf("first sample %v, want 501", buf[0][0])
-	}
-	if !ok {
-		t.Fatal("stream reported end after seek")
+	// The reposition lands without a preroll wait, so the first pulls may be
+	// silence while the fill goroutine restarts.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		n, ok := s.Stream(buf)
+		if n > 0 && buf[0][0] == 501 {
+			break
+		}
+		if !ok {
+			t.Fatal("stream reported end after seek")
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no data after seek")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

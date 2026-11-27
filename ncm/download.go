@@ -114,7 +114,12 @@ func FetchToFile(rawURL, path string) error {
 	return err
 }
 
-// FetchBytes downloads a URL and returns its body
+// MaxCoverBytes caps a download at 5 MB. An oversized response is dropped
+// instead of filling memory before the cache trims it.
+const MaxCoverBytes = 5 << 20
+
+// FetchBytes downloads a URL and returns its body. A response larger than
+// MaxCoverBytes is dropped.
 func FetchBytes(rawURL string) []byte {
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Get(rawURL)
@@ -125,8 +130,11 @@ func FetchBytes(rawURL string) []byte {
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxCoverBytes+1))
 	if err != nil {
+		return nil
+	}
+	if len(data) > MaxCoverBytes {
 		return nil
 	}
 	return data

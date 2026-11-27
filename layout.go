@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/draw"
 	"os"
+	"sync"
 
 	"github.com/nfnt/resize"
 	"golang.org/x/term"
@@ -47,6 +48,7 @@ const (
 	narrowMaxGap          = 8
 	progressBarPad        = 5
 	widePanelGap          = 5
+	lyricNameGapRows      = 2
 	minProgressBarWidth   = 10
 	minImagePixels        = 10
 	textOnlyBlockHeight   = 5
@@ -413,12 +415,12 @@ func (p *PlayerPage) renderWithLayout() {
 
 	fmt.Print("\x1b[2J\x1b[3J\x1b[H")
 
-	coverImg, normImg, coverColorR, coverColorG, coverColorB := p.getCoverData()
+	coverImg, coverColorR, coverColorG, coverColorB, coverColorFromCover := p.getCoverData()
 	metrics := p.collectMetrics(w, h)
 	layout := p.determineLayout(&metrics)
 
 	if coverImg != nil && layoutUsesImage(layout) {
-		scaledImg, imageWidthInChars, imageHeightInChars := p.scaleCoverForLayout(normImg, &metrics, layout)
+		scaledImg, imageWidthInChars, imageHeightInChars := p.scaleCoverForLayout(coverImg, &metrics, layout)
 
 		pos := p.calculateImagePosition(layout, &metrics, imageWidthInChars, imageHeightInChars)
 		startCol, startRow := pos.StartCol, pos.StartRow
@@ -477,6 +479,7 @@ func (p *PlayerPage) renderWithLayout() {
 	p.coverColorR = coverColorR
 	p.coverColorG = coverColorG
 	p.coverColorB = coverColorB
+	p.coverColorFromCover = coverColorFromCover
 
 	p.currentLayout = layout
 	p.renderTextByLayout(layout, w, h)
@@ -497,7 +500,7 @@ func layoutUsesImage(layout LayoutType) bool {
 // given layout and converts the result back to character cells.
 //
 // scaleCoverForLayout 将归一化封面缩放到给定布局的像素预算并换算回字符单元格。
-func (p *PlayerPage) scaleCoverForLayout(normImg image.Image, metrics *LayoutMetrics, layout LayoutType) (image.Image, int, int) {
+func (p *PlayerPage) scaleCoverForLayout(coverImg image.Image, metrics *LayoutMetrics, layout LayoutType) (image.Image, int, int) {
 	if p.cellW == 0 {
 		p.cellW = 1
 	}
@@ -513,7 +516,7 @@ func (p *PlayerPage) scaleCoverForLayout(normImg image.Image, metrics *LayoutMet
 		pixelH = minImagePixels
 	}
 
-	scaledImg := resize.Thumbnail(uint(pixelW), uint(pixelH), normImg, resize.Lanczos3)
+	scaledImg := resize.Thumbnail(uint(pixelW), uint(pixelH), coverImg, resize.Lanczos3)
 	finalImgW, finalImgH := scaledImg.Bounds().Dx(), scaledImg.Bounds().Dy()
 
 	imageWidthInChars := max(finalImgW/p.cellW, 1)
@@ -528,62 +531,166 @@ func (p *PlayerPage) scaleCoverForLayout(normImg image.Image, metrics *LayoutMet
 	return scaledImg, imageWidthInChars, imageHeightInChars
 }
 
-// loadCoverImage loads the cover image from audio file or fallbacks.
+// coverImageFor loads the cover of one song from the online cache, the audio
+// file, the folder and the configured default, in that order. It returns the
+// online cover path when the first source answered. A cached cover that no
+// longer decodes is deleted instead of sticking in the cache.
 //
-// loadCoverImage 从音频文件加载封面图片或使用备用图片。
-func (p *PlayerPage) loadCoverImage() image.Image {
+// coverImageFor 按在线缓存、音频文件、同目录图片、配置默认图的顺序加载一首歌的
+// 封面。第一个来源命中时同时返回在线封面路径。无法解码的缓存封面会被删除，
+// 不在缓存里留着。
+func coverImageFor(path string) (image.Image, string) {
 	var coverImg image.Image
+	var coverPath string
 	if onlineCoverFileFor != nil {
-		if coverPath := onlineCoverFileFor(p.flacPath); coverPath != "" {
-			coverImg, _ = loadImageFile(coverPath)
-		}
-	}
-	if coverImg == nil {
-		coverImg = getCoverFromAudioFile(p.flacPath)
-	}
-
-	if coverImg == nil && GlobalConfig != nil && GlobalConfig.App.EnableFolderCovers {
-		coverImg = getFolderCoverImage(p.flacPath)
-	}
-
-	if coverImg == nil {
-		defaultCoverPath := getDefaultCoverPath()
-		if defaultCoverPath != "" {
-			if img, err := loadImageFile(defaultCoverPath); err == nil {
+		if cached := onlineCoverFileFor(path); cached != "" {
+			img, err := loadImageFile(cached)
+			if err != nil {
+				dropBrokenCover(cached)
+			} else {
 				coverImg = img
+				coverPath = cached
 			}
 		}
 	}
-
-	return coverImg
+	if coverImg == nil {
+		coverImg = getCoverFromAudioFile(path)
+	}
+	if coverImg == nil && GlobalConfig != nil && GlobalConfig.App.EnableFolderCovers {
+		coverImg = getFolderCoverImage(path)
+	}
+	if coverImg == nil {
+		coverImg = decodedDefaultCover()
+	}
+	return coverImg, coverPath
 }
 
-// getCoverData returns the cover image, its 960x960 normalized version and
-// the dominant cover color. Results are cached per song path so redraws
-// (terminal resize, layout switch) do not re-decode or re-analyze the cover.
+// coverPrepare is the result of preparing one song's cover off the UI thread.
 //
-// getCoverData 返回封面图片、其 960x960 归一化版本以及封面主色调。
-// 结果按歌曲路径缓存，重绘（终端 resize、布局切换）时无需重新解码或分析封面。
-func (p *PlayerPage) getCoverData() (image.Image, image.Image, int, int, int) {
+// coverPrepare 是在 UI 线程之外准备一首歌封面的结果。
+type coverPrepare struct {
+	path      string
+	img       image.Image
+	file      string
+	colorR    int
+	colorG    int
+	colorB    int
+	fromCover bool
+}
+
+var (
+	defaultCoverOnce sync.Once
+	defaultCoverImg  image.Image
+)
+
+// decodedDefaultCover returns the configured default cover, decoded once for
+// the whole process, so the fallback of every song costs no decode on the UI
+// thread.
+//
+// decodedDefaultCover 返回配置的默认封面，整个进程只解码一次，
+// 每首歌的兜底图不再占用 UI 线程解码。
+func decodedDefaultCover() image.Image {
+	defaultCoverOnce.Do(func() {
+		path := getDefaultCoverPath()
+		if path == "" {
+			return
+		}
+		img, err := loadImageFile(path)
+		if err != nil {
+			return
+		}
+		defaultCoverImg = img
+	})
+	return defaultCoverImg
+}
+
+// prepareCover decodes the cover of one song and analyzes its color. It runs
+// off the UI thread, so a large embedded picture never stalls a song switch.
+//
+// prepareCover 解码一首歌的封面并分析它的颜色。它在 UI 线程之外运行，
+// 大尺寸内嵌图片不再让切歌卡顿。
+func prepareCover(path string) coverPrepare {
+	result := coverPrepare{path: path}
+	result.img, result.file = coverImageFor(path)
+	if result.img == nil {
+		result.colorR, result.colorG, result.colorB = 255, 255, 255
+		return result
+	}
+	r, g, b, fromCover := analyzeCoverColorSources(result.img)
+	if !fromCover {
+		r, g, b = analyzeCoverColor(result.img)
+	}
+	result.colorR, result.colorG, result.colorB = r, g, b
+	result.fromCover = fromCover
+	return result
+}
+
+// startCoverPrepare starts the background job that decodes the cover of the
+// current song. One job runs per song path, and a result for a song that is no
+// longer current is dropped.
+//
+// startCoverPrepare 启动后台任务解码当前歌曲的封面。同一路径只跑一个任务，
+// 歌曲已不是当前歌曲时结果被丢弃。
+func (p *PlayerPage) startCoverPrepare() {
+	if p.app == nil || p.flacPath == "" {
+		return
+	}
+	if p.coverPrepRunning && p.coverPrepPath == p.flacPath {
+		return
+	}
+	path := p.flacPath
+	p.coverPrepPath = path
+	p.coverPrepRunning = true
+	app := p.app
+	go func() {
+		result := prepareCover(path)
+		app.actionQueue <- func() {
+			p.coverPrepRunning = false
+			if p.flacPath != path {
+				return
+			}
+			p.coverCachePath = path
+			p.coverCacheImg = result.img
+			p.coverCacheFile = result.file
+			p.coverCacheR, p.coverCacheG, p.coverCacheB = result.colorR, result.colorG, result.colorB
+			p.coverCacheFromCover = result.fromCover
+			p.coverCacheValid = true
+			if len(app.pages) > 0 && app.currentPageIndex == 0 {
+				app.refreshCurrentView()
+			}
+		}
+	}()
+}
+
+// fallbackCoverData returns the picture and the color shown until the
+// background job finishes: the configured default cover with the configured
+// default color.
+//
+// fallbackCoverData 返回后台任务完成前显示的图片与颜色：配置的默认封面配
+// 配置的默认文字颜色。
+func (p *PlayerPage) fallbackCoverData() (image.Image, int, int, int, bool) {
+	if GlobalConfig == nil {
+		return nil, 255, 255, 255, false
+	}
+	return decodedDefaultCover(),
+		GlobalConfig.App.DefaultColorR,
+		GlobalConfig.App.DefaultColorG,
+		GlobalConfig.App.DefaultColorB,
+		false
+}
+
+// getCoverData returns the cover of the current song once it is prepared.
+// Otherwise it starts the background job that prepares it and returns the
+// fallback, so the first draw of a song never decodes a cover on the UI
+// thread. Results are cached per song path, so redraws do not re-decode.
+//
+// getCoverData 在当前歌曲的封面准备好后返回它。否则启动后台任务准备它并返回
+// 兜底图，一首歌的首次绘制不在 UI 线程解码封面。结果按歌曲路径缓存，
+// 重绘不再重新解码。
+func (p *PlayerPage) getCoverData() (image.Image, int, int, int, bool) {
 	if p.coverCacheValid && p.coverCachePath == p.flacPath {
-		return p.coverCacheImg, p.coverCacheNorm, p.coverCacheR, p.coverCacheG, p.coverCacheB
+		return p.coverCacheImg, p.coverCacheR, p.coverCacheG, p.coverCacheB, p.coverCacheFromCover
 	}
-
-	coverImg := p.loadCoverImage()
-	var normImg image.Image
-	var r, g, b int
-	if coverImg != nil {
-		r, g, b = analyzeCoverColor(coverImg)
-		normImg = resize.Resize(960, 960, coverImg, resize.Lanczos3)
-	} else {
-		r, g, b = 255, 255, 255
-	}
-
-	p.coverCachePath = p.flacPath
-	p.coverCacheImg = coverImg
-	p.coverCacheNorm = normImg
-	p.coverCacheR, p.coverCacheG, p.coverCacheB = r, g, b
-	p.coverCacheValid = true
-
-	return coverImg, normImg, r, g, b
+	p.startCoverPrepare()
+	return p.fallbackCoverData()
 }

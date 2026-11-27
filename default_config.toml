@@ -178,12 +178,12 @@ default_cover_path = "~/.config/BM-online/default.jpg"
 # 优先选择文件名包含封面相关关键词的图片（cover、folder、album等）
 enable_folder_covers = true
 
-# Icon set - which icon set to use for player UI elements (play, pause, progress bar, etc.).
+# Icon set - which icon set to use for the player UI and the media tree.
 # Set to "auto" to auto-detect based on $TERM and $TERM_PROGRAM.
 # Set to a named set like "default" or "nerd_font" to use that specific set.
 # Named icon sets are defined in [icons.<name>] sections below.
 #
-# 图标集 - 播放器UI元素使用哪套图标（播放、暂停、进度条等）。
+# 图标集 - 播放器UI与媒体库树使用哪套图标。
 # 设置为 "auto" 时根据 $TERM 和 $TERM_PROGRAM 自动检测。
 # 设置为 "default" 或 "nerd_font" 等命名集合直接使用对应图标集。
 # 命名图标集定义在下方 [icons.<name>] 节中。
@@ -375,6 +375,17 @@ radar_playlist_id = 3136952023
     # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。
     ToggleNotifications = ["n"]
 
+    # Toggle the lyric panel on the player page.
+    #
+    # 切换播放页的歌词面板。
+    ToggleLyrics = ["y"]
+
+    # Toggle the translation under each lyric line. Only works while the
+    # lyric panel is open.
+    #
+    # 切换歌词下方的翻译。仅在歌词面板打开时有效。
+    ToggleTranslation = ["t"]
+
   # Media page keybindings - the media library tree that merges the online
   # catalog and the local music browsing.
   #
@@ -422,9 +433,15 @@ radar_playlist_id = 3136952023
     # 切换选择所有项目。
     ToggleSelectAll = ["e"]
 
-    # Enter search mode.
+    # Enter search mode. On the root level the key opens the online search
+    # screen. On every other level the input filters that level in place and
+    # only the matching rows stay visible. Enter and esc both close the input
+    # and keep the filter; the next esc clears the filter. Tab still switches
+    # pages while the input is open.
     #
-    # 进入搜索模式。
+    # 进入搜索模式。根层打开在线搜索屏。其他层就地过滤该层，只保留匹配行。
+    # enter 与 esc 都关闭输入框并保留过滤，再按一次 esc 清除过滤。
+    # 输入框打开时 tab 仍可切换页面。
     Search = ["/", "f"]
 
     # Sort key - local levels cycle the sort mode (default, modified time,
@@ -449,14 +466,16 @@ radar_playlist_id = 3136952023
     # 搜索模式快捷键。
     [keymap.media.SearchMode]
 
-      # Confirm search.
+      # Confirm search. The online search screen submits the query; the filter
+      # input closes and keeps its filter.
       #
-      # 确认搜索。
+      # 确认搜索。在线搜索屏提交查询；过滤输入框关闭并保留过滤。
       ConfirmSearch = ["enter"]
 
-      # Exit search.
+      # Exit search. The online search screen closes the input; the filter input
+      # closes and keeps its filter, and the next press clears the filter.
       #
-      # 退出搜索。
+      # 退出搜索。在线搜索屏关闭输入框；过滤输入框关闭并保留过滤，再按一次清除过滤。
       EscapeSearch = ["esc"]
 
       # Backspace in search box.
@@ -566,6 +585,25 @@ notifications_on = "🕭"
 # Song change notifications disabled icon.
 # 歌曲变更通知关闭图标。
 notifications_off = "✗"
+
+# Media page icons - one glyph per row type, all display width 1.
+# Every icon is filled and has the same visual weight, so a column never mixes
+# one small light glyph with one big heavy glyph.
+#
+# 媒体库页面图标 - 每种行一个字符，显示宽度都是 1。
+# 图标都是实心且视觉重量一致，同一列中不会混入又小又轻的字符。
+media_song = "♪"
+media_local_root = "■"
+media_folder = "▣"
+media_playlist = "☰"
+media_liked = "♥"
+media_daily = "★"
+media_radar = "⚑"
+media_album = "▤"
+media_account_in = "✉"
+media_account_out = "✕"
+media_search_cat = "◆"
+media_unknown = "▸"
 
 [icons.xterm-ghostty]
 play = "▶"

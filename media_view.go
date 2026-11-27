@@ -9,11 +9,17 @@ import (
 	"golang.org/x/term"
 )
 
-// mediaBorderColor paints the column dividers and the frame rules of the
-// media page in the dim blue gray of the yazi border style.
+// mediaBorderColor paints the column dividers of the media page in the dim
+// blue gray of the yazi border style.
 //
-// mediaBorderColor 用 yazi 边框风格的灰蓝色画列间分隔线与上下横线。
+// mediaBorderColor 用 yazi 边框风格的灰蓝色画媒体库页面的列间分隔线。
 const mediaBorderColor = "\x1b[38;2;128;135;162m"
+
+// mediaListTop is the first screen row of the media tree: the title takes row
+// one and the footer takes the last row.
+//
+// mediaListTop 是媒体库树的第一个屏幕行：标题占第 1 行，页脚占最后一行。
+const mediaListTop = 2
 
 // pathTitle joins the titles of the open levels into the header path.
 //
@@ -39,17 +45,20 @@ func (o *Media) footerText(set map[string]bool) string {
 		return o.status
 	}
 	parts := make([]string, 0, 3)
-	if o.searching || o.searchQuery != "" {
-		parts = append(parts, fmt.Sprintf(uiText("Search: %s", "搜索: %s"), o.searchQuery))
-	}
 	total, inside := 0, 0
-	for _, entry := range o.currentLevel().entries {
-		if entry.kind != mediaEntrySong && entry.kind != mediaEntryLocalFile {
-			continue
+	if len(o.levels) > 0 {
+		level := o.currentLevel()
+		if level.filter != "" {
+			parts = append(parts, fmt.Sprintf(uiText("Search: %s", "搜索: %s"), level.filter))
 		}
-		total++
-		if o.entrySelected(entry, set) {
-			inside++
+		for _, entry := range level.entries {
+			if entry.kind != mediaEntrySong && entry.kind != mediaEntryLocalFile {
+				continue
+			}
+			total++
+			if o.entrySelected(entry, set) {
+				inside++
+			}
 		}
 	}
 	if total > 0 {
@@ -76,7 +85,7 @@ func (o *Media) View() {
 	}
 
 	var buf strings.Builder
-	if !o.app.diffRender {
+	if !o.app.diffRender || (o.view == onlineViewSearch && len(o.levels) == 0) {
 		buf.WriteString("\x1b[2J\x1b[3J\x1b[H")
 	}
 
@@ -98,24 +107,25 @@ func (o *Media) View() {
 	}
 
 	title := o.pathTitle()
+	if o.view == onlineViewSearch && len(o.levels) == 0 {
+		title = uiText("Search", "搜索")
+	}
 	title = truncateToWidth(title, w)
 	titleX := max((w-runewidth.StringWidth(title))/2, 0) + 1
 	fmt.Fprintf(&buf, "\x1b[1;1H\x1b[K\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 
-	rule := strings.Repeat("─", w)
-	fmt.Fprintf(&buf, "\x1b[2;1H%s%s\x1b[0m", mediaBorderColor, rule)
-	fmt.Fprintf(&buf, "\x1b[%d;1H%s%s\x1b[0m", h-1, mediaBorderColor, rule)
-
-	listHeight := h - 4
-	level := o.currentLevel()
-	if level.cursor < level.offset {
-		level.offset = level.cursor
-	}
-	if level.cursor >= level.offset+listHeight {
-		level.offset = level.cursor - listHeight + 1
-	}
-	if level.offset < 0 {
-		level.offset = 0
+	listHeight := h - mediaListTop
+	if len(o.levels) > 0 {
+		level := o.currentLevel()
+		if level.cursor < level.offset {
+			level.offset = level.cursor
+		}
+		if level.cursor >= level.offset+listHeight {
+			level.offset = level.cursor - listHeight + 1
+		}
+		if level.offset < 0 {
+			level.offset = 0
+		}
 	}
 
 	set := o.playlistSet()
@@ -123,6 +133,14 @@ func (o *Media) View() {
 	buf.WriteString(o.renderColumns(w, listHeight, set))
 
 	footer := truncateToWidth(o.footerText(set), w)
+	if o.searchMode != searchNone {
+		footer = truncateToWidth(fmt.Sprintf(uiText("Search: %s", "搜索: %s"), o.searchQuery+"|"), w)
+		if o.status != "" {
+			status := truncateToWidthFromStart(o.status, w-2)
+			x := max((w-runewidth.StringWidth(status))/2, 0) + 1
+			fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[37m%s\x1b[0m", h-1, x, status)
+		}
+	}
 	footerX := max((w-runewidth.StringWidth(footer))/2, 1)
 	fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K\x1b[%d;%dH\x1b[37m%s\x1b[0m", h, h, footerX, footer)
 	fmt.Print(buf.String())

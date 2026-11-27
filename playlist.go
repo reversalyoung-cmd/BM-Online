@@ -77,9 +77,7 @@ func NewPlayList(app *App) *PlayList {
 // cycleNameDisplayMode 切换到下一个歌曲名显示模式，并为记忆模式保存该选择。
 func (p *PlayList) cycleNameDisplayMode() {
 	p.nameDisplayMode = (p.nameDisplayMode + 1) % nameDisplayMemory
-	if err := SaveNameDisplay(false, p.nameDisplayMode); err != nil {
-		l.Warnf("failed to save name display mode: %v\n\n警告: 保存歌曲名显示模式失败: %v", err, err)
-	}
+	SaveNameDisplay(false, p.nameDisplayMode)
 	p.nameDisplayTimer = nameDisplayTicks
 }
 
@@ -347,9 +345,7 @@ func (p *PlayList) removeCurrentSong() {
 	}
 
 	p.app.setPlaylist(append(p.app.Playlist[:originalIndex], p.app.Playlist[originalIndex+1:]...))
-	if err := SavePlaylist(p.app.Playlist, p.app.LibraryPath); err != nil {
-		l.Warnf("failed to save playlist: %v\n\n警告: 保存播放列表失败: %v", err, err)
-	}
+	SavePlaylist(p.app.Playlist, p.app.LibraryPath)
 
 	p.app.removeFromPlayHistory(songPath)
 
@@ -369,7 +365,9 @@ func (p *PlayList) removeCurrentSong() {
 		if nextIndex >= len(p.app.Playlist) {
 			nextIndex = len(p.app.Playlist) - 1
 		}
-		p.app.PlaySongWithSwitchAndRender(p.app.Playlist[nextIndex], false, false)
+		if err := p.app.PlaySongWithSwitchAndRender(p.app.Playlist[nextIndex], false, false); err != nil {
+			p.app.handlePlayFailure(p.app.Playlist[nextIndex], uiText("Playback failed: ", "播放失败：")+err.Error())
+		}
 	}
 }
 
@@ -406,21 +404,24 @@ func (p *PlayList) View() {
 		fmt.Print("\x1b[2J\x1b[3J\x1b[H")
 	}
 
-	title := "PlayList"
-	titleX := (w - len(title)) / 2
+	title := uiText("PlayList", "播放列表")
+	titleX := (w - runewidth.StringWidth(title)) / 2
 	fmt.Printf("\x1b[1;1H\x1b[K\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
-	fmt.Printf("\x1b[2;1H\x1b[K")
+	rule := strings.Repeat("─", w)
+	fmt.Printf("\x1b[2;1H%s%s\x1b[0m", mediaBorderColor, rule)
+	fmt.Printf("\x1b[%d;1H%s%s\x1b[0m", h-1, mediaBorderColor, rule)
 
 	listHeight := h - 4
 
+	searchPrefix := uiText("Search: ", "搜索: ")
 	var footer string
 	if p.isSearching || p.searchQuery != "" {
-		footer = fmt.Sprintf("Search: %s", p.searchQuery)
+		footer = searchPrefix + p.searchQuery
 	} else {
 		footer = ""
 	}
 	if p.nameDisplayTimer > 0 {
-		footer = "Name: " + nameDisplayModeName(p.nameDisplayMode)
+		footer = uiText("Name: ", "名称: ") + nameDisplayModeName(p.nameDisplayMode)
 	}
 	if len(footer) > w {
 		footer = "..." + footer[len(footer)-w+3:]
@@ -431,7 +432,7 @@ func (p *PlayList) View() {
 	if p.isSearching {
 		runes := []rune(p.searchQuery)
 		pos := min(p.searchInputPos, len(runes))
-		cursorX := footerX + runewidth.StringWidth("Search: "+string(runes[:pos]))
+		cursorX := footerX + runewidth.StringWidth(searchPrefix+string(runes[:pos]))
 		if cursorX <= w {
 			fmt.Printf("\x1b[%d;%dH█", h, cursorX)
 		}
@@ -441,13 +442,13 @@ func (p *PlayList) View() {
 		for i := range listHeight {
 			fmt.Printf("\x1b[%d;1H\x1b[K", i+3)
 		}
-		msg := "PlayList is empty"
+		msg := uiText("PlayList is empty", "播放列表为空")
 		if p.searchQuery != "" {
-			msg = "No songs match your search"
+			msg = uiText("No songs match your search", "没有匹配的歌曲")
 		}
-		msg2 := "Add songs from the Media tab"
-		msgX := (w - len(msg)) / 2
-		msg2X := (w - len(msg2)) / 2
+		msg2 := uiText("Add songs from the Media tab", "从媒体库页面添加歌曲")
+		msgX := (w - runewidth.StringWidth(msg)) / 2
+		msg2X := (w - runewidth.StringWidth(msg2)) / 2
 		centerRow := h / 2
 
 		fmt.Printf("\x1b[%d;%dH\x1b[90m%s\x1b[0m", centerRow-1, msgX, msg)

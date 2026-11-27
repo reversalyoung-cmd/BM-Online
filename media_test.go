@@ -1,13 +1,40 @@
 package main
 
 import (
+	"image"
+	"image/color"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"unicode"
 
 	"github.com/mattn/go-runewidth"
 
 	"bm-online/ncm"
 )
+
+// TestPlayGenGuard checks that only the newest play generation installs and
+// older ones drop themselves.
+//
+// TestPlayGenGuard 检查只有最新的播放世代可以安装，旧世代丢弃自己。
+func TestPlayGenGuard(t *testing.T) {
+	a := &App{}
+	first := a.nextPlayGen()
+	if !a.isCurrentPlayGen(first) {
+		t.Fatal("the only generation is not current")
+	}
+	second := a.nextPlayGen()
+	if a.isCurrentPlayGen(first) {
+		t.Fatal("the old generation is still current")
+	}
+	if !a.isCurrentPlayGen(second) {
+		t.Fatal("the newest generation is not current")
+	}
+}
 
 // TestMediaEntryRowPinnedAccount checks that the account entry draws on the
 // bottom row of a pinned level while the other entries fill the top rows.
@@ -156,6 +183,28 @@ func TestKeepMediaCursor(t *testing.T) {
 	}
 }
 
+// TestPauseForSwitchSettles checks that every switch press is accepted and
+// the pause of the last one is undone when it fails.
+//
+// TestPauseForSwitchSettles 检查每次切歌按键都被接受，
+// 最后一次失败时撤销其暂停。
+func TestPauseForSwitchSettles(t *testing.T) {
+	app := &App{}
+	app.pauseForSwitch()
+	app.pauseForSwitch()
+	if app.switchesInFlight != 2 {
+		t.Fatalf("in flight %d, want 2", app.switchesInFlight)
+	}
+	app.settleSwitch(false)
+	app.settleSwitch(true)
+	if app.switchesInFlight != 0 {
+		t.Fatalf("in flight %d, want 0", app.switchesInFlight)
+	}
+	if app.switchPaused {
+		t.Fatal("pause flag survived the settled switches")
+	}
+}
+
 // TestMediaCurrentLevelBeforeInit checks that the media page tolerates render
 // helpers and status updates before Init built the root level, which happens
 // on the session resume path where playback starts first.
@@ -188,5 +237,795 @@ func TestMediaCurrentLevelBeforeInit(t *testing.T) {
 	media.footerText(nil)
 	if got := media.pathTitle(); got != "" {
 		t.Fatalf("pathTitle = %q on the root, want empty", got)
+	}
+}
+
+// TestSendNotificationKeepsLast checks that rapid song changes collapse into
+// one pending notification for the last song.
+//
+// TestSendNotificationKeepsLast 检查连续切歌合并为对最后那首的一条待发通知。
+func TestSendNotificationKeepsLast(t *testing.T) {
+	app := &App{notificationsEnabled: true}
+	app.sendNotification("first", "one", "")
+	app.sendNotification("last", "two", "")
+	defer app.notifyTimer.Stop()
+	app.notifyMu.Lock()
+	defer app.notifyMu.Unlock()
+	if app.notifyPending[0] != "last" || app.notifyPending[1] != "two" {
+		t.Fatalf("pending %v, want the last song", app.notifyPending)
+	}
+}
+
+// TestRegisterSearchSongs checks that search songs resolve like index songs
+// and that colliding names get a song id suffix.
+//
+// TestRegisterSearchSongs 检查搜索歌曲与索引歌曲一样解析，重名加歌曲 ID 后缀。
+func TestRegisterSearchSongs(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	old := GlobalConfig
+	GlobalConfig = &Config{}
+	defer func() { GlobalConfig = old }()
+	ix := newOnlineIndex()
+	first := ix.Register(idxTrack{id: 1, artists: "a", title: "t"})
+	second := ix.Register(idxTrack{id: 2, artists: "a", title: "t"})
+	if first.path == second.path {
+		t.Fatal("colliding names share one path")
+	}
+	if _, ok := ix.SongForPath(first.path); !ok {
+		t.Fatal("registered song does not resolve")
+	}
+}
+
+// TestSearchCategoryEntries checks that a search result group builds its rows
+// from the stored groups.
+//
+// TestSearchCategoryEntries 检查搜索结果分组按已存分组构行。
+func TestSearchCategoryEntries(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	old := GlobalConfig
+	GlobalConfig = &Config{}
+	defer func() { GlobalConfig = old }()
+	ix := newOnlineIndex()
+	media := &Media{index: ix, searchData: &onlineSearch{
+		songs:     []ncm.SongItem{{ID: 1, Name: "s", Artists: "a"}},
+		artists:   []ncm.ArtistItem{{ID: 2, Name: "ar"}},
+		albums:    []ncm.AlbumItem{{ID: 3, Name: "al"}},
+		playlists: []ncm.PlaylistItem{{ID: 4, Name: "pl"}},
+		lyrics:    []ncm.SongItem{{ID: 5, Name: "l", Artists: "a"}},
+	}}
+	for _, tc := range []struct {
+		kind int
+		want int
+	}{
+		{searchCatSongs, 1},
+		{searchCatArtists, 1},
+		{searchCatAlbums, 1},
+		{searchCatPlaylists, 1},
+		{searchCatLyrics, 1},
+	} {
+		_, entries := media.searchCategoryEntries(tc.kind)
+		if len(entries) != tc.want {
+			t.Fatalf("category %d has %d rows, want %d", tc.kind, len(entries), tc.want)
+		}
+	}
+	if _, entries := media.searchCategoryEntries(99); entries != nil {
+		t.Fatal("unknown category returned rows")
+	}
+}
+
+// TestSpecialKeysAboveUnicode checks that the special key constants sit above
+// every real character, so CJK and Cyrillic input is never mistaken for a
+// special key.
+//
+// TestSpecialKeysAboveUnicode 检查特殊键常量高于所有真实字符，
+// 中文与俄文输入不会被误判为特殊键。
+func TestSpecialKeysAboveUnicode(t *testing.T) {
+	if KeyArrowUp <= unicode.MaxRune {
+		t.Fatalf("special keys collide with characters: %d", KeyArrowUp)
+	}
+	if KeyEnd <= unicode.MaxRune {
+		t.Fatalf("special keys collide with characters: %d", KeyEnd)
+	}
+}
+
+// TestUpdateCover checks that a late cover repaints only the song it belongs
+// to and drops its cached cover result.
+//
+// TestUpdateCover 检查晚到的封面只重绘所属歌曲，并丢弃其封面缓存结果。
+func TestUpdateCover(t *testing.T) {
+	app := &App{currentSongPath: "song"}
+	page := &PlayerPage{app: app, flacPath: "song", coverCacheValid: true}
+	app.pages = []Page{page}
+	app.updateCover("other")
+	if !page.coverCacheValid {
+		t.Fatal("cover cache of the current song was dropped for another song")
+	}
+	app.updateCover("song")
+	if page.coverCacheValid {
+		t.Fatal("late cover did not drop the cover cache")
+	}
+}
+
+// TestRefreshLateCover checks that a cover arriving after the render asks for
+// one repaint while an unchanged cover does not.
+//
+// TestRefreshLateCover 检查渲染后才到的封面请求一次重绘，未变的封面不请求。
+func TestRefreshLateCover(t *testing.T) {
+	old := GlobalConfig
+	GlobalConfig = &Config{}
+	defer func() { GlobalConfig = old }()
+	oldHook := onlineCoverFileFor
+	defer func() { onlineCoverFileFor = oldHook }()
+	onlineCoverFileFor = func(string) string { return "cover-a" }
+
+	page := &PlayerPage{flacPath: "x", coverCacheValid: true, coverCacheFile: ""}
+	if !page.refreshLateCover() {
+		t.Fatal("late cover did not ask for a repaint")
+	}
+	if page.coverCacheValid {
+		t.Fatal("late cover did not invalidate the render cache")
+	}
+	page.coverCacheValid = true
+	page.coverCacheFile = "cover-a"
+	if page.refreshLateCover() {
+		t.Fatal("unchanged cover asked for a repaint")
+	}
+}
+
+// TestCoverSchedulerPriority checks the download order: the playing song
+// first, the upcoming one next, the daily batch last and only when idle, and
+// orphan jobs outside the playlist dropped.
+//
+// TestCoverSchedulerPriority 检查下载顺序：正在播的歌最优先，其次是即将播的，
+// 每日批量只在空闲时最后运行，播放列表外的孤儿任务被丢弃。
+func TestCoverSchedulerPriority(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	old := GlobalConfig
+	GlobalConfig = &Config{}
+	defer func() { GlobalConfig = old }()
+	app := &App{currentSongPath: "playing", onlineIndex: newOnlineIndex(), Playlist: []string{"playing", "listed"}}
+	app.publishCoverPlaylist()
+	s := &coverScheduler{app: app}
+	s.cond = sync.NewCond(&s.mu)
+
+	s.request(ncm.SongItem{ID: 1, CoverURL: "u"}, "", coverPriDaily)
+	s.request(ncm.SongItem{ID: 3, CoverURL: "u"}, "skipped", coverPriPlaying)
+	s.request(ncm.SongItem{ID: 2, CoverURL: "u"}, "playing", coverPriPlaying)
+	s.request(ncm.SongItem{ID: 4, CoverURL: "u"}, "playing", coverPriUpcoming)
+	s.request(ncm.SongItem{ID: 5, CoverURL: "u"}, "listed", coverPriUpcoming)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, want := range []int64{2, 4, 5, 1} {
+		job, ok := s.popLocked()
+		if !ok || job.song.ID != want {
+			t.Fatalf("next job %v, want song %d", job, want)
+		}
+	}
+	if _, ok := s.popLocked(); ok {
+		t.Fatal("queue not empty after the expected jobs")
+	}
+}
+
+// TestRenderColumnsClearsEmptyScreen checks that an empty level stack still
+// repaints every row, so the search screen leaves nothing of the tree behind.
+//
+// TestRenderColumnsClearsEmptyScreen 检查空层栈仍重绘每行，
+// 搜索屏不留树的残影。
+func TestRenderColumnsClearsEmptyScreen(t *testing.T) {
+	media := &Media{}
+	out := media.renderColumns(40, 5, nil)
+	if out == "" {
+		t.Fatal("empty level stack rendered nothing")
+	}
+	if got := strings.Count(out, "\x1b[K"); got != 5 {
+		t.Fatalf("cleared %d rows, want 5", got)
+	}
+}
+
+// TestSearchScreenIsItsOwnPage checks that the search input screen clears the
+// screen and carries only its own furniture: the search title, the frame
+// rules and the input line.
+//
+// TestSearchScreenIsItsOwnPage 检查搜索输入屏清屏后只带自己的家具：
+// 搜索标题、边框线与输入行。
+func TestSearchScreenIsItsOwnPage(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	old := GlobalConfig
+	GlobalConfig = &Config{}
+	GlobalConfig.App.ProgressBarWidth = 20
+	GlobalConfig.App.HelpLanguage = "zh"
+	defer func() { GlobalConfig = old }()
+
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	media := NewMedia(app)
+	media.levels = []mediaLevel{{entries: []mediaEntry{{name: "leftover tree row", kind: mediaEntryFolder}}}}
+	media.savedLevels = media.levels
+	media.levels = nil
+	media.view = onlineViewSearch
+	media.searchMode = searchOnline
+	app.pages = []Page{media}
+	app.currentPageIndex = 0
+
+	oldOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	media.View()
+	w.Close()
+	os.Stdout = oldOut
+	out, _ := io.ReadAll(r)
+
+	screen := string(out)
+	if !strings.Contains(screen, "\x1b[2J") {
+		t.Fatal("search screen did not clear the screen")
+	}
+	if strings.Contains(screen, "leftover tree row") {
+		t.Fatal("tree content leaked into the search screen")
+	}
+	if !strings.Contains(screen, "搜索") {
+		t.Fatal("search screen misses its title")
+	}
+	if !strings.Contains(screen, "搜索: |") {
+		t.Fatal("search screen misses its input line")
+	}
+}
+
+// useMediaSearchKeys installs the default media search keybindings for a test.
+//
+// useMediaSearchKeys 为测试安装默认的媒体库搜索按键。
+func useMediaSearchKeys(t *testing.T) {
+	t.Helper()
+	old := GlobalConfig
+	GlobalConfig = &Config{}
+	GlobalConfig.App.HelpLanguage = "zh"
+	GlobalConfig.Keymap.Global.CyclePages = Key{"tab"}
+	GlobalConfig.Keymap.Media.Search = Key{"/", "f"}
+	GlobalConfig.Keymap.Media.SearchMode.ConfirmSearch = Key{"enter"}
+	GlobalConfig.Keymap.Media.SearchMode.EscapeSearch = Key{"esc"}
+	GlobalConfig.Keymap.Media.SearchMode.SearchBackspace = Key{"backspace"}
+	t.Cleanup(func() { GlobalConfig = old })
+}
+
+// quietStdout redirects the standard output to /dev/null so page redraws do
+// not reach the terminal of the test run.
+//
+// quietStdout 把标准输出重定向到 /dev/null，页面重绘不再写进测试终端。
+func quietStdout(t *testing.T) {
+	t.Helper()
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	old := os.Stdout
+	os.Stdout = devNull
+	t.Cleanup(func() {
+		os.Stdout = old
+		devNull.Close()
+	})
+}
+
+// newMediaTestPage builds a media page with a root level and an empty song
+// level on top of it.
+//
+// newMediaTestPage 构建一个带根层和空歌曲层的媒体库页面。
+func newMediaTestPage(t *testing.T, songs ...string) *Media {
+	t.Helper()
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	media := NewMedia(app)
+	app.pages = []Page{media}
+	app.currentPageIndex = 0
+	root := mediaLevel{pinAccount: true}
+	root.setLevelEntries([]mediaEntry{{name: "root", kind: mediaEntryFolder}})
+	media.levels = []mediaLevel{root}
+	if len(songs) == 0 {
+		return media
+	}
+	level := mediaLevel{title: "songs"}
+	entries := make([]mediaEntry, 0, len(songs))
+	for _, name := range songs {
+		entries = append(entries, mediaEntry{name: name, kind: mediaEntrySong})
+	}
+	level.setLevelEntries(entries)
+	media.levels = append(media.levels, level)
+	return media
+}
+
+// TestSearchFiltersSongLevelInPlace checks that the search input on a song
+// level filters that level in place: typing hides the other rows, enter closes
+// the input and keeps the filter, and the next escape restores every row.
+//
+// TestSearchFiltersSongLevelInPlace 检查歌曲层上的搜索输入就地过滤该层：
+// 输入隐藏其余行，enter 关闭输入并保留过滤，下一次 esc 恢复全部行。
+func TestSearchFiltersSongLevelInPlace(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+	quietStdout(t)
+
+	media := newMediaTestPage(t, "gamma", "alpha", "beta")
+	media.HandleKey('/')
+	if media.searchMode != searchFilter {
+		t.Fatalf("search mode %d, want the filter input", media.searchMode)
+	}
+	if media.view != onlineViewTree {
+		t.Fatal("the filter search left the tree view")
+	}
+	for _, r := range "alp" {
+		media.HandleKey(r)
+	}
+	level := media.currentLevel()
+	if len(level.entries) != 1 || level.entries[0].name != "alpha" {
+		t.Fatalf("filtered rows %v, want only alpha", level.entries)
+	}
+	if len(level.base) != 3 {
+		t.Fatalf("base holds %d rows, want all 3", len(level.base))
+	}
+
+	media.HandleKey(KeyEnter)
+	if media.searchMode != searchNone {
+		t.Fatal("enter kept the input open")
+	}
+	if got := len(media.currentLevel().entries); got != 1 {
+		t.Fatalf("enter left %d rows, want the filter kept", got)
+	}
+
+	if !media.escapeBack() {
+		t.Fatal("escape reported nothing to back out")
+	}
+	if got := len(media.currentLevel().entries); got != 3 {
+		t.Fatalf("escape left %d rows, want all 3", got)
+	}
+	if media.currentLevel().filter != "" {
+		t.Fatal("escape kept the filter")
+	}
+}
+
+// TestFilterInputEscapeKeepsQuery checks that escape closes the filter input
+// with the query kept, and that reopening the input restores that query.
+//
+// TestFilterInputEscapeKeepsQuery 检查 esc 关闭过滤输入并保留查询，
+// 再次打开输入框时恢复该查询。
+func TestFilterInputEscapeKeepsQuery(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+	quietStdout(t)
+
+	media := newMediaTestPage(t, "alpha", "beta")
+	media.HandleKey('/')
+	for _, r := range "bet" {
+		media.HandleKey(r)
+	}
+	media.HandleKey('\x1b')
+	if media.searchMode != searchNone {
+		t.Fatal("escape kept the input open")
+	}
+	if got := len(media.currentLevel().entries); got != 1 {
+		t.Fatalf("escape left %d rows, want the filter kept", got)
+	}
+	media.HandleKey('/')
+	if media.searchQuery != "bet" {
+		t.Fatalf("query %q, want the last query", media.searchQuery)
+	}
+}
+
+// TestSearchFiltersLocalLevelInPlace checks that the search input on a local
+// directory level filters the files of that directory instead of searching the
+// whole library.
+//
+// TestSearchFiltersLocalLevelInPlace 检查本地目录层上的搜索输入过滤该目录的文件，
+// 而不是搜整个音乐库。
+func TestSearchFiltersLocalLevelInPlace(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+	quietStdout(t)
+
+	dir := t.TempDir()
+	for _, name := range []string{"alpha.mp3", "beta.mp3"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	media := newMediaTestPage(t)
+	media.pushLocalLevel(mediaEntry{name: "lib", kind: mediaEntryLocalDir, path: dir})
+	if got := len(media.currentLevel().entries); got != 2 {
+		t.Fatalf("local level holds %d rows, want 2", got)
+	}
+
+	media.HandleKey('/')
+	for _, r := range "bet" {
+		media.HandleKey(r)
+	}
+	level := media.currentLevel()
+	if len(level.entries) != 1 || level.entries[0].name != "beta.mp3" {
+		t.Fatalf("filtered rows %v, want only beta.mp3", level.entries)
+	}
+	if len(media.levels) != 2 {
+		t.Fatalf("level stack holds %d levels, want 2", len(media.levels))
+	}
+
+	media.HandleKey('\x1b')
+	if media.searchMode != searchNone {
+		t.Fatal("escape kept the input open")
+	}
+	if !media.escapeBack() {
+		t.Fatal("escape reported nothing to back out")
+	}
+	if got := len(media.currentLevel().entries); got != 2 {
+		t.Fatalf("escape left %d rows, want 2", got)
+	}
+}
+
+// TestSearchAtRootOpensOnlineScreen checks that the search key on the root
+// level opens the online search screen and that escape closes its input first
+// and leaves the screen on the second press.
+//
+// TestSearchAtRootOpensOnlineScreen 检查根层上的搜索键打开在线搜索屏，
+// 第一次 esc 关闭其输入框，第二次 esc 离开搜索屏。
+func TestSearchAtRootOpensOnlineScreen(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+	quietStdout(t)
+
+	media := newMediaTestPage(t)
+	media.HandleKey('/')
+	if media.view != onlineViewSearch || media.searchMode != searchOnline {
+		t.Fatalf("view %d mode %d, want the online search screen", media.view, media.searchMode)
+	}
+	if len(media.levels) != 0 {
+		t.Fatalf("search screen holds %d levels, want none", len(media.levels))
+	}
+
+	media.HandleKey('a')
+	if media.searchQuery != "a" {
+		t.Fatalf("query %q, want a", media.searchQuery)
+	}
+	if len(media.levels) != 0 {
+		t.Fatal("typing on the search screen filtered a tree level")
+	}
+
+	media.HandleKey('\x1b')
+	if media.searchMode != searchNone || media.view != onlineViewSearch {
+		t.Fatal("escape left the search screen together with the input")
+	}
+
+	media.HandleKey('/')
+	if media.searchQuery != "" {
+		t.Fatalf("query %q, want an empty query for the next search", media.searchQuery)
+	}
+	if len(media.levels) != 0 {
+		t.Fatal("the next search built a tree level on the search screen")
+	}
+	media.HandleKey('\x1b')
+
+	if !media.escapeBack() {
+		t.Fatal("escape reported nothing to back out")
+	}
+	if media.view != onlineViewTree {
+		t.Fatal("escape did not leave the search screen")
+	}
+	if len(media.levels) != 1 {
+		t.Fatalf("tree holds %d levels, want the parked root", len(media.levels))
+	}
+}
+
+// TestInitLeavesSearchScreen checks that a page switch back to the media page
+// drops the search screen and the search input, so typed keys reach the tree
+// again.
+//
+// TestInitLeavesSearchScreen 检查切回媒体库页面时丢弃搜索屏与搜索输入，
+// 按键重新作用于树。
+func TestInitLeavesSearchScreen(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+	quietStdout(t)
+
+	media := newMediaTestPage(t, "alpha")
+	media.HandleKey('/')
+	media.HandleKey('a')
+	media.Init()
+	if media.view != onlineViewTree {
+		t.Fatal("Init kept the search screen")
+	}
+	if media.searchMode != searchNone {
+		t.Fatal("Init kept the search input")
+	}
+	if len(media.levels) != 2 {
+		t.Fatalf("levels after Init %d, want the parked tree", len(media.levels))
+	}
+	media.HandleKey('a')
+	if media.searchQuery != "" {
+		t.Fatal("a typed key still reached the search input")
+	}
+}
+
+// TestFooterTextKeepsSearchScreenEmpty checks that the footer of the search
+// screen does not build the tree root beside the results.
+//
+// TestFooterTextKeepsSearchScreenEmpty 检查搜索屏的页脚不在结果旁构建树根层。
+func TestFooterTextKeepsSearchScreenEmpty(t *testing.T) {
+	useMediaSearchKeys(t)
+	media := &Media{view: onlineViewSearch}
+	if got := media.footerText(nil); got != "" {
+		t.Fatalf("footer %q, want empty", got)
+	}
+	if len(media.levels) != 0 {
+		t.Fatal("footer built a level on the search screen")
+	}
+}
+
+// TestSearchPageCycleOnlyOnMedia checks that tab passes through while the
+// media search input is active and stays a query character elsewhere.
+//
+// TestSearchPageCycleOnlyOnMedia 检查媒体库搜索输入激活时 tab 放行，
+// 其他情况 tab 不算查询字符也不切页。
+func TestSearchPageCycleOnlyOnMedia(t *testing.T) {
+	useMediaSearchKeys(t)
+	media := &Media{}
+	if !allowsSearchPageCycle(media, '\t') {
+		t.Fatal("tab is blocked on the media page")
+	}
+	if allowsSearchPageCycle(&PlayList{}, '\t') {
+		t.Fatal("tab passed through on the playlist page")
+	}
+	if allowsSearchPageCycle(media, '/') {
+		t.Fatal("a query key passed as a page cycle")
+	}
+}
+
+// TestLateSearchResultsKeepTheTree checks that results arriving after the
+// search screen closed never replace the tree levels.
+//
+// TestLateSearchResultsKeepTheTree 检查搜索屏关闭后才到达的结果
+// 不会替换树中的层。
+func TestLateSearchResultsKeepTheTree(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+	quietStdout(t)
+
+	media := newMediaTestPage(t, "alpha")
+	before := len(media.levels)
+	media.pushSearchResults(&onlineSearch{query: "x", songs: []ncm.SongItem{{ID: 1, Name: "s", Artists: "a"}}})
+	if media.view != onlineViewTree {
+		t.Fatal("late results opened the search screen")
+	}
+	if len(media.levels) != before {
+		t.Fatalf("late results left %d levels, want %d", len(media.levels), before)
+	}
+}
+
+// TestMediaPageDropsFrameRules checks that the media page draws no frame rules
+// and starts its first list row right under the title.
+//
+// TestMediaPageDropsFrameRules 检查媒体库页面不画上下横线，
+// 第一行列表紧贴标题下方。
+func TestMediaPageDropsFrameRules(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	media := NewMedia(app)
+	app.pages = []Page{media}
+	app.currentPageIndex = 0
+	root := mediaLevel{pinAccount: true}
+	root.setLevelEntries([]mediaEntry{{name: "row", kind: mediaEntryFolder}})
+	media.levels = []mediaLevel{root}
+
+	oldOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	media.View()
+	w.Close()
+	os.Stdout = oldOut
+	out, _ := io.ReadAll(r)
+	screen := string(out)
+
+	if strings.Contains(screen, strings.Repeat("─", 20)) {
+		t.Fatal("the media page still draws a frame rule")
+	}
+	if !strings.Contains(screen, "\x1b[2;1H\x1b[K") {
+		t.Fatal("the first list row is not on row 2")
+	}
+	if !strings.Contains(screen, "▣ row") {
+		t.Fatal("the row is missing from the list")
+	}
+}
+
+// TestIconSetFillsMediaDefaults checks that an icon set that only overrides one
+// glyph keeps the built-in media glyphs and that the override wins.
+//
+// TestIconSetFillsMediaDefaults 检查只覆盖一个图标的图标集保留内置媒体图标，
+// 且覆盖值生效。
+func TestIconSetFillsMediaDefaults(t *testing.T) {
+	config := &Config{App: AppConfig{Icons: "custom"}}
+	config.Icons = map[string]IconsConfig{
+		"custom": {Play: "P", MediaSong: "X"},
+	}
+	resolveIconSet(config)
+	if config.ActiveIcons == nil {
+		t.Fatal("no active icon set resolved")
+	}
+	if got := config.ActiveIcons.Play; got != "P" {
+		t.Fatalf("play icon %q, want the override", got)
+	}
+	if got := config.ActiveIcons.MediaSong; got != "X" {
+		t.Fatalf("song icon %q, want the override", got)
+	}
+	if got := config.ActiveIcons.MediaFolder; got != "▣" {
+		t.Fatalf("folder icon %q, want the built-in glyph", got)
+	}
+}
+
+// TestMediaIconComesFromTheActiveSet checks that the media tree reads its
+// glyphs from the active icon set and falls back to defaults for the rest.
+//
+// TestMediaIconComesFromTheActiveSet 检查媒体库树从当前图标集取字符，
+// 其余图标用默认值。
+func TestMediaIconComesFromTheActiveSet(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+
+	GlobalConfig.App.Icons = "custom"
+	GlobalConfig.Icons = map[string]IconsConfig{
+		"custom": {MediaFolder: "F", MediaSong: "S"},
+	}
+	resolveIconSet(GlobalConfig)
+
+	media := NewMedia(&App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()})
+	if got := media.iconFor(mediaEntry{kind: mediaEntryFolder}); got != "F" {
+		t.Fatalf("folder icon %q, want F", got)
+	}
+	if got := media.iconFor(mediaEntry{kind: mediaEntrySong}); got != "S" {
+		t.Fatalf("song icon %q, want S", got)
+	}
+	if got := media.iconFor(mediaEntry{kind: mediaEntryPlaylist}); got != "☰" {
+		t.Fatalf("playlist icon %q, want the built-in glyph", got)
+	}
+}
+
+// TestDarkCoverColor checks that the translation color keeps the hue of the
+// cover color at the fixed dark brightness and clamps saturated primaries.
+//
+// TestDarkCoverColor 检查翻译行颜色保留封面色相、亮度固定在深色档，
+// 并限制饱和原色的通道。
+func TestDarkCoverColor(t *testing.T) {
+	r, g, b := darkCoverColor(200, 200, 200)
+	if got := colorLuma(r, g, b); math.Abs(got-lyricTransLuma) > 1 {
+		t.Fatalf("gray luma %.1f, want %.1f", got, lyricTransLuma)
+	}
+	r, g, b = darkCoverColor(255, 160, 0)
+	if got := colorLuma(r, g, b); math.Abs(got-lyricTransLuma) > 1 {
+		t.Fatalf("orange luma %.1f, want %.1f", got, lyricTransLuma)
+	}
+	if r <= g || g <= b {
+		t.Fatalf("orange lost its hue: %d,%d,%d", r, g, b)
+	}
+	r, g, b = darkCoverColor(0, 0, 255)
+	if r != 0 || g != 0 || b != 255 {
+		t.Fatalf("saturated blue changed to %d,%d,%d", r, g, b)
+	}
+}
+
+// TestTransColorCodeFallback checks that the translation rows use the cover
+// color only when the cover decided it.
+//
+// TestTransColorCodeFallback 检查翻译行仅在封面决定颜色时使用该颜色。
+func TestTransColorCodeFallback(t *testing.T) {
+	page := &PlayerPage{useCoverColor: true, coverColorR: 200, coverColorG: 100, coverColorB: 50}
+	if got := page.transColorCode(); got != "\x1b[90m\x1b[2m" {
+		t.Fatalf("color %q, want the dim gray fallback", got)
+	}
+	page.coverColorFromCover = true
+	if got := page.transColorCode(); !strings.HasPrefix(got, "\x1b[38;2;") {
+		t.Fatalf("color %q, want a true color code", got)
+	}
+	page.useCoverColor = false
+	if got := page.transColorCode(); got != "\x1b[90m\x1b[2m" {
+		t.Fatalf("color %q, want the dim gray fallback while the text is forced white", got)
+	}
+}
+
+// TestAnalyzeCoverColorSources checks that the cover color reports whether the
+// cover itself decided it.
+//
+// TestAnalyzeCoverColorSources 检查封面颜色报告它是否由封面本身决定。
+func TestAnalyzeCoverColorSources(t *testing.T) {
+	useMediaSearchKeys(t)
+
+	bright := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := range 4 {
+		for x := range 4 {
+			bright.Set(x, y, color.RGBA{R: 255, G: 160, A: 255})
+		}
+	}
+	r, g, b, ok := analyzeCoverColorSources(bright)
+	if !ok {
+		t.Fatal("a bright cover reported no color")
+	}
+	if r != 255 || g != 160 || b != 0 {
+		t.Fatalf("bright cover color %d,%d,%d", r, g, b)
+	}
+
+	dark := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	if _, _, _, ok := analyzeCoverColorSources(dark); ok {
+		t.Fatal("a black cover reported a color")
+	}
+}
+
+// TestLyricTranslationUsesCoverColor checks that the lyric translation rows
+// take the dark cover color instead of the fixed gray.
+//
+// TestLyricTranslationUsesCoverColor 检查歌词翻译行使用封面深色，
+// 不用固定灰色。
+func TestLyricTranslationUsesCoverColor(t *testing.T) {
+	useMediaSearchKeys(t)
+
+	page := &PlayerPage{
+		app:                 &App{},
+		useCoverColor:       true,
+		coverColorFromCover: true,
+		showTrans:           true,
+		coverColorR:         255,
+		coverColorG:         160,
+		coverColorB:         0,
+	}
+	page.lyrics = playerLyrics{
+		state: lyricsReady,
+		lines: []ncm.LyricLine{{Text: "line", Trans: "trans"}},
+	}
+
+	oldOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	page.drawLyricsWindow(1, 4, 20, 20, page.getColorCode())
+	w.Close()
+	os.Stdout = oldOut
+	out, _ := io.ReadAll(r)
+
+	screen := string(out)
+	if !strings.Contains(screen, page.transColorCode()) {
+		t.Fatal("the translation row misses the cover color")
+	}
+	if strings.Contains(screen, "\x1b[90m\x1b[2m") {
+		t.Fatal("the translation row still uses the fixed gray")
+	}
+	if !strings.Contains(screen, "trans") {
+		t.Fatal("the translation text is missing")
+	}
+}
+
+// TestCoverAnalysisImageIsSmall checks that the color analysis runs on an
+// image no larger than coverAnalyzeSize, whatever the cover size is.
+//
+// TestCoverAnalysisImageIsSmall 检查取色在不超过 coverAnalyzeSize 的图像上
+// 运行，与封面尺寸无关。
+func TestCoverAnalysisImageIsSmall(t *testing.T) {
+	big := image.NewRGBA(image.Rect(0, 0, 1200, 900))
+	small := coverAnalysisImage(big)
+	if small.Bounds().Dx() > coverAnalyzeSize || small.Bounds().Dy() > coverAnalyzeSize {
+		t.Fatalf("analysis image %v, want at most %d on each side", small.Bounds(), coverAnalyzeSize)
+	}
+
+	tiny := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	if coverAnalysisImage(tiny) != image.Image(tiny) {
+		t.Fatal("an image within the limit was resized")
+	}
+}
+
+// TestAnalyzeCoverColorOnLargeGradient checks that a large gradient cover still
+// yields a color through the small analysis image.
+//
+// TestAnalyzeCoverColorOnLargeGradient 检查大尺寸渐变封面经小图分析后仍能给出颜色。
+func TestAnalyzeCoverColorOnLargeGradient(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 800, 800))
+	for y := range 800 {
+		for x := range 800 {
+			img.Set(x, y, color.RGBA{R: uint8(x % 256), G: 120, B: 40, A: 255})
+		}
+	}
+	r, g, b, ok := analyzeCoverColorSources(img)
+	if !ok {
+		t.Fatal("the gradient cover reported no color")
+	}
+	if r%16 != 0 && r != 255 || g%16 != 0 || b%16 != 0 {
+		t.Fatalf("color %d,%d,%d, want quantized channels", r, g, b)
 	}
 }

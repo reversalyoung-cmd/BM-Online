@@ -302,6 +302,34 @@ func (c *Client) SearchSongs(keyword string, limit, offset int) ([]SongItem, int
 	return songs, int(total), nil
 }
 
+// SearchLyrics searches songs by their lyric text
+func (c *Client) SearchLyrics(keyword string, limit, offset int) ([]SongItem, int, error) {
+	body, err := c.post("/api/cloudsearch/pc", map[string]any{
+		"s":      keyword,
+		"type":   1006,
+		"limit":  limit,
+		"offset": offset,
+		"total":  true,
+	}, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	result, _ := body["result"].(map[string]any)
+	if result == nil {
+		return nil, 0, nil
+	}
+	raw, _ := result["songs"].([]any)
+	total, _ := result["songCount"].(float64)
+	songs := make([]SongItem, 0, len(raw))
+	for _, entry := range raw {
+		item := parseSongEntry(entry)
+		if item != nil {
+			songs = append(songs, *item)
+		}
+	}
+	return songs, int(total), nil
+}
+
 // DailyRecommend returns the daily recommended songs of the logged in account
 func (c *Client) DailyRecommend() ([]SongItem, error) {
 	body, err := c.post("/api/v3/discovery/recommend/songs", map[string]any{}, false)
@@ -362,6 +390,55 @@ func (c *Client) SearchAlbums(keyword string, limit, offset int) ([]AlbumItem, i
 		albums = append(albums, item)
 	}
 	return albums, int(total), nil
+}
+
+// SearchPlaylists searches playlists by keyword
+func (c *Client) SearchPlaylists(keyword string, limit, offset int) ([]PlaylistItem, int, error) {
+	body, err := c.post("/api/cloudsearch/pc", map[string]any{
+		"s":      keyword,
+		"type":   1000,
+		"limit":  limit,
+		"offset": offset,
+		"total":  true,
+	}, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	result, _ := body["result"].(map[string]any)
+	if result == nil {
+		return nil, 0, nil
+	}
+	raw, _ := result["playlists"].([]any)
+	total, _ := result["playlistCount"].(float64)
+	playlists := make([]PlaylistItem, 0, len(raw))
+	for _, entry := range raw {
+		obj, _ := entry.(map[string]any)
+		if obj == nil {
+			continue
+		}
+		item := PlaylistItem{}
+		item.ID = int64FromAny(obj["id"])
+		item.Name, _ = obj["name"].(string)
+		item.CoverURL, _ = obj["coverImgUrl"].(string)
+		item.TrackCount = int(int64FromAny(obj["trackCount"]))
+		item.PlayCount = int64FromAny(obj["playCount"])
+		playlists = append(playlists, item)
+	}
+	return playlists, int(total), nil
+}
+
+// ArtistHotSongs returns the hottest songs of one artist
+func (c *Client) ArtistHotSongs(id int64) ([]SongItem, error) {
+	body, err := c.post("/api/artist/top/song", map[string]any{"id": id}, false)
+	if err != nil {
+		return nil, err
+	}
+	raw, _ := body["songs"].([]any)
+	songs := parseSongList(raw)
+	if len(songs) == 0 {
+		return nil, fmt.Errorf("no hot songs\n\n没有热门歌曲")
+	}
+	return songs, nil
 }
 
 // SearchSuggest returns raw keyword and entity suggestions for the given input
