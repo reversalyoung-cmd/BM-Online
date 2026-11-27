@@ -27,7 +27,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Playlist info lives in flat text indexes: the tree and the previews read them without a network wait
 - `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing without opening the song list. In shuffle mode the starting song is picked at random
 - `L`, `D` and `→` enter a layer without replacing the playlist
-- `space` adds songs to the playlist or removes them and moves one row down, so holding it selects row after row
+- `space` adds a song to the playlist and moves one row down, so holding it builds the list row after row. A song already inside stays; folder rows toggle their whole content
 - Online songs stream over HTTP byte ranges and never touch the disk. Several range requests buffer one song from different points at the same time and a seek re-anchors them
 - A fetch attempt aborts 10 seconds after the last received byte, so a dead connection moves playback to the next song. The playing song keeps the bandwidth: prefetching streams pause while its buffer is thin
 - An underrun buffers silently and playback resumes after 2 seconds of audio, so a thin network shows a pause instead of a stutter
@@ -35,13 +35,16 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Hovering a song or a playlist warms about 4 MB of its stream in the background; pressing play starts almost at once
 - A song switch silences the current track at once, so every press answers immediately while the next stream opens. Repeat presses switch one song each
 - Desktop notifications collapse to the last song of a burst, so a long press notifies once
+- Removing songs from the playlist mutes at once and one switch answers the whole cancel burst. The shuffle pick runs after the burst
+- A network failure keeps loading the same song and resumes where it stopped: no error popup, no skip, the request restarts 3 seconds later
+- Error notifications collapse like the song changes, so a skip storm pops one notification with the count and the last message
 - `/` searches: on the root level it opens the online search screen; on every other level it filters that level in place and only the matching rows stay visible
-- The filter box sits on the last row and matches while you type. `enter` and `esc` both close it and keep the filter; the next `esc` clears the filter
+- The filter box sits on the last row and matches while you type. `left` and `right` move the caret inside the input. `enter` and `esc` both close it and keep the filter; the next `esc` clears the filter
 - The online search screen takes a query on `enter`. The left column lists the five scopes: songs, artists, albums, playlists and lyrics. The right column follows the cursor with that scope's results, with no row limit
 - On the online search screen `/` starts a new query, `esc` walks out to the tree, and `tab` leaves the screen but never enters it
 - The first program start after a boot caches every daily recommend cover
 - Cover downloads run by priority: the playing song first, upcoming songs next and the daily batch last
-- A lyric panel on the player page, toggled with `Y` and remembered across runs. Synced lines follow the playback position. The current line keeps its translation first and the surrounding lines fill the rest by importance. Rows follow a fixed brightness ladder scaled from the cover color: the current original, its translation at 75 percent, the context originals at 40 percent and the context translations at 30 percent, so the pair of the current line highlights together and the tiers stay apart on every terminal. Translations can be hidden with `T` and lyrics are cached under the index directory
+- A lyric panel on the player page, toggled with `Y` and remembered across runs. Synced lines follow the playback position. The current line keeps its translation first and the surrounding lines fill the rest by importance. Rows follow a fixed brightness ladder scaled from the cover color: the current original, its translation at 75 percent, the context originals at 40 percent and the context translations at 30 percent, so the pair of the current line highlights together and the tiers stay apart on every terminal. Translations can be hidden with `T`, appear in the Chinese interface only, and lyrics are cached under the index directory
 
 ### Terminal UI
 
@@ -75,7 +78,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 ### Configuration
 
 - Every shortcut is configurable
-- Interface texts follow the language setting. `help_language` defaults to `auto` and matches the system locale
+- Interface texts come in Chinese, English, Japanese, Korean, Russian, French and German. `help_language` defaults to `auto` and matches the system locale
 - Quit confirmation toggles per page
 - Repeat one, repeat all and sliding window shuffle
 - Sort mode and name display mode can be remembered
@@ -233,7 +236,7 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 | `L` / `D` / `→` | Enter the layer under the cursor without replacing the playlist. This is how the song list of a playlist opens |
 | `H` / `A` / `←` | Step outward one level |
 | `Enter` | Run the entry: a song joins the playlist and plays, a playlist folder replaces the playlist and starts playing without opening the song list. Shuffle mode picks the starting song at random |
-| `Space` | Add to or remove from the playlist and move one row down |
+| `Space` | Add the song to the playlist and move one row down |
 | `E` | Toggle selection of all items |
 | `F` / `/` | Filter the current level; open the online search on the root |
 | `,` | Cycle the sort mode |
@@ -258,7 +261,7 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 | `N` | Toggle desktop notifications |
 | `Backspace` | Reset volume and speed |
 | `Y` | Toggle the lyric panel |
-| `T` | Toggle the lyric translation. Only while the panel is open |
+| `T` | Toggle the lyric translation. Only while the panel is open and the interface is Chinese |
 
 ### PlayList page
 

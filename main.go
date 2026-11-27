@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"github.com/gopxl/beep/v2"
 	"github.com/gopxl/beep/v2/speaker"
 	"golang.org/x/term"
 	"math"
+	"math/rand"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -121,9 +123,18 @@ type App struct {
 	switchesInFlight int
 	playGen          int
 	logRedrawPending atomic.Bool
+	recoveryMu       sync.Mutex
+	recoveryTimer    *time.Timer
 	notifyMu         sync.Mutex
 	notifyPending    [3]string
 	notifyTimer      *time.Timer
+	errNotifyMu      sync.Mutex
+	errNotifyTimer   *time.Timer
+	errNotifyPending string
+	errNotifyCount   int
+	resumeMu         sync.Mutex
+	resumePath       string
+	resumeAt         int
 	covers           *coverScheduler
 
 	// helpOpen marks that the full-screen keyboard shortcuts help is shown.
@@ -306,11 +317,86 @@ func (a *App) stopPlaybackAndClear() {
 // 保证排入的歌曲始终来自当前歌单。CanGoNext/CanGoPrevious 翻转时发送
 // PropertiesChanged 信号。每次变更还会排队新列表中前若干首未缓存的在线
 // 歌曲的封面。
+// recoverySettleDelay is the quiet window a new cancel waits before the
+// playlist recovery picks the next song, so a held key cancels a whole batch
+// first and one switch answers it.
+//
+// recoverySettleDelay 是播放列表恢复选下一首前的静默窗口，长按取消先批量生效，
+// 一次换歌回应全部。
+const recoverySettleDelay = 700 * time.Millisecond
+
+// schedulePlaylistRecovery mutes the chain the moment the playing song leaves
+// the playlist and waits for the cancel burst to settle before it starts a
+// song of the final playlist. The random pick of the shuffle mode runs here,
+// after the burst, not per key press.
+//
+// schedulePlaylistRecovery 正在播的歌离开播放列表的瞬间静音，等取消动作平息后
+// 播放最终列表里的歌。随机模式的随机选取在这里、动作结束后进行，不随每次按键
+// 进行。
+func (a *App) schedulePlaylistRecovery() {
+	a.recoveryMu.Lock()
+	defer a.recoveryMu.Unlock()
+	if a.recoveryTimer == nil {
+		speaker.Lock()
+		if a.player != nil && a.player.ctrl != nil {
+			a.player.ctrl.Paused = true
+		}
+		speaker.Unlock()
+		a.recoveryTimer = time.AfterFunc(recoverySettleDelay, a.finishPlaylistRecovery)
+		return
+	}
+	a.recoveryTimer.Reset(recoverySettleDelay)
+}
+
+// cancelPlaylistRecovery drops a pending recovery once a play request took
+// over the playback.
+//
+// cancelPlaylistRecovery 在播放请求接手后丢弃待执行的恢复动作。
+func (a *App) cancelPlaylistRecovery() {
+	a.recoveryMu.Lock()
+	defer a.recoveryMu.Unlock()
+	if a.recoveryTimer != nil {
+		a.recoveryTimer.Stop()
+		a.recoveryTimer = nil
+	}
+}
+
+// finishPlaylistRecovery starts a song of the final playlist once the cancel
+// burst settled. A playing song that came back into the playlist keeps
+// playing.
+//
+// finishPlaylistRecovery 在取消动作平息后播放最终列表里的歌。
+// 重新回到列表的正在播歌曲继续播放。
+func (a *App) finishPlaylistRecovery() {
+	a.recoveryMu.Lock()
+	a.recoveryTimer = nil
+	a.recoveryMu.Unlock()
+	a.actionQueue <- func() {
+		if playing := a.playingSongPath(); playing != "" && slices.Contains(a.Playlist, playing) {
+			return
+		}
+		if len(a.Playlist) == 0 {
+			a.stopPlaybackAndClear()
+			return
+		}
+		if a.playMode == 2 {
+			a.PlaySongWithSwitchAndRender(a.Playlist[rand.Intn(len(a.Playlist))], false, false)
+			return
+		}
+		a.PlaySongWithSwitchAndRender(a.Playlist[0], false, false)
+	}
+}
+
 func (a *App) setPlaylist(pl []string) {
 	old := a.playlistLen.Load()
 	a.Playlist = pl
 	a.playlistLen.Store(int64(len(pl)))
 	a.invalidatePendingNext()
+	if a.player != nil {
+		if playing := a.playingSongPath(); playing != "" && !slices.Contains(pl, playing) {
+			a.schedulePlaylistRecovery()
+		}
+	}
 	if a.mprisServer != nil && (old > 1) != (int64(len(pl)) > 1) {
 		a.mprisServer.UpdateProperties()
 	}
@@ -567,6 +653,7 @@ func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, f
 	speaker.Play(a.player.volume)
 
 	a.setCurrentSong(songPath)
+	a.applyPendingResume(songPath)
 	if recordHistory {
 		a.addToPlayHistory(songPath)
 	}
@@ -1305,13 +1392,13 @@ func validateInputsAndConfig() (string, error) {
 		case err != nil && fromArg:
 			return "", fmt.Errorf("Unable to access path: %v\n\n无法访问路径: %v", err, err)
 		case err != nil:
-			l.Warnf("The saved music library folder %s is gone, clearing the record\n\n已保存的音乐库目录 %s 已不存在，清除该记录", dirPath, dirPath)
+			l.Warnf(uiText("The saved music library folder %s is gone, clearing the record", "已保存的音乐库目录 %s 已不存在，清除该记录"), dirPath)
 			SaveLibraryPath("")
 			dirPath = ""
 		case !info.IsDir() && fromArg:
 			return "", fmt.Errorf("Input path must be a directory, not a file\n\n输入路径必须是目录，而不是文件")
 		case !info.IsDir():
-			l.Warnf("The saved music library path %s is no longer a directory, clearing the record\n\n已保存的音乐库路径 %s 不再是目录，清除该记录", dirPath, dirPath)
+			l.Warnf(uiText("The saved music library path %s is no longer a directory, clearing the record", "已保存的音乐库路径 %s 不再是目录，清除该记录"), dirPath)
 			SaveLibraryPath("")
 			dirPath = ""
 		}
@@ -1383,17 +1470,16 @@ func expandUserHome(path string) string {
 // 输入编号或目录路径均可。输入无效时重复提示。
 func promptLibraryDir() (string, error) {
 	candidates := libraryDirCandidates()
-	l.Prompt("Select the music library folder. Enter a number or a directory path")
-	l.Prompt("选择音乐库目录。输入编号或目录路径")
+	l.Prompt(uiText("Select the music library folder. Enter a number or a directory path", "选择音乐库目录。输入编号或目录路径"))
 	for i, dir := range candidates {
 		fmt.Printf("  %d. %s\n", i+1, dir)
 	}
 	reader := bufio.NewReader(os.Stdin)
 	for {
-		l.Input("music library > ")
+		l.Input(uiText("music library > ", "音乐库 > "))
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			return "", fmt.Errorf("No music library directory received\n\n未收到音乐库目录输入")
+			return "", errors.New(uiText("No music library directory received", "未收到音乐库目录输入"))
 		}
 		input := strings.TrimSpace(line)
 		if input == "" {
@@ -1405,11 +1491,11 @@ func promptLibraryDir() (string, error) {
 		path := expandUserHome(input)
 		info, statErr := os.Stat(path)
 		if statErr != nil {
-			l.Warnf("Cannot access the directory %s\n\n无法访问目录 %s", path, path)
+			l.Warnf(uiText("Cannot access the directory %s", "无法访问目录 %s"), path)
 			continue
 		}
 		if !info.IsDir() {
-			l.Warnf("%s is not a directory\n\n%s 不是目录", path, path)
+			l.Warnf(uiText("%s is not a directory", "%s 不是目录"), path)
 			continue
 		}
 		if abs, absErr := filepath.Abs(path); absErr == nil {

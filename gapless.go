@@ -45,6 +45,7 @@ type gaplessQueue struct {
 	next        *queuedSong
 	player      *audioPlayer
 	erroredPath string // set when the current decoder errored; consumed by the main thread. / 当前解码器出错时设置；由主线程消费。
+	erroredErr  error  // the failure behind erroredPath, for the network decision. / erroredPath 背后的失败原因，供网络判定。
 
 	exhausted atomic.Bool // current drained with nothing queued. / 当前流耗尽且没有排入下一首。
 
@@ -81,6 +82,7 @@ func (q *gaplessQueue) Stream(samples [][2]float64) (int, bool) {
 		errored := q.current.Err() != nil
 		if errored {
 			q.erroredPath = q.currentPath
+			q.erroredErr = q.current.Err()
 		}
 		if q.next == nil || errored {
 			// Nothing (usable) queued: pad with silence and keep the chain
@@ -166,6 +168,7 @@ func (q *gaplessQueue) armNext(decoder beep.StreamSeekCloser, path string) {
 	q.next = &queuedSong{decoder: decoder, path: path}
 	q.exhausted.Store(false)
 	q.erroredPath = ""
+	q.erroredErr = nil
 }
 
 // takeNext removes and returns the queued song, if any.
@@ -210,6 +213,7 @@ func (q *gaplessQueue) resetTo(decoder beep.StreamSeekCloser, path string) {
 	q.currentPath = path
 	q.next = nil
 	q.erroredPath = ""
+	q.erroredErr = nil
 	q.exhausted.Store(false)
 }
 
@@ -222,16 +226,20 @@ func (q *gaplessQueue) path() string {
 	return q.currentPath
 }
 
-// takeErroredPath returns and clears the path of a decoder that errored, if
-// any; the caller should mark it as corrupted.
+// takeErrored returns and clears the path and the failure of a decoder that
+// errored, if any; the caller decides between a network retry and a skip.
 //
-// takeErroredPath 返回并清除出错解码器的路径（如果存在）；调用方应将其标记为损坏。
-func (q *gaplessQueue) takeErroredPath() string {
+// takeErrored 返回并清除出错解码器的路径与失败原因（如果存在）；
+// 调用方决定网络重试还是跳歌。
+func (q *gaplessQueue) takeErrored() (string, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	p := q.erroredPath
+	e := q.erroredErr
 	q.erroredPath = ""
-	return p
+	q.erroredErr = nil
+	q.erroredErr = nil
+	return p, e
 }
 
 // tickPlayback advances the gapless machinery once per UI tick regardless of
@@ -247,9 +255,6 @@ func (a *App) tickPlayback() {
 	}
 
 	if a.player.queue != nil {
-		if ep := a.player.queue.takeErroredPath(); ep != "" {
-			a.MarkFileAsCorrupted(ep)
-		}
 		if hp := a.player.queue.path(); hp != a.currentSongPath {
 			a.finishAutoSongSwitch(hp)
 		}
@@ -418,6 +423,13 @@ func (a *App) handleAutoAdvance() {
 	q := a.player.queue
 	if !q.exhausted.Load() || q.path() != a.currentSongPath {
 		return
+	}
+	if ep, epErr := q.takeErrored(); ep != "" {
+		if isNetworkFailure(epErr) {
+			a.resumeSongAfterNetwork(ep)
+			return
+		}
+		a.MarkFileAsCorrupted(ep)
 	}
 	if a.advancing.Swap(true) {
 		return

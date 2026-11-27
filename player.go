@@ -272,7 +272,7 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 		p.View()
 		needsRedraw = false
 	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleTranslation) {
-		if p.showLyrics {
+		if p.showLyrics && lyricTranslationAvailable() {
 			p.showTrans = !p.showTrans
 			SaveTransOpen(p.showTrans)
 		} else {

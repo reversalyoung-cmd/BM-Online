@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -541,8 +543,11 @@ func TestSearchScreenIsItsOwnPage(t *testing.T) {
 	if !strings.Contains(screen, "搜索") {
 		t.Fatal("search screen misses its title")
 	}
-	if !strings.Contains(screen, "搜索: |") {
+	if !strings.Contains(screen, "搜索: ") {
 		t.Fatal("search screen misses its input line")
+	}
+	if !strings.Contains(screen, "█") {
+		t.Fatal("search screen misses its caret")
 	}
 }
 
@@ -1160,4 +1165,86 @@ func captureTextLayout(t *testing.T, draw func()) string {
 	os.Stdout = oldOut
 	out, _ := io.ReadAll(r)
 	return string(out)
+}
+
+// TestPlaylistRecoveryFollowsPlayingSong checks that dropping the playing
+// song schedules the playlist recovery while keeping it does not.
+//
+// TestPlaylistRecoveryFollowsPlayingSong 检查移除正在播的歌会调度播放列表恢复，
+// 保留它则不会。
+func TestPlaylistRecoveryFollowsPlayingSong(t *testing.T) {
+	app := &App{actionQueue: make(chan func(), 4), player: &audioPlayer{}}
+	app.currentSongPath = "playing"
+	app.setPlaylist([]string{"other"})
+	if app.recoveryTimer == nil {
+		t.Fatal("dropping the playing song scheduled no recovery")
+	}
+	app.cancelPlaylistRecovery()
+	app.setPlaylist([]string{"playing", "other"})
+	if app.recoveryTimer != nil {
+		t.Fatal("keeping the playing song scheduled a recovery")
+	}
+}
+
+// TestSelectAddOnlyAdds checks that the select key adds missing songs and
+// keeps the songs that are already inside.
+//
+// TestSelectAddOnlyAdds 检查选择键加入缺失的歌，已在列表的歌保持不动。
+func TestSelectAddOnlyAdds(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	old := GlobalConfig
+	GlobalConfig = &Config{App: AppConfig{Storage: filepath.Join(t.TempDir(), "storage.json")}}
+	defer func() {
+		flushStorageWrites()
+		GlobalConfig = old
+	}()
+
+	app := &App{actionQueue: make(chan func(), 4), LibraryPath: t.TempDir()}
+	media := &Media{app: app}
+	app.pages = []Page{media}
+	app.currentPageIndex = 0
+	media.selectAdd("a.mp3")
+	if !slices.Contains(app.Playlist, "a.mp3") {
+		t.Fatal("select did not add the song")
+	}
+	media.selectAdd("a.mp3")
+	if len(app.Playlist) != 1 {
+		t.Fatalf("playlist has %d entries, want 1", len(app.Playlist))
+	}
+}
+
+// TestIsNetworkFailure separates network failures from content failures, so
+// only content problems skip a song.
+//
+// TestIsNetworkFailure 区分网络失败与内容失败，只有内容问题才跳歌。
+func TestIsNetworkFailure(t *testing.T) {
+	if !isNetworkFailure(errors.New("dial tcp: i/o timeout")) {
+		t.Fatal("a timeout not treated as a network failure")
+	}
+	if !isNetworkFailure(errStreamStall) {
+		t.Fatal("a stall not treated as a network failure")
+	}
+	if isNetworkFailure(errors.New("song 1 has no downloadable url at level exhigh")) {
+		t.Fatal("a missing url treated as a network failure")
+	}
+	if isNetworkFailure(nil) {
+		t.Fatal("nil treated as a network failure")
+	}
+}
+
+// TestLyricTranslationAvailable checks that the lyric translation rows only
+// open in the Chinese interface.
+//
+// TestLyricTranslationAvailable 检查歌词翻译行只在中文界面开放。
+func TestLyricTranslationAvailable(t *testing.T) {
+	old := GlobalConfig
+	defer func() { GlobalConfig = old }()
+	GlobalConfig = &Config{App: AppConfig{HelpLanguage: "zh"}}
+	if !lyricTranslationAvailable() {
+		t.Fatal("the Chinese interface hides the lyric translation")
+	}
+	GlobalConfig = &Config{App: AppConfig{HelpLanguage: "ja"}}
+	if lyricTranslationAvailable() {
+		t.Fatal("another interface offers the lyric translation")
+	}
 }

@@ -90,12 +90,9 @@ var helpSectionTitles = map[string][2]string{
 // to the action name when no translation exists.
 //
 // helpDescription 返回按键映射动作的本地化标签，无翻译时回退到动作名。
-func helpDescription(section, action string, zh bool) string {
+func helpDescription(section, action string) string {
 	if labels, ok := helpDescriptions[section+"."+action]; ok {
-		if zh {
-			return labels[1]
-		}
-		return labels[0]
+		return uiText(labels[0], labels[1])
 	}
 	return action
 }
@@ -103,12 +100,9 @@ func helpDescription(section, action string, zh bool) string {
 // helpTitle returns the localized name of a help page section.
 //
 // helpTitle 返回帮助页分组的本地化名称。
-func helpTitle(section string, zh bool) string {
+func helpTitle(section string) string {
 	if labels, ok := helpSectionTitles[section]; ok {
-		if zh {
-			return labels[1]
-		}
-		return labels[0]
+		return uiText(labels[0], labels[1])
 	}
 	return section
 }
@@ -152,7 +146,7 @@ type helpLine struct {
 //
 // collectHelpBlocks 通过反射遍历配置中的按键映射，
 // 返回快捷键帮助页在指定语言下显示的分组。
-func collectHelpBlocks(zh bool) []helpBlock {
+func collectHelpBlocks() []helpBlock {
 	groups := []string{"Global", "Player", "PlayList", "Media"}
 	pages := []any{
 		GlobalConfig.Keymap.Global,
@@ -164,7 +158,7 @@ func collectHelpBlocks(zh bool) []helpBlock {
 	blocks := make([]helpBlock, 0, len(groups))
 	for g, page := range pages {
 		section := groups[g]
-		block := helpBlock{title: helpTitle(section, zh)}
+		block := helpBlock{title: helpTitle(section)}
 		v := reflect.ValueOf(page)
 		t := v.Type()
 		for i := range v.NumField() {
@@ -172,7 +166,7 @@ func collectHelpBlocks(zh bool) []helpBlock {
 			action := t.Field(i).Name
 			if keys, ok := field.Interface().(Key); ok {
 				block.rows = append(block.rows, helpRow{
-					name: helpDescription(section, action, zh),
+					name: helpDescription(section, action),
 					keys: strings.Join(keys, ", "),
 				})
 			} else if searchMode, ok := field.Interface().(SearchModeKeymap); ok {
@@ -182,7 +176,7 @@ func collectHelpBlocks(zh bool) []helpBlock {
 					if keys, ok := sv.Field(j).Interface().(Key); ok {
 						subAction := st.Field(j).Name
 						block.rows = append(block.rows, helpRow{
-							name:   helpDescription(section, subAction, zh),
+							name:   helpDescription(section, subAction),
 							keys:   strings.Join(keys, ", "),
 							search: true,
 						})
@@ -489,15 +483,11 @@ func (a *App) drawHelpPage() {
 
 	fmt.Print("\x1b[2J\x1b[3J\x1b[H")
 
-	zh := GlobalConfig.App.HelpLanguage == "zh"
-	title := "Keyboard Shortcuts"
-	if zh {
-		title = "快捷键"
-	}
+	title := uiText("Keyboard Shortcuts", "快捷键")
 	titleX := max((w-runewidth.StringWidth(title))/2, 0) + 1
 	fmt.Printf("\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 
-	blocks := collectHelpBlocks(zh)
+	blocks := collectHelpBlocks()
 	contentRows := max(h-4, 1)
 	columns := planHelpColumns(blocks, contentRows, w/minHelpColumnWidth)
 
@@ -535,21 +525,14 @@ func (a *App) drawHelpPage() {
 			x += widths[col] + helpColumnGap
 		}
 	} else {
-		msg := "Terminal too small to show the keymap"
-		if zh {
-			msg = "终端过小，无法显示快捷键"
-		}
+		msg := uiText("Terminal too small to show the keymap", "终端过小，无法显示快捷键")
 		msg = truncateToWidthFromStart(msg, max(w-1, 1))
 		x := max((w-runewidth.StringWidth(msg))/2, 0) + 1
 		fmt.Printf("\x1b[%d;%dH\x1b[90m%s\x1b[0m", max(h/2, 1), x, msg)
 	}
 
-	legend := "* Only active"
-	hint := "Press " + strings.Join(GlobalConfig.Keymap.Global.Quit, ", ") + " to go back"
-	if zh {
-		legend = "* 仅输入时有效"
-		hint = "按 " + strings.Join(GlobalConfig.Keymap.Global.Quit, ", ") + " 返回"
-	}
+	legend := uiText("* Only active", "* 仅输入时有效")
+	hint := fmt.Sprintf(uiText("Press %s to go back", "按 %s 返回"), strings.Join(GlobalConfig.Keymap.Global.Quit, ", "))
 	hintX := max((w-runewidth.StringWidth(hint))/2, 0) + 1
 	if columns != nil {
 		legendX := max((w-runewidth.StringWidth(legend))/2, 0) + 1
@@ -563,13 +546,9 @@ func (a *App) drawHelpPage() {
 //
 // buildQuitKeysLine 在给定宽度内渲染退出提示的按键行，
 // 空间不足时省略动作词。
-func buildQuitKeysLine(width int, confirmKey, cancelKey string, zh bool) string {
-	suffixConfirm := " Quit"
-	suffixCancel := " Cancel"
-	if zh {
-		suffixConfirm = " 退出"
-		suffixCancel = " 取消"
-	}
+func buildQuitKeysLine(width int, confirmKey, cancelKey string) string {
+	suffixConfirm := uiText(" Quit", " 退出")
+	suffixCancel := uiText(" Cancel", " 取消")
 	gap := 6
 	total := runewidth.StringWidth(confirmKey+suffixConfirm) + gap + runewidth.StringWidth(cancelKey+suffixCancel)
 	if total > width {
@@ -598,7 +577,6 @@ func (a *App) drawQuitPrompt() {
 		w, h = 80, 24
 	}
 
-	zh := GlobalConfig.App.HelpLanguage == "zh"
 	confirmKey := "enter"
 	cancelKey := "esc"
 	if keys := GlobalConfig.Keymap.Global.Quit; len(keys) > 0 {
@@ -618,10 +596,7 @@ func (a *App) drawQuitPrompt() {
 
 	fmt.Printf("\x1b[%d;%dH\x1b[90m┌%s┐\x1b[0m", top, left, strings.Repeat("─", inner))
 
-	msg := "Are you sure you want to quit?"
-	if zh {
-		msg = "确定要退出吗？"
-	}
+	msg := uiText("Are you sure you want to quit?", "确定要退出吗？")
 	msg = truncateToWidthFromStart(msg, inner)
 	msgWidth := runewidth.StringWidth(msg)
 	msgPad := max((inner-msgWidth)/2, 0)
@@ -630,7 +605,7 @@ func (a *App) drawQuitPrompt() {
 
 	fmt.Printf("\x1b[%d;%dH\x1b[90m│%s│\x1b[0m", top+2, left, strings.Repeat(" ", inner))
 
-	keysLine := buildQuitKeysLine(inner, confirmKey, cancelKey, zh)
+	keysLine := buildQuitKeysLine(inner, confirmKey, cancelKey)
 	fmt.Printf("\x1b[%d;%dH\x1b[90m│\x1b[0m%s\x1b[90m│\x1b[0m", top+3, left, keysLine)
 
 	fmt.Printf("\x1b[%d;%dH\x1b[90m└%s┘\x1b[0m", top+4, left, strings.Repeat("─", inner))

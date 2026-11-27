@@ -183,6 +183,7 @@ type Media struct {
 	qrPolling bool
 
 	searchMode  int
+	searchInputPos int
 	searchData  *onlineSearch
 	savedLevels []mediaLevel
 	searchQuery string
@@ -506,6 +507,10 @@ type onlineSearch struct {
 // 在 esc 时关闭。过滤输入在每次按键时把查询应用到当前层，
 // enter 与 esc 都关闭输入框并保留过滤。
 func (o *Media) handleSearchKey(key rune) {
+	runes := []rune(o.searchQuery)
+	if o.searchInputPos > len(runes) {
+		o.searchInputPos = len(runes)
+	}
 	switch {
 	case IsKey(key, GlobalConfig.Keymap.Media.SearchMode.ConfirmSearch):
 		if o.searchMode == searchOnline {
@@ -526,15 +531,36 @@ func (o *Media) handleSearchKey(key rune) {
 		o.closeFilterInput()
 		return
 	case IsKey(key, GlobalConfig.Keymap.Media.SearchMode.SearchBackspace):
-		runes := []rune(o.searchQuery)
-		if len(runes) > 0 {
-			o.searchQuery = string(runes[:len(runes)-1])
+		if o.searchInputPos > 0 {
+			o.searchQuery = string(runes[:o.searchInputPos-1]) + string(runes[o.searchInputPos:])
+			o.searchInputPos--
 		}
+	case key == KeyDelete:
+		if o.searchInputPos < len(runes) {
+			o.searchQuery = string(runes[:o.searchInputPos]) + string(runes[o.searchInputPos+1:])
+		}
+	case key == KeyArrowLeft:
+		if o.searchInputPos > 0 {
+			o.searchInputPos--
+		}
+		return
+	case key == KeyArrowRight:
+		if o.searchInputPos < len(runes) {
+			o.searchInputPos++
+		}
+		return
+	case key == KeyHome:
+		o.searchInputPos = 0
+		return
+	case key == KeyEnd:
+		o.searchInputPos = len(runes)
+		return
 	default:
 		if key < 32 || key >= KeyArrowUp {
 			return
 		}
-		o.searchQuery += string(key)
+		o.searchQuery = string(runes[:o.searchInputPos]) + string(key) + string(runes[o.searchInputPos:])
+		o.searchInputPos++
 	}
 	if o.searchMode == searchFilter {
 		o.applyFilter()
@@ -554,6 +580,7 @@ func (o *Media) startSearch() {
 			level := o.currentLevel()
 			o.searchMode = searchFilter
 			o.searchQuery = level.filter
+			o.searchInputPos = len([]rune(level.filter))
 			return
 		}
 		o.currentLevel()
@@ -568,6 +595,7 @@ func (o *Media) startSearch() {
 // 每次搜索都从头开始。
 func (o *Media) openOnlineSearch() {
 	o.searchQuery = ""
+	o.searchInputPos = 0
 	if o.view != onlineViewSearch {
 		o.savedLevels = o.levels
 		o.levels = nil
@@ -1437,9 +1465,9 @@ func (o *Media) toggleCursor() {
 	}
 	switch entry.kind {
 	case mediaEntrySong:
-		o.toggleTrack(entry.track)
+		o.selectAdd(entry.track.path)
 	case mediaEntryLocalFile:
-		o.togglePaths([]string{entry.path})
+		o.selectAdd(entry.path)
 	case mediaEntryPlaylist:
 		pl := o.index.Playlist(entry.trackID)
 		if pl == nil || !pl.loaded {
@@ -1487,11 +1515,20 @@ func (o *Media) toggleTracks(tracks []idxTrack) {
 	o.togglePaths(paths)
 }
 
-// toggleTrack flips the playlist membership of one track.
+// selectAdd adds one song to the playlist. A song already inside stays and
+// gets a hint instead of being dropped, so building a list with the select
+// key can never lose rows; removing songs lives on the playlist page.
 //
-// toggleTrack 切换一首曲目在播放列表中的状态。
-func (o *Media) toggleTrack(track idxTrack) {
-	o.togglePaths([]string{track.path})
+// selectAdd 把一首歌加入播放列表。已在列表的歌保持不动并给出提示，
+// 用选择键组列表不会丢行；移除歌曲在播放列表页进行。
+func (o *Media) selectAdd(path string) {
+	o.status = ""
+	set := o.playlistSet()
+	if set[path] {
+		o.setStatus(uiText("Already in the playlist", "已在播放列表"))
+		return
+	}
+	o.commitPlaylist(append(append([]string(nil), o.app.Playlist...), path))
 }
 
 // togglePaths flips the playlist membership of a batch of paths: when every

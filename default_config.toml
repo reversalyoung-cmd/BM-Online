@@ -111,9 +111,11 @@ confirm_quit_playlist = true
 # 按 enter 退出程序，按 esc 关闭提示。
 confirm_quit_media = true
 
-# Language of the interface texts - "auto" follows the system locale, "en" for English, "zh" for Chinese.
+# Language of the interface texts - "auto" follows the system locale.
+# Supported values: auto, zh, en, ja, ko, ru, fr, de.
 #
-# 界面文本的语言 - "auto" 跟随系统区域设置，"en" 为英文，"zh" 为中文。
+# 界面文本的语言 - "auto" 跟随系统区域设置。
+# 支持的取值：auto、zh、en、ja、ko、ru、fr、de。
 help_language = "auto"
 
 # Whether to remember the volume of the last playback

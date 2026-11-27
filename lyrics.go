@@ -191,7 +191,7 @@ func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, 
 	if height <= 0 {
 		return
 	}
-	rows := flattenLyricRows(p.lyrics.lines, p.showTrans)
+	rows := flattenLyricRows(p.lyrics.lines, p.showTrans && lyricTranslationAvailable())
 	active := -1
 	switch {
 	case p.lyrics.state == lyricsLoading:

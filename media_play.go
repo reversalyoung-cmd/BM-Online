@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -145,6 +147,122 @@ func (a *App) markOnlinePending(path string) bool {
 	}
 	a.onlinePending[path] = true
 	return true
+}
+
+// networkRetryDelay is the pause before the same play request starts again
+// after a network failure. The song keeps loading during it: nothing is
+// reported and no song is skipped.
+//
+// networkRetryDelay 是网络失败后同一播放请求重新发起前的等待。期间歌曲继续
+// 加载，不发通知也不跳歌。
+const networkRetryDelay = 3 * time.Second
+
+// networkFailureMarkers name the error texts that come from the network
+// instead of from the content of a song. A failure carrying one keeps loading
+// the same song; a missing url or a broken file still skips it.
+//
+// networkFailureMarkers 列出网络来源的错误文案，与歌曲内容本身无关。带这些
+// 文案的失败继续加载同一首歌；缺地址、坏文件仍要跳歌。
+var networkFailureMarkers = []string{
+	"connection refused",
+	"connection reset",
+	"broken pipe",
+	"no such host",
+	"network is unreachable",
+	"i/o timeout",
+	"dial tcp",
+	"timeout",
+	"unexpected eof",
+	"http 5",
+	"http 408",
+	"http 429",
+}
+
+// isNetworkFailure reports whether a play failure came from the network.
+//
+// isNetworkFailure 报告播放失败是否来自网络。
+func isNetworkFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errStreamStall) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range networkFailureMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// retrySongNetwork keeps loading one song after a network failure: the same
+// work restarts after a short pause and any newer play request replaces it.
+// Nothing is reported and no song is skipped.
+//
+// retrySongNetwork 在网络失败后继续加载同一首歌：稍后重跑同一件事，更新的
+// 播放请求会作废它。不发通知也不跳歌。
+func (a *App) retrySongNetwork(songPath string, resumeAt int, again func()) {
+	gen := a.playGen
+	time.AfterFunc(networkRetryDelay, func() {
+		a.actionQueue <- func() {
+			if !a.isCurrentPlayGen(gen) {
+				return
+			}
+			if resumeAt > 0 {
+				a.resumeMu.Lock()
+				a.resumePath = songPath
+				a.resumeAt = resumeAt
+				a.resumeMu.Unlock()
+			}
+			again()
+		}
+	})
+}
+
+// resumeSongAfterNetwork reloads the song a network failure interrupted. The
+// fresh chain continues at the stopped position; nothing is reported and no
+// song is skipped.
+//
+// resumeSongAfterNetwork 重新加载被网络故障打断的歌。新链从停止位置续播，
+// 不发通知也不跳歌。
+func (a *App) resumeSongAfterNetwork(songPath string) {
+	pos := 0
+	speaker.Lock()
+	if a.player != nil && a.player.streamer != nil {
+		pos = a.player.streamer.Position()
+	}
+	speaker.Unlock()
+	a.retrySongNetwork(songPath, pos, func() {
+		a.PlaySongWithSwitchAndRender(songPath, false, false)
+	})
+}
+
+// applyPendingResume seeks the fresh chain to the position a network failure
+// interrupted, so the song continues where it stopped.
+//
+// applyPendingResume 把新链跳到网络故障中断的位置，歌曲从断点续播。
+func (a *App) applyPendingResume(songPath string) {
+	a.resumeMu.Lock()
+	path, at := a.resumePath, a.resumeAt
+	a.resumePath, a.resumeAt = "", 0
+	a.resumeMu.Unlock()
+	if path != songPath || at <= 0 || a.player == nil {
+		return
+	}
+	speaker.Lock()
+	if at >= a.player.streamer.Len() {
+		at = max(a.player.streamer.Len()-1, 0)
+	}
+	if err := a.player.streamer.Seek(at); err == nil {
+		a.player.resampler.Reset()
+	}
+	speaker.Unlock()
 }
 
 // handlePlayFailure hides a song that cannot play: the failure goes out as a
@@ -485,6 +603,7 @@ func (o *Media) playEntry(entry mediaEntry) {
 // pauseForSwitch 在请求切歌的瞬间让当前播放静音，即使下一条流还在打开，
 // 每次按键都立即得到回应。重复按键照常生效。
 func (a *App) pauseForSwitch() {
+	a.cancelPlaylistRecovery()
 	speaker.Lock()
 	wasPaused := true
 	if a.player != nil {
@@ -551,8 +670,14 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 				return
 			}
 			if err != nil {
-				a.markOnlineFailure(placeholder)
 				a.settleSwitch(true)
+				if isNetworkFailure(err) {
+					a.retrySongNetwork(placeholder, 0, func() {
+						a.streamOnlineSong(placeholder, song, switchToPlayer, forceRender, recordHistory, notify)
+					})
+					return
+				}
+				a.markOnlineFailure(placeholder)
 				a.handlePlayFailure(placeholder, uiText("Connection failed: ", "连接失败：")+err.Error())
 				return
 			}
@@ -575,6 +700,9 @@ func (a *App) startOnlineAdvance(path string) {
 		return
 	}
 	gen := a.playGen
+	a.pendingMu.Lock()
+	token := a.pendingToken
+	a.pendingMu.Unlock()
 	song, ok := a.onlineSongFor(path)
 	if !ok {
 		delete(a.onlinePending, path)
@@ -590,13 +718,20 @@ func (a *App) startOnlineAdvance(path string) {
 		}
 		a.actionQueue <- func() {
 			delete(a.onlinePending, path)
-			if !a.isCurrentPlayGen(gen) {
+			a.pendingMu.Lock()
+			listChanged := token != a.pendingToken
+			a.pendingMu.Unlock()
+			if !a.isCurrentPlayGen(gen) || listChanged {
 				if dec != nil {
 					dec.Close()
 				}
 				return
 			}
 			if err != nil {
+				if isNetworkFailure(err) {
+					a.retrySongNetwork(path, 0, func() { a.startOnlineAdvance(path) })
+					return
+				}
 				a.markOnlineFailure(path)
 				a.handlePlayFailure(path, uiText("Connection failed: ", "连接失败：")+err.Error())
 				return

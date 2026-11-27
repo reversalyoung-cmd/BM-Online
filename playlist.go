@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"syscall"
-	"time"
 
 	"bm-online/search"
 
@@ -53,7 +52,6 @@ type PlayList struct {
 
 	// Debounce mechanism to prevent accidental rapid removal of the current song.
 	// 防抖机制，防止快速连续移除当前播放歌曲。
-	lastRemoveTime time.Time
 }
 
 // NewPlayList creates a new instance of PlayList.
@@ -330,19 +328,6 @@ func (p *PlayList) removeCurrentSong() {
 
 	originalIndex := p.originalIndices[p.cursor]
 	songPath := p.app.Playlist[originalIndex]
-	wasPlayingSong := (p.app.playingSongPath() == songPath)
-
-	if wasPlayingSong {
-		currentTime := time.Now()
-		debounceMs := GlobalConfig.App.SwitchDebounceMs
-		if debounceMs == 0 {
-			debounceMs = 200
-		}
-		if currentTime.Sub(p.lastRemoveTime) < time.Duration(debounceMs)*time.Millisecond {
-			return
-		}
-		p.lastRemoveTime = currentTime
-	}
 
 	p.app.setPlaylist(append(p.app.Playlist[:originalIndex], p.app.Playlist[originalIndex+1:]...))
 	SavePlaylist(p.app.Playlist, p.app.LibraryPath)
@@ -360,14 +345,6 @@ func (p *PlayList) removeCurrentSong() {
 
 	if len(p.app.Playlist) == 0 {
 		p.stopPlaybackAndShowEmptyState()
-	} else if wasPlayingSong {
-		nextIndex := originalIndex
-		if nextIndex >= len(p.app.Playlist) {
-			nextIndex = len(p.app.Playlist) - 1
-		}
-		if err := p.app.PlaySongWithSwitchAndRender(p.app.Playlist[nextIndex], false, false); err != nil {
-			p.app.handlePlayFailure(p.app.Playlist[nextIndex], uiText("Playback failed: ", "播放失败：")+err.Error())
-		}
 	}
 }
 

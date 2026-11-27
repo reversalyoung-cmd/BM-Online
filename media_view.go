@@ -141,16 +141,25 @@ func (o *Media) View() {
 	buf.WriteString(drawListScrollbar(w, mediaListTop, listHeight, total, offset))
 
 	footer := truncateToWidth(o.footerText(set), w)
-	if o.searchMode != searchNone {
-		footer = truncateToWidth(fmt.Sprintf(uiText("Search: %s", "搜索: %s"), o.searchQuery+"|"), w)
-		if o.status != "" {
-			status := truncateToWidthFromStart(o.status, w-2)
-			x := max((w-runewidth.StringWidth(status))/2, 0) + 1
-			fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[37m%s\x1b[0m", h-1, x, status)
-		}
+	searchPrefix := uiText("Search: ", "搜索: ")
+	if o.searchMode != searchNone || o.searchQuery != "" {
+		footer = truncateToWidth(searchPrefix+o.searchQuery, w)
+	}
+	if o.searchMode != searchNone && o.status != "" {
+		status := truncateToWidthFromStart(o.status, w-2)
+		x := max((w-runewidth.StringWidth(status))/2, 0) + 1
+		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[37m%s\x1b[0m", h-1, x, status)
 	}
 	footerX := max((w-runewidth.StringWidth(footer))/2, 1)
 	fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K\x1b[%d;%dH\x1b[37m%s\x1b[0m", h, h, footerX, footer)
+	if o.searchMode != searchNone {
+		runes := []rune(o.searchQuery)
+		pos := min(o.searchInputPos, len(runes))
+		cursorX := footerX + runewidth.StringWidth(searchPrefix+string(runes[:pos]))
+		if cursorX <= w {
+			fmt.Fprintf(&buf, "\x1b[%d;%dH█", h, cursorX)
+		}
+	}
 	fmt.Print(buf.String())
 }
 
