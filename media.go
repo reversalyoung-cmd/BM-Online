@@ -2,11 +2,13 @@ package main
 
 import (
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"bm-online/ncm"
@@ -34,6 +36,20 @@ const (
 	mediaEntrySong            // 在线歌曲
 	mediaEntryLoading         // 加载提示
 )
+
+// accountNameMaxWidth caps the display width of the log out row so one long
+// account name never widens the tree column.
+//
+// accountNameMaxWidth 限制退出登录行的显示宽度，
+// 避免超长账号名撑宽树列。
+const accountNameMaxWidth = 24
+
+// accountDisplayName builds the log out row name and caps its display width.
+//
+// accountDisplayName 生成退出登录行的名称并限制其显示宽度。
+func accountDisplayName(user string) string {
+	return truncateToWidthFromStart(fmt.Sprintf(uiText("Log Out (%s)", "退出登录（%s）"), user), accountNameMaxWidth)
+}
 
 // qrPollIntervalMs is the pause between two QR login status polls.
 //
@@ -70,12 +86,24 @@ func isDirEntry(kind int) bool {
 //
 // mediaLevel 是树浏览器的一层：一列条目，带自己的光标与滚动窗口。
 type mediaLevel struct {
-	title    string
-	dirPath  string
-	entries  []mediaEntry
-	cursor   int
-	offset   int
-	isSearch bool
+	title      string
+	dirPath    string
+	entries    []mediaEntry
+	base       []mediaEntry
+	cursor     int
+	offset     int
+	isSearch   bool
+	sorted     bool
+	pinAccount bool
+}
+
+// setLevelEntries replaces the entries of a level and remembers the original
+// order so the sort key can switch back to it.
+//
+// setLevelEntries 替换层的条目并记住原始顺序，供排序键切回。
+func (l *mediaLevel) setLevelEntries(entries []mediaEntry) {
+	l.base = append([]mediaEntry(nil), entries...)
+	l.entries = entries
 }
 
 // Media is the media library page: one tree holding the online catalog
@@ -137,12 +165,12 @@ func (o *Media) rootEntries() []mediaEntry {
 		entries = append(entries, mediaEntry{name: liked.name, kind: mediaEntryPlaylist, trackID: liked.id})
 	}
 	entries = append(entries,
-		mediaEntry{name: "我的音乐", kind: mediaEntryFolder},
-		mediaEntry{name: "每日推荐", kind: mediaEntryPlaylist, trackID: dailyPlaylistID},
-		mediaEntry{name: "本地音乐", kind: mediaEntryLocalRoot, path: o.app.LibraryPath},
+		mediaEntry{name: uiText("My Music", "我的音乐"), kind: mediaEntryFolder},
+		mediaEntry{name: uiText("Daily Recommendations", "每日推荐"), kind: mediaEntryPlaylist, trackID: dailyPlaylistID},
+		mediaEntry{name: uiText("Local Music", "本地音乐"), kind: mediaEntryLocalRoot, path: o.app.LibraryPath},
 	)
 	if GlobalConfig.Online.RadarPlaylistID != 0 {
-		entries = append(entries, mediaEntry{name: "私人雷达", kind: mediaEntryPlaylist, trackID: GlobalConfig.Online.RadarPlaylistID})
+		entries = append(entries, mediaEntry{name: uiText("Personal Radar", "私人雷达"), kind: mediaEntryPlaylist, trackID: GlobalConfig.Online.RadarPlaylistID})
 	}
 	entries = append(entries, o.accountEntry())
 	return entries
@@ -154,13 +182,13 @@ func (o *Media) rootEntries() []mediaEntry {
 func (o *Media) accountEntry() mediaEntry {
 	switch {
 	case o.view == onlineViewQR:
-		return mediaEntry{name: "扫码登录中…", kind: mediaEntryLoading}
+		return mediaEntry{name: uiText("Logging in…", "扫码登录中…"), kind: mediaEntryLoading}
 	case !o.client.LoggedIn():
-		return mediaEntry{name: "扫码登录", kind: mediaEntryAccount}
+		return mediaEntry{name: uiText("QR Code Login", "扫码登录"), kind: mediaEntryAccount}
 	case o.index.User() == "":
-		return mediaEntry{name: "加载账号歌单中…", kind: mediaEntryLoading}
+		return mediaEntry{name: uiText("Loading account playlists…", "加载账号歌单中…"), kind: mediaEntryLoading}
 	default:
-		return mediaEntry{name: "退出登录（" + o.index.User() + "）", kind: mediaEntryAccount}
+		return mediaEntry{name: accountDisplayName(o.index.User()), kind: mediaEntryAccount}
 	}
 }
 
@@ -172,7 +200,9 @@ func (o *Media) accountEntry() mediaEntry {
 // 先构建根层。
 func (o *Media) currentLevel() *mediaLevel {
 	if len(o.levels) == 0 {
-		o.levels = []mediaLevel{{entries: o.sortLevel(o.rootEntries())}}
+		root := mediaLevel{pinAccount: true}
+		root.setLevelEntries(o.rootEntries())
+		o.levels = []mediaLevel{root}
 	}
 	return &o.levels[len(o.levels)-1]
 }
@@ -194,7 +224,9 @@ func (o *Media) cursorEntry() (mediaEntry, bool) {
 // Init 在页面没有状态时重建根层，账号歌单列表首次缺失时刷新。
 func (o *Media) Init() {
 	if len(o.levels) == 0 {
-		o.levels = []mediaLevel{{entries: o.sortLevel(o.rootEntries())}}
+		root := mediaLevel{pinAccount: true}
+		root.setLevelEntries(o.rootEntries())
+		o.levels = []mediaLevel{root}
 	}
 	if o.client.LoggedIn() && o.index.User() == "" {
 		o.refreshUser()
@@ -214,11 +246,11 @@ func (o *Media) refreshUser() {
 		o.app.actionQueue <- func() {
 			o.loading = false
 			if err != nil {
-				o.setStatus("刷新歌单失败：" + err.Error())
+				o.setStatus(uiText("Failed to refresh playlists: ", "刷新歌单失败：") + err.Error())
 				return
 			}
 			o.rebuildRoot()
-			o.setStatus("歌单已更新")
+			o.setStatus(uiText("Playlists updated", "歌单已更新"))
 		}
 	}()
 }
@@ -228,11 +260,13 @@ func (o *Media) refreshUser() {
 // rebuildRoot 就地刷新根层，保留光标位置。
 func (o *Media) rebuildRoot() {
 	if len(o.levels) == 0 {
-		o.levels = []mediaLevel{{entries: o.sortLevel(o.rootEntries())}}
+		root := mediaLevel{pinAccount: true}
+		root.setLevelEntries(o.rootEntries())
+		o.levels = []mediaLevel{root}
 		return
 	}
 	root := &o.levels[0]
-	root.entries = o.sortLevel(o.rootEntries())
+	root.setLevelEntries(o.rootEntries())
 	if root.cursor >= len(root.entries) {
 		root.cursor = max(len(root.entries)-1, 0)
 	}
@@ -304,10 +338,15 @@ func (o *Media) entrySelected(entry mediaEntry, set map[string]bool) bool {
 	return false
 }
 
-// HandleSignal handles operating system signals.
+// HandleSignal repaints the page after a window resize so the tree columns
+// refit the new terminal size.
 //
-// HandleSignal 处理操作系统信号。
+// HandleSignal 在窗口尺寸变化后重绘页面，使树列适配新的终端尺寸。
 func (o *Media) HandleSignal(sig os.Signal) error {
+	if sig == syscall.SIGWINCH {
+		time.Sleep(50 * time.Millisecond)
+		o.redraw()
+	}
 	return nil
 }
 
@@ -518,7 +557,7 @@ func (o *Media) refreshSearch() {
 		entries = append(entries, result.entry)
 	}
 	level := mediaLevel{
-		title:    "搜索: " + o.searchQuery,
+		title:    uiText("Search: ", "搜索: ") + o.searchQuery,
 		entries:  entries,
 		cursor:   0,
 		isSearch: true,
@@ -564,32 +603,65 @@ func (o *Media) sortLevel(entries []mediaEntry) []mediaEntry {
 	return entries
 }
 
-// resortLevels re-applies the sort mode to every open level and keeps the
-// cursors inside range.
+// sortOnlineLevel orders entries by directories first and then by name. It
+// is the sort the key applies to online levels.
 //
-// resortLevels 对所有已打开的层重新应用排序方式，并把光标保持在范围内。
-func (o *Media) resortLevels() {
-	for i := range o.levels {
-		level := &o.levels[i]
-		if level.isSearch {
-			continue
+// sortOnlineLevel 按目录优先、名称序排列条目。它是排序键作用于在线层的顺序。
+func sortOnlineLevel(entries []mediaEntry) []mediaEntry {
+	sort.SliceStable(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		aDir, bDir := isDirEntry(a.kind), isDirEntry(b.kind)
+		if aDir != bDir {
+			return aDir
 		}
-		level.entries = o.sortLevel(level.entries)
-		level.cursor = min(level.cursor, max(len(level.entries)-1, 0))
-		level.offset = min(level.offset, level.cursor)
-	}
+		return strings.ToLower(a.name) < strings.ToLower(b.name)
+	})
+	return entries
 }
 
-// cycleSortMode switches to the next sort mode, remembers the choice for the
-// memory mode and shows the new mode in the footer.
+// keepMediaCursor pins the cursor to the entry it occupied before a reorder.
 //
-// cycleSortMode 切换到下一个排序方式，为记忆模式保存该选择，并在页脚显示新模式。
-func (o *Media) cycleSortMode() {
-	o.sortMode = (o.sortMode + 1) % 3
-	if err := SaveSort(o.sortMode); err != nil {
-		l.Warnf("failed to save sort mode: %v\n\n警告: 保存排序方式失败: %v", err, err)
+// keepMediaCursor 把光标钉在重排前所在的条目上。
+func keepMediaCursor(level *mediaLevel, before mediaEntry, had bool) {
+	if had {
+		for i, entry := range level.entries {
+			if entry.kind == before.kind && entry.name == before.name && entry.path == before.path && entry.trackID == before.trackID {
+				level.cursor = i
+				break
+			}
+		}
 	}
-	o.resortLevels()
+	level.cursor = min(level.cursor, max(len(level.entries)-1, 0))
+	level.offset = min(level.offset, level.cursor)
+}
+
+// cycleSortMode applies the sort key to the current level only. Local levels
+// cycle the remembered sort mode. Online levels switch between their own
+// order and name order. No other level moves.
+//
+// cycleSortMode 把排序键只作用于当前层。本地层循环记忆的排序方式。
+// 在线层在自身顺序与名称序之间切换。其他层不动。
+func (o *Media) cycleSortMode() {
+	level := o.currentLevel()
+	if level.isSearch || len(level.entries) == 0 {
+		return
+	}
+	before, had := o.cursorEntry()
+	if level.dirPath != "" {
+		o.sortMode = (o.sortMode + 1) % 3
+		if err := SaveSort(o.sortMode); err != nil {
+			l.Warnf("failed to save sort mode: %v\n\n警告: 保存排序方式失败: %v", err, err)
+		}
+		level.entries = o.sortLevel(level.entries)
+	} else {
+		level.sorted = !level.sorted
+		if level.sorted {
+			level.entries = sortOnlineLevel(append([]mediaEntry(nil), level.base...))
+		} else {
+			level.entries = append([]mediaEntry(nil), level.base...)
+		}
+	}
+	keepMediaCursor(level, before, had)
 	o.sortDisplayTimer = sortDisplayTicks
 	o.nameDisplayTimer = 0
 }
@@ -620,6 +692,32 @@ func (o *Media) moveCursor(delta int) {
 	}
 	level.cursor = (level.cursor + delta + len(level.entries)) % len(level.entries)
 	o.prefetchPreview()
+	o.warmCursorEntry()
+}
+
+// warmCursorEntry prewarms the stream of the entry under the cursor so the
+// next play starts at once: a song row warms itself, a loaded playlist warms
+// the song that would start it. Shuffle mode picks at play time and is not
+// warmed.
+//
+// warmCursorEntry 预热光标处条目的流，让下一次播放立即开始：歌曲行预热自身，
+// 已加载的歌单预热将会起播的那首。随机模式在播放时才抽取，不预热。
+func (o *Media) warmCursorEntry() {
+	entry, ok := o.cursorEntry()
+	if !ok {
+		return
+	}
+	switch entry.kind {
+	case mediaEntrySong:
+		o.app.warmStream(entry.track.path)
+	case mediaEntryPlaylist:
+		if o.app.playMode == 2 {
+			return
+		}
+		if pl := o.index.Playlist(entry.trackID); pl != nil && pl.loaded && len(pl.tracks) > 0 {
+			o.app.warmStream(pl.tracks[0].path)
+		}
+	}
 }
 
 // prefetchPreview starts loading the tracks of the playlist folder under the
@@ -718,7 +816,7 @@ func (o *Media) pushPlaylists(entry mediaEntry) {
 		if o.client.LoggedIn() {
 			o.refreshUser()
 		}
-		o.setStatus("暂无歌单")
+		o.setStatus(uiText("No playlists", "暂无歌单"))
 		return
 	}
 	likedID := int64(0)
@@ -732,7 +830,10 @@ func (o *Media) pushPlaylists(entry mediaEntry) {
 		}
 		entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id})
 	}
-	o.levels = append(o.levels, mediaLevel{title: entry.name, entries: o.sortLevel(entries)})
+	level := mediaLevel{title: entry.name}
+	level.setLevelEntries(entries)
+	o.levels = append(o.levels, level)
+	o.warmCursorEntry()
 }
 
 // localEntries builds the tree rows of one local directory.
@@ -757,10 +858,12 @@ func (o *Media) localEntries(dir string) []mediaEntry {
 // pushLocalLevel 把一个本地目录作为下一层打开。
 func (o *Media) pushLocalLevel(entry mediaEntry) {
 	if entry.path == "" || !dirExists(entry.path) {
-		o.setStatus("目录不存在：" + entry.name)
+		o.setStatus(uiText("Directory not found: ", "目录不存在：") + entry.name)
 		return
 	}
-	o.levels = append(o.levels, mediaLevel{title: entry.name, dirPath: entry.path, entries: o.sortLevel(o.localEntries(entry.path))})
+	level := mediaLevel{title: entry.name, dirPath: entry.path}
+	level.setLevelEntries(o.sortLevel(o.localEntries(entry.path)))
+	o.levels = append(o.levels, level)
 }
 
 // refreshLocalLevels re-reads the visible local directory levels after files
@@ -786,10 +889,10 @@ func (o *Media) refreshLocalLevels() bool {
 			oldName = level.entries[level.cursor].name
 		}
 		entries := o.sortLevel(o.localEntries(level.dirPath))
-		if mediaEntriesEqual(level.entries, entries) {
+		if mediaEntrySetEqual(level.entries, entries) {
 			continue
 		}
-		level.entries = entries
+		level.setLevelEntries(entries)
 		level.cursor = 0
 		for idx, entry := range entries {
 			if entry.name == oldName {
@@ -803,27 +906,40 @@ func (o *Media) refreshLocalLevels() bool {
 	return changed
 }
 
-// mediaEntriesEqual compares two level listings by their row identities.
+// mediaEntrySetEqual reports whether two listings hold the same rows in any
+// order, so a selection change alone never reorders a level.
 //
-// mediaEntriesEqual 按行标识比较两个层列表。
-func mediaEntriesEqual(a, b []mediaEntry) bool {
+// mediaEntrySetEqual 报告两个列表是否包含相同的行（顺序不限），
+// 使单纯的选中变化不会重排一层。
+func mediaEntrySetEqual(a, b []mediaEntry) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	for i := range a {
-		if a[i].kind != b[i].kind || a[i].name != b[i].name || a[i].path != b[i].path {
+	type row struct {
+		kind int
+		name string
+		path string
+	}
+	count := make(map[row]int, len(a))
+	for _, entry := range a {
+		count[row{entry.kind, entry.name, entry.path}]++
+	}
+	for _, entry := range b {
+		key := row{entry.kind, entry.name, entry.path}
+		count[key]--
+		if count[key] < 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// enterPlaylist loads a playlist folder and opens its song level. With
-// replace set it also fills the playlist with the folder's songs in display
-// order.
+// enterPlaylist loads a playlist folder. With replace set the playlist
+// becomes the folder's songs and playback starts; the song level stays
+// closed. Without replace the song level opens and the playlist is untouched.
 //
-// enterPlaylist 加载歌单文件夹并打开其歌曲层。replace 为真时还按显示顺序
-// 用该文件夹的歌曲填充播放列表。
+// enterPlaylist 加载歌单文件夹。replace 为真时播放列表换成该文件夹的歌曲并
+// 启动播放，不打开歌曲层。replace 为假时打开歌曲层，播放列表不动。
 func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 	if pl := o.index.Playlist(entry.trackID); pl != nil && pl.loaded && !pl.stale {
 		o.enterLoaded(entry.name, *pl, replace)
@@ -836,12 +952,12 @@ func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 		return
 	}
 	o.loading = true
-	o.setStatus("加载：" + entry.name)
+	o.setStatus(uiText("Loading: ", "加载：") + entry.name)
 	o.index.FetchTracks(o.client, entry.trackID, func(pl idxPlaylist, err error) {
 		o.app.actionQueue <- func() {
 			o.loading = false
 			if err != nil {
-				o.setStatus("加载失败：" + err.Error())
+				o.setStatus(uiText("Failed to load: ", "加载失败：") + err.Error())
 				return
 			}
 			o.enterLoaded(entry.name, pl, replace)
@@ -849,28 +965,37 @@ func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 	})
 }
 
-// enterLoaded sorts the folder songs, optionally replaces the playlist with
-// them and pushes the song level. With replace set the first song also starts
-// playing and the view switches to the player page.
+// enterLoaded either opens the song level without touching the playlist, or
+// replaces the playlist and starts playing while the view switches to the
+// player page. Replacing never enters the level.
 //
-// enterLoaded 排序文件夹歌曲，可选用它们替换播放列表，并压入歌曲层。
-// replace 为真时还播放第一首并切到播放器页。
+// enterLoaded 两种行为：不替换播放列表时打开歌曲层；
+// 替换时启动播放并切到播放器页，不进入歌曲层。
 func (o *Media) enterLoaded(title string, pl idxPlaylist, replace bool) {
-	entries := o.sortLevel(songEntries(pl))
-	if replace {
-		o.replacePlaylistWith(entries)
-	}
-	o.levels = append(o.levels, mediaLevel{title: title, entries: entries})
-	o.setStatus(fmt.Sprintf("%s · %d 首", pl.name, len(pl.tracks)))
+	entries := songEntries(pl)
 	if !replace {
+		level := mediaLevel{title: title}
+		level.setLevelEntries(entries)
+		o.levels = append(o.levels, level)
+		o.warmCursorEntry()
 		return
 	}
+	o.replacePlaylistWith(entries)
+	o.setStatus(fmt.Sprintf(uiText("%s · %d songs", "%s · %d 首"), pl.name, len(pl.tracks)))
+	songs := make([]mediaEntry, 0, len(entries))
 	for _, entry := range entries {
 		if entry.kind == mediaEntrySong {
-			o.playEntry(entry)
-			return
+			songs = append(songs, entry)
 		}
 	}
+	if len(songs) == 0 {
+		return
+	}
+	pick := 0
+	if o.app.playMode == 2 {
+		pick = rand.Intn(len(songs))
+	}
+	o.playEntry(songs[pick])
 }
 
 // replacePlaylistWith clears the playlist and fills it with the placeholder
@@ -909,7 +1034,7 @@ func (o *Media) toggleCursor() {
 	case mediaEntryPlaylist:
 		pl := o.index.Playlist(entry.trackID)
 		if pl == nil || !pl.loaded {
-			o.setStatus("加载后再选择：" + entry.name)
+			o.setStatus(uiText("Load the folder first: ", "加载后再选择：") + entry.name)
 			o.prefetchPreview()
 			return
 		}
@@ -1020,6 +1145,6 @@ func (o *Media) requireLogin() bool {
 	if o.client.LoggedIn() {
 		return true
 	}
-	o.setStatus("需要登录：选择「扫码登录」并用网易云音乐 App 扫码")
+	o.setStatus(uiText("Login required. Run 「QR Code Login」 and scan with the NetEase Cloud Music app", "需要登录：选择「扫码登录」并用网易云音乐 App 扫码"))
 	return false
 }

@@ -13,7 +13,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Logarithmic volume curve with fine control
 - Playback speed from 0.1x to 4.0x
 - Speaker sample rate switches for every song
-- Gapless playback
+- Gapless playback. MP3 files get the encoder delay and the end padding trimmed
 
 ### Media library
 
@@ -23,16 +23,21 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Every row starts with a type icon: `❤` liked songs, `✦` folder, `☰` playlist, `☀` daily recommendations, `⚑` personal radar, `⌂` local music, `♫` song, `✉` QR code login, `✕` log out
 - QR code login, session stored in `~/.config/BM-online/ncm_cookie.json`
 - Playlist info lives in flat text indexes: the tree and the previews read them without a network wait
-- `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing
+- `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing without opening the song list. In shuffle mode the starting song is picked at random
 - `L`, `D` and `→` enter a layer without replacing the playlist
 - `space` adds songs to the playlist or removes them
-- Online songs stream over HTTP byte ranges and never touch the disk
+- Online songs stream over HTTP byte ranges and never touch the disk. One continuous range request carries a song instead of one request per chunk, and a seek re-anchors the stream
+- A fetch attempt aborts 10 seconds after the last received byte, so a dead connection moves playback to the next song
+- An underrun buffers silently and playback resumes after 2 seconds of audio, so a thin network shows a pause instead of a stutter
+- The audio device locks to the sample rate of the first song and later songs resample to it, so song switches never reopen the device
+- Hovering a song or a playlist warms its stream in the background; pressing play starts almost at once
 - The search covers local files and online tracks in one result list
 - The first program start after a boot caches every daily recommend cover
 
 ### Terminal UI
 
 - Responsive layout that adapts to the terminal size
+- Column dividers and frame rules in the yazi border style
 - Album art over Kitty, Sixel and iTerm2 image protocols
 - UI colors extracted from the album art
 - 3 pages: Player, PlayList, Media
@@ -45,6 +50,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 
 - Multi-column directory navigation with the full path in the status bar
 - 3 sort modes: name order, modified time newest first, selected first
+- Local levels cycle the sort mode and remember it across runs. Online levels switch between their own track order and name order with the sort key and fall back to the track order on the next entry. Only the current level re-sorts
 - 5 song name display styles, set separately for Media and PlayList
 - Fuzzy search in Chinese and English
 - Dynamic playlist
@@ -60,6 +66,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 ### Configuration
 
 - Every shortcut is configurable
+- Interface texts follow the language setting. `help_language` defaults to `auto` and matches the system locale
 - Quit confirmation toggles per page
 - Repeat one, repeat all and sliding window shuffle
 - Sort mode and name display mode can be remembered
@@ -137,7 +144,7 @@ Media
 ```
 
 1. Press `3` to open the Media page.
-2. Move to a playlist folder with `k` and `j`, then press `enter`. The program replaces the whole playlist with the songs of that folder, opens the song rows and starts playing the first song on the player page.
+2. Move to a playlist folder with `k` and `j`, then press `enter`. The program replaces the whole playlist with the songs of that folder and starts playing on the player page: the first song, or a random one in shuffle mode. The song list stays closed; open it with `L`, `D` or `→`.
 3. Press `enter` on a song row. The song joins the playlist and starts streaming.
 4. Press `2` to open the PlayList page.
 
@@ -184,6 +191,11 @@ Online songs are never written to disk. Two kinds of data live in `~/.cache/BM-o
 - flat text indexes of the account playlists, read at startup
 - cover images named by song id, `.jpg` or `.png` by content
 
+Two maintenance rules run at startup:
+
+- the cover cache stays inside `cover_cache_mb` megabytes, the least recently used covers are deleted beyond the limit
+- playlist index files of playlists that no longer belong to the account are deleted
+
 Playlist and history entries for online songs use placeholder paths under `~/.cache/BM-online/online/`. They name songs in memory and never resolve to files. The program deletes that directory at startup.
 
 ## Shortcuts
@@ -205,9 +217,9 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 |------|------|
 | `K` / `W` / `↑` | Navigate up |
 | `J` / `S` / `↓` | Navigate down |
-| `L` / `D` / `→` | Enter the layer under the cursor without replacing the playlist |
+| `L` / `D` / `→` | Enter the layer under the cursor without replacing the playlist. This is how the song list of a playlist opens |
 | `H` / `A` / `←` | Step outward one level |
-| `Enter` | Run the entry: a song joins the playlist and plays, a playlist folder replaces the playlist and plays the first song |
+| `Enter` | Run the entry: a song joins the playlist and plays, a playlist folder replaces the playlist and starts playing without opening the song list. Shuffle mode picks the starting song at random |
 | `Space` | Add to or remove from the playlist |
 | `E` | Toggle selection of all items |
 | `F` / `/` | Search local files and online tracks |

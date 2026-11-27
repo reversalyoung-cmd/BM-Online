@@ -562,15 +562,15 @@ func (c *Client) SongsMeta(ids []int64) (map[int64]SongItem, error) {
 	return items, err
 }
 
-// songsDetail fetches song metadata and quality info in batches of 200
+// songsDetail fetches song metadata and quality info in batches of 1000, the
+// largest size the endpoint accepts.
+//
+// songsDetail 按每批 1000 首拉取歌曲元数据与音质信息，这是接口接受的上限。
 func (c *Client) songsDetail(ids []int64) (map[int64]SongItem, map[int64]SongQuality, error) {
 	items := make(map[int64]SongItem, len(ids))
 	qualities := make(map[int64]SongQuality, len(ids))
-	for start := 0; start < len(ids); start += 200 {
-		if start > 0 {
-			time.Sleep(400 * time.Millisecond)
-		}
-		end := min(start+200, len(ids))
+	for start := 0; start < len(ids); start += 1000 {
+		end := min(start+1000, len(ids))
 		parts := make([]string, 0, end-start)
 		for _, id := range ids[start:end] {
 			parts = append(parts, fmt.Sprintf(`{"id":%d}`, id))

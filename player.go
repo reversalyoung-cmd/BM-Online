@@ -21,7 +21,6 @@ import (
 	"github.com/gopxl/beep/v2"
 	"github.com/gopxl/beep/v2/effects"
 	"github.com/gopxl/beep/v2/flac"
-	"github.com/gopxl/beep/v2/mp3"
 	"github.com/gopxl/beep/v2/speaker"
 	"github.com/gopxl/beep/v2/vorbis"
 	"github.com/gopxl/beep/v2/wav"
@@ -785,7 +784,7 @@ type audioPlayer struct {
 //
 // newAudioPlayer 围绕已解码歌曲构建播放链。单曲循环模式用 Loop2 循环；
 // 列表/随机模式通过无缝队列顺序播放，使下一首可以无间隙接续。
-func newAudioPlayer(streamer beep.StreamSeekCloser, format beep.Format, volumeLevel float64, playbackRate float64, songPath string, loop bool) (*audioPlayer, error) {
+func newAudioPlayer(streamer beep.StreamSeekCloser, deviceRate beep.SampleRate, volumeLevel float64, playbackRate float64, songPath string, loop bool) (*audioPlayer, error) {
 	var inner beep.Streamer = streamer
 	var q *gaplessQueue
 	if loop {
@@ -803,7 +802,7 @@ func newAudioPlayer(streamer beep.StreamSeekCloser, format beep.Format, volumeLe
 	volume := &effects.Volume{Streamer: resampler, Base: 2}
 	volume.Volume = volumeLevel
 	resampler.SetRatio(playbackRate)
-	p := &audioPlayer{format.SampleRate, streamer, ctrl, resampler, volume, q}
+	p := &audioPlayer{deviceRate, streamer, ctrl, resampler, volume, q}
 	if q != nil {
 		q.player = p
 	}
@@ -966,7 +965,7 @@ func (p *PlayerPage) updateRightPanel(w int) {
 
 	bar := progressBarWidth(w)
 	panelWidth := bar + 2*progressBarPad
-	centerCol := p.imageRightEdge + panelWidth/2
+	centerCol := p.imageRightEdge + widePanelGap + panelWidth/2
 
 	partHeight := p.imageHeight / 3
 	titleRow := p.imageTop + partHeight + partHeight/2 - 1
@@ -1130,8 +1129,6 @@ func (p *PlayerPage) drawProgressBar(row, startCol, width int, colorCode string)
 		}
 	}
 
-	playedChars := int(float64(width) * progress)
-
 	icons := GlobalConfig.ActiveIcons
 
 	icon := icons.Pause
@@ -1147,7 +1144,24 @@ func (p *PlayerPage) drawProgressBar(row, startCol, width int, colorCode string)
 		modeIcon = icons.Shuffle
 	}
 
-	fmt.Printf("\x1b[%d;%dH\x1b[K%s%s", row, startCol-2, colorCode, icon)
+	w, _, err := term.GetSize(int(os.Stdout.Fd()))
+	if err != nil {
+		w = 80
+	}
+	iconWidth := max(runewidth.StringWidth(icon), 2)
+	modeWidth := max(runewidth.StringWidth(modeIcon), 2)
+	if startCol-1-iconWidth < 1 {
+		startCol = 2 + iconWidth
+	}
+	if avail := w - 1 - startCol - modeWidth; width > avail {
+		width = avail
+	}
+	if width < 1 {
+		width = 1
+	}
+	playedChars := min(int(float64(width)*progress), width)
+
+	fmt.Printf("\x1b[%d;%dH\x1b[K%s%s", row, startCol-1-iconWidth, colorCode, icon)
 
 	var bar strings.Builder
 	if playedChars > 0 {
@@ -1593,7 +1607,7 @@ func decodeAudioFile(filePath string) (beep.StreamSeekCloser, beep.Format, error
 	case ".flac":
 		return flac.Decode(f)
 	case ".mp3":
-		return mp3.Decode(f)
+		return decodeMP3Gapless(f)
 	case ".wav":
 		return wav.Decode(f)
 	case ".ogg":

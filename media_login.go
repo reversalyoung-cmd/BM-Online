@@ -14,7 +14,7 @@ func (o *Media) startLogin() {
 	o.view = onlineViewQR
 	o.qrKey = ""
 	o.qrCells = nil
-	o.qrMessage = "正在获取二维码..."
+	o.qrMessage = uiText("Requesting QR code...", "正在获取二维码...")
 	o.qrPolled = time.Now()
 	o.redraw()
 	go func() {
@@ -24,19 +24,19 @@ func (o *Media) startLogin() {
 				return
 			}
 			if err != nil {
-				o.qrMessage = "获取二维码失败：" + err.Error()
+				o.qrMessage = uiText("Failed to get QR code: ", "获取二维码失败：") + err.Error()
 				o.redraw()
 				return
 			}
 			qr, qrErr := qrcode.New(o.client.LoginQRURL(key), qrcode.Low)
 			if qrErr != nil {
-				o.qrMessage = "生成二维码失败：" + qrErr.Error()
+				o.qrMessage = uiText("Failed to render QR code: ", "生成二维码失败：") + qrErr.Error()
 				o.redraw()
 				return
 			}
 			o.qrKey = key
 			o.qrCells = qr.Bitmap()
-			o.qrMessage = "请用网易云音乐 App 扫码"
+			o.qrMessage = uiText("Scan with the NetEase Cloud Music app", "请用网易云音乐 App 扫码")
 			o.qrPolled = time.Now()
 			o.redraw()
 		}
@@ -67,7 +67,7 @@ func (o *Media) Tick() {
 		return
 	}
 	if time.Now().After(o.qrExpires()) {
-		o.qrMessage = "二维码已过期，请返回重试"
+		o.qrMessage = uiText("QR code expired, go back and retry", "二维码已过期，请返回重试")
 		o.qrKey = ""
 		o.redraw()
 		return
@@ -92,23 +92,23 @@ func (o *Media) applyQRCode(code int, err error) {
 		return
 	}
 	if err != nil {
-		o.qrMessage = "查询登录状态失败：" + err.Error()
+		o.qrMessage = uiText("Failed to query login status: ", "查询登录状态失败：") + err.Error()
 		o.redraw()
 		return
 	}
 	switch code {
 	case 801:
-		o.qrMessage = "等待扫描"
+		o.qrMessage = uiText("Waiting for scan", "等待扫描")
 	case 802:
-		o.qrMessage = "已扫描，请在手机上确认"
+		o.qrMessage = uiText("Scanned, confirm on the phone", "已扫描，请在手机上确认")
 	case 803:
 		o.finishLogin()
 		return
 	case 800:
-		o.qrMessage = "二维码已过期，请返回重试"
+		o.qrMessage = uiText("QR code expired, go back and retry", "二维码已过期，请返回重试")
 		o.qrKey = ""
 	default:
-		o.qrMessage = fmt.Sprintf("登录状态码 %d", code)
+		o.qrMessage = fmt.Sprintf(uiText("Login status code %d", "登录状态码 %d"), code)
 	}
 	o.redraw()
 }
@@ -124,7 +124,7 @@ func (o *Media) finishLogin() {
 	o.view = onlineViewTree
 	o.qrKey = ""
 	o.qrCells = nil
-	o.setStatus("登录成功")
+	o.setStatus(uiText("Logged in", "登录成功"))
 	o.refreshUser()
 }
 
@@ -134,10 +134,10 @@ func (o *Media) finishLogin() {
 // logout 清除登录状态并重建根层。已缓存的歌单仍可浏览。
 func (o *Media) logout() {
 	if err := o.client.Logout(); err != nil {
-		o.setStatus("退出登录失败：" + err.Error())
+		o.setStatus(uiText("Failed to log out: ", "退出登录失败：") + err.Error())
 		return
 	}
 	o.index.ResetFailed()
-	o.setStatus("已退出登录")
+	o.setStatus(uiText("Logged out", "已退出登录"))
 	o.rebuildRoot()
 }

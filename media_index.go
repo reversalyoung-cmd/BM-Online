@@ -387,6 +387,50 @@ func (ix *onlineIndex) TrackByStem(stem string) (idxTrack, bool) {
 	return idxTrack{}, false
 }
 
+// CleanupOrphans deletes the playlist index files that no longer belong to
+// the account structure. It keeps the files of every account playlist, the
+// daily feed and the personal radar, and does nothing until an account list
+// is present.
+//
+// CleanupOrphans 删除不再属于账号结构的歌单索引文件。它保留账号全部歌单、
+// 每日推荐与私人雷达的文件。账号列表不存在时不做任何事。
+func (ix *onlineIndex) CleanupOrphans() {
+	ix.mu.Lock()
+	hasAccount := len(ix.playlists) > 0
+	keep := make(map[string]bool, len(ix.playlists)+len(ix.standalone)+2)
+	for _, pl := range ix.playlists {
+		keep[strconv.FormatInt(pl.id, 10)] = true
+	}
+	for id := range ix.standalone {
+		keep[strconv.FormatInt(id, 10)] = true
+	}
+	if GlobalConfig.Online.RadarPlaylistID != 0 {
+		keep[strconv.FormatInt(GlobalConfig.Online.RadarPlaylistID, 10)] = true
+	}
+	dir := ix.dir
+	ix.mu.Unlock()
+	if !hasAccount {
+		return
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, file := range files {
+		name := file.Name()
+		if file.IsDir() || !strings.HasPrefix(name, "p_") || !strings.HasSuffix(name, ".txt") {
+			continue
+		}
+		idPart := strings.TrimSuffix(strings.TrimPrefix(name, "p_"), ".txt")
+		if _, err := strconv.ParseInt(idPart, 10, 64); err != nil {
+			continue
+		}
+		if !keep[idPart] {
+			os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
 // AllTracks returns every distinct track of the index.
 //
 // AllTracks 返回索引中全部不重复的曲目。

@@ -122,6 +122,45 @@ func TestMigrateConfigContentKeepsNewConfig(t *testing.T) {
 	}
 }
 
+// TestMigrateHelpLanguage checks that the old shipped default "en" becomes
+// "auto" while an explicit "zh" survives the migration.
+//
+// TestMigrateHelpLanguage 检查旧的随附默认值 "en" 变为 "auto"，
+// 显式设置的 "zh" 在迁移后保留。
+func TestMigrateHelpLanguage(t *testing.T) {
+	migrated, updated := migrateConfigContent("[app]\nhelp_language = \"en\"\n")
+	if !updated {
+		t.Fatal("migration reported no change")
+	}
+	if !strings.Contains(migrated, `help_language = "auto"`) {
+		t.Errorf("help_language was not rewritten:\n%s", migrated)
+	}
+	migrated, updated = migrateConfigContent("[app]\nhelp_language = \"zh\"\n")
+	if updated {
+		t.Errorf("migration touched an explicit zh setting:\n%s", migrated)
+	}
+}
+
+// TestResolveHelpLanguage checks the language resolution from the setting and
+// from the system locale.
+//
+// TestResolveHelpLanguage 检查语言设置与系统区域设置的解析。
+func TestResolveHelpLanguage(t *testing.T) {
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANG", "zh_CN.UTF-8")
+	if got := resolveHelpLanguage("auto"); got != "zh" {
+		t.Errorf("auto on zh_CN = %q, want zh", got)
+	}
+	if got := resolveHelpLanguage("en"); got != "en" {
+		t.Errorf("explicit en = %q, want en", got)
+	}
+	t.Setenv("LANG", "en_US.UTF-8")
+	if got := resolveHelpLanguage("auto"); got != "en" {
+		t.Errorf("auto on en_US = %q, want en", got)
+	}
+}
+
 // sectionValue returns the value assigned to a key inside one TOML section.
 //
 // sectionValue 返回某个 TOML 节内一个键的取值。

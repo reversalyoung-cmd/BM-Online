@@ -5,6 +5,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/gopxl/beep/v2"
 
 	"bm-online/ncm"
 )
@@ -43,6 +47,8 @@ func (a *App) installOnlinePathHooks() {
 		}
 		coverPath, ok := a.onlineIndex.CoverPath(song.ID)
 		if ok {
+			now := time.Now()
+			os.Chtimes(coverPath, now, now)
 			return coverPath
 		}
 		return ""
@@ -183,6 +189,151 @@ func (a *App) refreshDailyFeeds() {
 	}
 }
 
+
+// streamWarmer keeps one online song stream warm in the background: the URL
+// resolves, the connection opens and the opening bytes download, so the next
+// play starts almost at once. Only the newest request matters and only one
+// warm stream is kept; a superseded stream is closed.
+//
+// streamWarmer 在后台保持一首在线歌曲的流预热：解析地址、建立连接、预取开头
+// 字节，下一次播放几乎立即开始。只保留最新请求和一条预热流，被顶替的流关闭。
+type streamWarmer struct {
+	requests chan string
+	client   *ncm.Client
+	index    *onlineIndex
+
+	mu     sync.Mutex
+	warmed *warmedStream
+}
+
+// warmedStream is a resolved and opened stream waiting for its play.
+//
+// warmedStream 是已解析并打开、等待播放的流。
+type warmedStream struct {
+	path     string
+	streamer beep.StreamSeekCloser
+	format   beep.Format
+	at       time.Time
+}
+
+// Warm up limits: how long the cursor must rest before a warm starts, and how
+// long a warmed stream stays usable.
+//
+// 预热限制：光标停留多久后开始预热，以及预热流的可用时长。
+const (
+	warmSettleDelay = 400 * time.Millisecond
+	warmMaxAge      = 2 * time.Minute
+)
+
+// newStreamWarmer starts the warm worker.
+//
+// newStreamWarmer 启动预热工作协程。
+func newStreamWarmer(client *ncm.Client, index *onlineIndex) *streamWarmer {
+	w := &streamWarmer{requests: make(chan string, 1), client: client, index: index}
+	go w.loop()
+	return w
+}
+
+// request asks for the stream of a path to be warmed. Rapid requests settle
+// into one warm for the last path only.
+//
+// request 请求预热某路径的流。连续快速请求只合并为对最后路径的一次预热。
+func (w *streamWarmer) request(path string) {
+	if path == "" {
+		return
+	}
+	for {
+		select {
+		case w.requests <- path:
+			return
+		default:
+			select {
+			case <-w.requests:
+			default:
+			}
+		}
+	}
+}
+
+// take delivers the warmed stream of a path and forgets it. It reports miss
+// when nothing warm matches or the warm went stale.
+//
+// take 交付某路径的预热流并遗忘它。无匹配预热或预热过期时报告未命中。
+func (w *streamWarmer) take(path string) (beep.StreamSeekCloser, beep.Format, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	warmed := w.warmed
+	if warmed == nil || warmed.path != path {
+		return nil, beep.Format{}, false
+	}
+	w.warmed = nil
+	if time.Since(warmed.at) > warmMaxAge {
+		warmed.streamer.Close()
+		return nil, beep.Format{}, false
+	}
+	return warmed.streamer, warmed.format, true
+}
+
+// loop waits for requests and warms the path the cursor settled on.
+//
+// loop 等待请求，并预热光标停留的路径。
+func (w *streamWarmer) loop() {
+	for path := range w.requests {
+		latest := path
+	settle:
+		for {
+			select {
+			case next := <-w.requests:
+				latest = next
+			case <-time.After(warmSettleDelay):
+				break settle
+			}
+		}
+		w.warm(latest)
+	}
+}
+
+// warm opens the stream of one path and holds it for the next play. Any
+// previous warm is closed.
+//
+// warm 打开一个路径的流并为下一次播放保留。之前的预热流被关闭。
+func (w *streamWarmer) warm(path string) {
+	w.mu.Lock()
+	if w.warmed != nil && w.warmed.path == path {
+		w.mu.Unlock()
+		return
+	}
+	w.mu.Unlock()
+	song, ok := w.index.SongForPath(path)
+	if !ok {
+		return
+	}
+	streamer, format, err := openSongStream(song, w.client)
+	if err != nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.warmed != nil {
+		if w.warmed.path == path {
+			streamer.Close()
+			return
+		}
+		w.warmed.streamer.Close()
+	}
+	w.warmed = &warmedStream{path: path, streamer: streamer, format: format, at: time.Now()}
+}
+
+// warmStream asks the warmer to prepare the stream of a path.
+//
+// warmStream 请求预热器准备某路径的流。
+func (a *App) warmStream(path string) {
+	if a.warmer == nil {
+		return
+	}
+	a.warmer.request(path)
+}
+
 // cacheOnlineCover downloads the cover of an online song into the index cover
 // directory when it is not cached yet. It must run off the main thread.
 //
@@ -205,6 +356,17 @@ func (a *App) cacheOnlineCover(song ncm.SongItem) {
 		return
 	}
 	os.WriteFile(filepath.Join(coverDir, strconv.FormatInt(song.ID, 10)+ext), data, 0644)
+	a.trimCovers()
+}
+
+// takeWarmedStream delivers a warmed stream for a path when one is ready.
+//
+// takeWarmedStream 在有就绪预热流时交付该路径的流。
+func (a *App) takeWarmedStream(path string) (beep.StreamSeekCloser, beep.Format, bool) {
+	if a.warmer == nil {
+		return nil, beep.Format{}, false
+	}
+	return a.warmer.take(path)
 }
 
 // playEntry plays one song row and joins it to the current playlist first
@@ -225,7 +387,7 @@ func (o *Media) playEntry(entry mediaEntry) {
 		o.commitPlaylist(updated)
 	}
 	if err := o.app.PlaySongWithSwitchAndRender(path, true, true); err != nil {
-		o.setStatus("播放失败：" + err.Error())
+		o.setStatus(uiText("Playback failed: ", "播放失败：") + err.Error())
 	}
 }
 
@@ -239,21 +401,25 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 	if !a.markOnlinePending(placeholder) {
 		return
 	}
-	a.onlineStatus("连接中：" + song.Artists + " - " + song.Name)
+	a.onlineStatus(uiText("Connecting: ", "连接中：") + song.Artists + " - " + song.Name)
 	go func() {
-		a.cacheOnlineCover(song)
-		dec, format, err := openSongStream(song, a.ncmClient)
+		go a.cacheOnlineCover(song)
+		dec, format, ok := a.takeWarmedStream(placeholder)
+		var err error
+		if !ok {
+			dec, format, err = openSongStream(song, a.ncmClient)
+		}
 		a.actionQueue <- func() {
 			delete(a.onlinePending, placeholder)
 			if err != nil {
 				a.markOnlineFailure(placeholder)
 				l.Warnf("online stream failed: %v (song %s)\n\n在线串流失败: %v（歌曲 %s）", err, song.Name, err, song.Name)
-				a.onlineStatus("连接失败：" + err.Error())
+				a.onlineStatus(uiText("Connection failed: ", "连接失败：") + err.Error())
 				return
 			}
 			if playErr := a.playDecodedSong(placeholder, dec, format, switchToPlayer, forceRender, recordHistory, notify); playErr != nil {
 				dec.Close()
-				a.onlineStatus("播放失败：" + playErr.Error())
+				a.onlineStatus(uiText("Playback failed: ", "播放失败：") + playErr.Error())
 			}
 		}
 	}()
@@ -273,31 +439,27 @@ func (a *App) startOnlineAdvance(path string) {
 		delete(a.onlinePending, path)
 		return
 	}
-	a.onlineStatus("连接中：" + song.Artists + " - " + song.Name)
+	a.onlineStatus(uiText("Connecting: ", "连接中：") + song.Artists + " - " + song.Name)
 	go func() {
-		a.cacheOnlineCover(song)
-		dec, format, err := openSongStream(song, a.ncmClient)
+		go a.cacheOnlineCover(song)
+		dec, format, ok := a.takeWarmedStream(path)
+		var err error
+		if !ok {
+			dec, format, err = openSongStream(song, a.ncmClient)
+		}
 		a.actionQueue <- func() {
 			delete(a.onlinePending, path)
 			if err != nil {
 				a.markOnlineFailure(path)
 				l.Warnf("online advance stream failed: %v (song %s)\n\n在线推进串流失败: %v（歌曲 %s）", err, song.Name, err, song.Name)
-				a.onlineStatus("连接失败：" + err.Error())
+				a.onlineStatus(uiText("Connection failed: ", "连接失败：") + err.Error())
 				return
 			}
 			if a.player == nil || a.player.queue == nil {
 				dec.Close()
 				return
 			}
-			if format.SampleRate == a.sampleRate {
-				a.player.queue.armNext(dec, path)
-				return
-			}
-			a.pendingMu.Lock()
-			a.pendingDecoder = dec
-			a.pendingPath = path
-			a.pendingFormat = format
-			a.pendingMu.Unlock()
+			a.player.queue.armNext(a.wrapDeviceRate(dec, format), path)
 		}
 	}()
 }

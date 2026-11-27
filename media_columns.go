@@ -109,7 +109,7 @@ func (o *Media) iconFor(entry mediaEntry) string {
 	case mediaEntryLocalRoot:
 		return "⌂"
 	case mediaEntryAccount:
-		if strings.HasPrefix(entry.name, "退出登录") {
+		if o.client.LoggedIn() {
 			return "✕"
 		}
 		return "✉"
@@ -146,7 +146,7 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 			if o.index.FetchFailed(entry.trackID) {
 				return nil, false
 			}
-			return []mediaEntry{{name: "加载中...", kind: mediaEntryLoading}}, true
+			return []mediaEntry{{name: uiText("Loading...", "加载中..."), kind: mediaEntryLoading}}, true
 		}
 		return songEntries(*pl), true
 	case mediaEntryLocalRoot, mediaEntryLocalDir:
@@ -309,26 +309,72 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 		}
 	}
 
+	gaps := make([]int, 0, len(geoms))
+	for i := range geoms {
+		if i < last || preview != nil {
+			gaps = append(gaps, geoms[i].x+geoms[i].width)
+		}
+	}
+
 	var buf strings.Builder
 	for row := range listHeight {
 		y := row + 3
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
 		for i := range geoms {
-			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, set))
+			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, set, listHeight))
 		}
 		if preview != nil {
-			buf.WriteString(o.drawMediaRow(*preview, row, true, set))
+			buf.WriteString(o.drawMediaRow(*preview, row, true, set, listHeight))
+		}
+		for _, x := range gaps {
+			fmt.Fprintf(&buf, "\x1b[%d;%dH%s│\x1b[0m", y, x, mediaBorderColor)
 		}
 	}
 	return buf.String()
 }
 
+// mediaEntryRow maps a visible row to an entry index. On a level with a
+// pinned account row the normal entries fill the rows from the top and the
+// account entry takes the bottom row. Other levels map rows in list order.
+//
+// mediaEntryRow 把可见行映射为条目下标。带固定账号行的层里普通条目从顶部
+// 依次排列，账号条目固定在最后一行。其他层按列表顺序映射。
+func mediaEntryRow(col mediaLevel, row, listHeight int) int {
+	if !col.pinAccount {
+		return col.offset + row
+	}
+	account := -1
+	for i, entry := range col.entries {
+		if entry.kind == mediaEntryAccount {
+			account = i
+			break
+		}
+	}
+	if account < 0 {
+		return col.offset + row
+	}
+	if row == listHeight-1 {
+		return account
+	}
+	normal := 0
+	for i := range col.entries {
+		if i == account {
+			continue
+		}
+		if normal == row {
+			return i
+		}
+		normal++
+	}
+	return -1
+}
+
 // drawMediaRow draws one visible row of a column.
 //
 // drawMediaRow 绘制列中的一个可见行。
-func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim bool, set map[string]bool) string {
+func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim bool, set map[string]bool, listHeight int) string {
 	col := geom.col
-	idx := col.offset + row
+	idx := mediaEntryRow(col, row, listHeight)
 	if idx < 0 || idx >= len(col.entries) {
 		return ""
 	}

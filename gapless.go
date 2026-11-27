@@ -308,7 +308,7 @@ func (a *App) prepareNextIfNeeded() {
 
 	q := a.player.queue
 	a.pendingMu.Lock()
-	if a.pendingPreparing || a.pendingDecoder != nil || q.hasNext() {
+	if a.pendingPreparing || q.hasNext() {
 		a.pendingMu.Unlock()
 		return
 	}
@@ -343,18 +343,12 @@ func (a *App) prepareNextIfNeeded() {
 			return
 		}
 		a.pendingPreparing = false
-		if format.SampleRate == a.sampleRate && a.player != nil && a.player.queue == q {
-			q.setNext(dec, path)
+		if a.player != nil && a.player.queue == q {
+			q.setNext(a.wrapDeviceRate(dec, format), path)
 			a.pendingMu.Unlock()
 			return
 		}
-		if format.SampleRate != a.sampleRate {
-			a.pendingDecoder = dec
-			a.pendingPath = path
-			a.pendingFormat = format
-		} else {
-			dec.Close()
-		}
+		dec.Close()
 		a.pendingMu.Unlock()
 	}()
 }
@@ -374,26 +368,20 @@ func (a *App) armQueueExhaust(q *gaplessQueue) {
 	}
 }
 
-// invalidatePendingNext drops any prepared decoder (queued, held or in
-// flight); called whenever the playlist, mode or current song changes.
+// invalidatePendingNext drops any prepared decoder (queued or in flight);
+// called whenever the playlist, mode or current song changes.
 //
-// invalidatePendingNext 丢弃所有已准备的解码器（已排入、暂存或在途）；
+// invalidatePendingNext 丢弃所有已准备的解码器（已排入或在途）；
 // 播放列表、模式或当前歌曲变化时调用。
 func (a *App) invalidatePendingNext() {
 	a.pendingMu.Lock()
 	a.pendingToken++
-	dec := a.pendingDecoder
-	a.pendingDecoder = nil
-	a.pendingPath = ""
 	a.pendingPreparing = false
 	var queued *queuedSong
 	if a.player != nil && a.player.queue != nil {
 		queued = a.player.queue.takeNext()
 	}
 	a.pendingMu.Unlock()
-	if dec != nil {
-		dec.Close()
-	}
 	if queued != nil {
 		queued.decoder.Close()
 	}
@@ -432,56 +420,37 @@ func (a *App) handleAutoAdvance() {
 		}
 	}
 
-	a.pendingMu.Lock()
-	dec := a.pendingDecoder
-	format := a.pendingFormat
-	ppath := a.pendingPath
-	a.pendingDecoder, a.pendingPath = nil, ""
-	a.pendingMu.Unlock()
-	if dec != nil && ppath != nextPath {
-		dec.Close()
-		dec = nil
+	var dec beep.StreamSeekCloser
+	var format beep.Format
+	tried := map[string]bool{a.currentSongPath: true}
+	for range len(a.Playlist) + 1 {
+		tried[nextPath] = true
+		if !fileExists(nextPath) {
+			if _, known := a.onlineSongFor(nextPath); known {
+				a.startOnlineAdvance(nextPath)
+				return
+			}
+		}
+		var err error
+		var format2 beep.Format
+		dec, format2, err = decodeAudioFile(nextPath)
+		if err == nil {
+			format = format2
+			break
+		}
+		a.MarkFileAsCorrupted(nextPath)
+		np, ok2 := a.computeNextPath(nextPath)
+		if !ok2 || tried[np] {
+			dec = nil
+			break
+		}
+		nextPath = np
 	}
-
 	if dec == nil {
-		tried := map[string]bool{a.currentSongPath: true}
-		for range len(a.Playlist) + 1 {
-			tried[nextPath] = true
-			if !fileExists(nextPath) {
-				if _, known := a.onlineSongFor(nextPath); known {
-					a.startOnlineAdvance(nextPath)
-					return
-				}
-			}
-			var err error
-			var format2 beep.Format
-			dec, format2, err = decodeAudioFile(nextPath)
-			if err == nil {
-				format = format2
-				break
-			}
-			a.MarkFileAsCorrupted(nextPath)
-			np, ok2 := a.computeNextPath(nextPath)
-			if !ok2 || tried[np] {
-				dec = nil
-				break
-			}
-			nextPath = np
-		}
-		if dec == nil {
-			a.stopPlaybackAndClear()
-			return
-		}
+		a.stopPlaybackAndClear()
+		return
 	}
-
-	if format.SampleRate != a.sampleRate {
-		if err := speaker.ReInit(format.SampleRate, format.SampleRate.N(time.Second/30)); err != nil {
-			dec.Close()
-			l.Warnf("failed to reinit speaker for auto advance: %v\n\n警告: 自动切歌时重新初始化扬声器失败: %v", err, err)
-			return
-		}
-		a.sampleRate = format.SampleRate
-	}
+	dec = a.wrapDeviceRate(dec, format)
 
 	speaker.Lock()
 	old := a.player.streamer

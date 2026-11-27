@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gopxl/beep/v2"
 )
 
 // buildPatternFile returns deterministic bytes where every offset maps to one
@@ -161,7 +163,7 @@ func (s *stubStreamer) Close() error { return nil }
 // TestBufferedStreamPlaysThrough 检查缓冲层按序转发全部采样并报告源结束。
 func TestBufferedStreamPlaysThrough(t *testing.T) {
 	src := &stubStreamer{len: 10000}
-	s := newBufferedStream(src)
+	s := newBufferedStream(src, beep.SampleRate(44100))
 	defer s.Close()
 
 	got := make([][2]float64, 0, 10000)
@@ -199,7 +201,7 @@ func TestBufferedStreamPlaysThrough(t *testing.T) {
 // TestBufferedStreamSeek 检查跳转后从新采样位置重新填充。
 func TestBufferedStreamSeek(t *testing.T) {
 	src := &stubStreamer{len: 10000}
-	s := newBufferedStream(src)
+	s := newBufferedStream(src, beep.SampleRate(44100))
 	defer s.Close()
 
 	buf := make([][2]float64, 10)

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -112,5 +113,72 @@ func (a *App) cacheDailyCovers() {
 			}
 			os.WriteFile(filepath.Join(coverDir, strconv.FormatInt(track.id, 10)+ext), data, 0644)
 		}
+		a.trimCovers()
 	})
+}
+
+// trimCoverCache deletes the least recently used cover files once the cover
+// directory grows beyond the limit in megabytes. Covers re-download on demand,
+// so the eviction loses nothing. The file modification time records the last
+// use. A limit of 0 or less disables the trimming.
+//
+// trimCoverCache 在封面目录超过兆字节上限时删除最久未使用的封面文件。
+// 封面可按需重下，淘汰不丢失数据。文件修改时间记录最近一次使用。
+// 上限取 0 或更小的值时不做淘汰。
+func trimCoverCache(dir string, limitMB int) {
+	if limitMB <= 0 {
+		return
+	}
+	limit := int64(limitMB) * 1024 * 1024
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type coverFile struct {
+		path string
+		size int64
+		when time.Time
+	}
+	entries := make([]coverFile, 0, len(files))
+	var total int64
+	for _, file := range files {
+		if file.IsDir() {
+			continue
+		}
+		info, err := file.Info()
+		if err != nil {
+			continue
+		}
+		entries = append(entries, coverFile{path: filepath.Join(dir, file.Name()), size: info.Size(), when: info.ModTime()})
+		total += info.Size()
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].when.Before(entries[j].when) })
+	for _, entry := range entries {
+		if total <= limit {
+			break
+		}
+		if err := os.Remove(entry.path); err == nil {
+			total -= entry.size
+		}
+	}
+}
+
+// trimCovers applies the configured cover cache limit to the cover directory.
+//
+// trimCovers 按配置的封面缓存上限清理封面目录。
+func (a *App) trimCovers() {
+	if a.onlineIndex == nil {
+		return
+	}
+	trimCoverCache(filepath.Join(a.onlineIndex.dir, indexCoverDir), GlobalConfig.Online.CoverCacheMB)
+}
+
+// startupCacheMaintenance trims the cover cache and drops the index files of
+// playlists that no longer belong to the account. It runs once at startup.
+//
+// startupCacheMaintenance 清理封面缓存，并删除不再属于账号的歌单索引文件。
+// 启动时运行一次。
+func (a *App) startupCacheMaintenance() {
+	a.onlineIndex.CleanupOrphans()
+	a.trimCovers()
 }

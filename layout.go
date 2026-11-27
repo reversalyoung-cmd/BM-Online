@@ -46,6 +46,7 @@ const (
 	narrowMinGap          = 5
 	narrowMaxGap          = 8
 	progressBarPad        = 5
+	widePanelGap          = 5
 	minProgressBarWidth   = 10
 	minImagePixels        = 10
 	textOnlyBlockHeight   = 5
@@ -252,7 +253,7 @@ func (p *PlayerPage) calculateImagePosition(layout LayoutType, metrics *LayoutMe
 	case LayoutWideRightText:
 		panelWidth := progressBarWidth(w) + 2*progressBarPad
 		return LayoutPosition{
-			StartCol: (w - imageWidth - panelWidth) / 2,
+			StartCol: (w - imageWidth - widePanelGap - panelWidth) / 2,
 			StartRow: (h - imageHeight + 1) / 2,
 			Width:    imageWidth,
 			Height:   imageHeight,
@@ -382,7 +383,7 @@ func (p *PlayerPage) renderTextByLayout(layout LayoutType, w, h int) {
 	case LayoutInfoOnly, LayoutWideImageOnly, LayoutSwitchImage:
 
 	case LayoutWideRightText:
-		if p.imageRightEdge > 0 && w-p.imageRightEdge >= wideTextPanelWidth {
+		if p.imageRightEdge > 0 && w-p.imageRightEdge >= wideTextPanelWidth+widePanelGap {
 			p.updateRightPanel(w)
 		}
 

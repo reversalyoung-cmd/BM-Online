@@ -112,6 +112,7 @@ type App struct {
 	mediaPage      *Media
 	onlinePending  map[string]bool
 	onlineAttempts map[string]int
+	warmer         *streamWarmer
 
 	// helpOpen marks that the full-screen keyboard shortcuts help is shown.
 	//
@@ -149,6 +150,7 @@ type App struct {
 	actionQueue     chan func()   // Action queue for thread-safe UI updates. / 用于线程安全UI更新的操作队列。
 	quitChan        chan struct{} // Closed to request a graceful exit from Run. / 关闭以请求 Run 优雅退出。
 	sampleRate      beep.SampleRate
+	deviceLocked    bool
 
 	// pollTimer paces the library auto-refresh passes. Its interval is the
 	// configured library refresh time and depends on whether the library
@@ -176,9 +178,6 @@ type App struct {
 	// 自动推进（gapless）状态：后台解码的下一首，采样率相同时排入无缝队列，
 	// 需要变更采样率时暂存给推进路径。
 	pendingMu        sync.Mutex
-	pendingDecoder   beep.StreamSeekCloser
-	pendingPath      string
-	pendingFormat    beep.Format
 	pendingPreparing bool
 	pendingToken     uint64
 	advancing        atomic.Bool
@@ -526,17 +525,20 @@ func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, f
 		playerPage = page
 	}
 
-	if a.sampleRate != format.SampleRate {
-		if err := speaker.ReInit(format.SampleRate, format.SampleRate.N(time.Second/30)); err != nil {
-			streamer.Close()
-			return fmt.Errorf("Failed to reinit speaker: %v\n\n重新初始化扬声器失败: %v", err, err)
+	if !a.deviceLocked {
+		if a.sampleRate != format.SampleRate {
+			if err := speaker.ReInit(format.SampleRate, format.SampleRate.N(time.Second/30)); err != nil {
+				streamer.Close()
+				return fmt.Errorf("Failed to reinit speaker: %v\n\n重新初始化扬声器失败: %v", err, err)
+			}
+			a.sampleRate = format.SampleRate
 		}
-		a.sampleRate = format.SampleRate
+		a.deviceLocked = true
 	}
 
-	audioStream := streamer
+	audioStream := a.wrapDeviceRate(streamer, format)
 
-	player, err := newAudioPlayer(audioStream, format, a.volume, a.playbackRate, songPath, a.playMode == 0)
+	player, err := newAudioPlayer(audioStream, a.sampleRate, a.volume, a.playbackRate, songPath, a.playMode == 0)
 	if err != nil {
 		streamer.Close()
 		return fmt.Errorf("Failed to create player: %v\n\n创建播放器失败: %v", err, err)
@@ -1524,6 +1526,7 @@ func runApplication(dirPath string, songPath string) error {
 	app.onlineIndex = newOnlineIndex()
 	app.onlinePending = make(map[string]bool)
 	app.onlineAttempts = make(map[string]int)
+	app.warmer = newStreamWarmer(app.ncmClient, app.onlineIndex)
 	mediaPage := NewMedia(app)
 	app.mediaPage = mediaPage
 	app.pages = []Page{playerPage, playListPage, mediaPage}
@@ -1531,6 +1534,7 @@ func runApplication(dirPath string, songPath string) error {
 	app.migrateLegacyOnlinePaths()
 	go app.cacheDailyCovers()
 	go app.refreshDailyFeeds()
+	go app.startupCacheMaintenance()
 
 	if app.currentPageIndex < 0 || app.currentPageIndex >= len(app.pages) {
 		app.currentPageIndex = 0

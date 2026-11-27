@@ -71,9 +71,9 @@ type Config struct {
 //
 // OnlineConfig 保存在线串流页面的设置。
 type OnlineConfig struct {
-	CacheSize       int    `toml:"cache_size"`
 	NameFormat      string `toml:"name_format"`
 	RadarPlaylistID int64  `toml:"radar_playlist_id"`
+	CoverCacheMB    int    `toml:"cover_cache_mb"`
 }
 
 // AppConfig holds application-level configuration settings.
@@ -312,13 +312,11 @@ func LoadConfig() error {
 	if GlobalConfig.App.DefaultPage < 0 || GlobalConfig.App.DefaultPage > 3 {
 		GlobalConfig.App.DefaultPage = 3
 	}
-	if GlobalConfig.Online.CacheSize <= 0 {
-		GlobalConfig.Online.CacheSize = 20
-	}
 	if GlobalConfig.Online.NameFormat == "" {
 		GlobalConfig.Online.NameFormat = "artist - title"
 	}
 	applyMediaKeymapDefaults(&GlobalConfig.Keymap)
+	GlobalConfig.App.HelpLanguage = resolveHelpLanguage(GlobalConfig.App.HelpLanguage)
 
 	resolveIconSet(GlobalConfig)
 
@@ -664,6 +662,13 @@ func migrateConfigContent(content string) (string, bool) {
 		}
 	}
 
+	for i, line := range lines {
+		if k, v, ok := splitKeyValue(line); ok && k == "help_language" && strings.EqualFold(v, `"en"`) {
+			lines[i] = lineIndent(line) + `help_language = "auto"`
+			updated = true
+		}
+	}
+
 	result := strings.Join(lines, "\n")
 	for _, retired := range []string{"SwitchToOnline", "SwitchToLibrary", "confirm_quit_online", "confirm_quit_library", "default_name_display_library", "cache_size"} {
 		var stripped bool
@@ -713,8 +718,8 @@ func updateConfigFile(configPath string) error {
 		{"[keymap.global]", "ShowHelp", "    ShowHelp = [\"?\"]", "    # Show the keyboard shortcuts help page.\n    #\n    # 显示快捷键帮助页面。"},
 		{"[keymap.global]", "SwitchToMedia", "    SwitchToMedia = [\"3\"]", "    # Switch to the Media page.\n    #\n    # 切换到媒体库页面。"},
 		{"[keymap.player]", "ToggleLayout", "    ToggleLayout = [\"o\"]", "    # Toggle layout mode (only works in wide/narrow mode).\n    #\n    # 切换布局模式（仅在宽/窄模式下有效）。"},
-		{"[keymap.media]", "PlaySong", "    PlaySong = [\"enter\"]", "    # Play the song under the cursor, or run the entry under it.\n    #\n    # 播放光标处的歌曲，或执行光标处的条目。"},
-		{"[keymap.media]", "Sort", "    Sort = [\",\"]", "    # Toggle the sort mode of the browsing lists - cycles default, modified time and selected.\n    # Does not affect search results.\n    #\n    # 切换浏览列表的排序方式 - 在默认、按修改时间、按选中之间循环。\n    # 不影响搜索结果。"},
+		{"[keymap.media]", "PlaySong", "    PlaySong = [\"enter\"]", "    # Run the entry under the cursor: a song joins the playlist and plays, a\n    # playlist folder replaces the playlist and starts playing without opening\n    # the song list: the first song, or a random one in shuffle mode. The song\n    # list opens with the enter-directory key.\n    #\n    # 执行光标处的条目：歌曲加入播放列表并播放，歌单文件夹替换播放列表并开始\n    # 播放，不打开歌曲层：从第一首开始，随机模式下随机选一首。歌曲层用进入键打开。"},
+		{"[keymap.media]", "Sort", "    Sort = [\",\"]", "    # Sort key - local levels cycle the sort mode (default, modified time,\n    # selected) and remember it. Online levels switch between their own order\n    # and name order and fall back to their own order on the next entry. Only\n    # the current level re-sorts; search results never take part.\n    #\n    # 排序键 - 本地层循环排序方式（默认、按修改时间、按选中）并记忆。\n    # 在线层在自身顺序与名称序之间切换，下次进入恢复自身顺序。\n    # 只有当前层重排，搜索结果不参与。"},
 		{"[keymap.media]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.playlist]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
@@ -724,6 +729,7 @@ func updateConfigFile(configPath string) error {
 		{"[icons.xterm-ghostty]", "notifications_off", "notifications_off = \"✗\"", ""},
 		{"[app]", "max_history_size", "max_history_size = 100", "# Maximum number of history entries - limits the maximum number of playback history records.\n#\n# 最大历史记录数量 - 限制播放历史记录的最大条数"},
 		{"[app]", "switch_debounce_ms", "switch_debounce_ms = 50", "# Song switching debounce time (milliseconds) - prevents rapid continuous song switching, avoiding misoperation.\n#\n# 切歌防抖时间（毫秒）- 防止快速连续切歌，避免误操作"},
+		{"[online]", "cover_cache_mb", "cover_cache_mb = 500", "# Cover cache limit in megabytes - the least recently used covers are deleted beyond it.\n# Covers re-download on demand. 0 or less disables the limit.\n#\n# 封面缓存上限（兆字节）- 超出时删除最久未使用的封面。封面可按需重下。\n# 取 0 或更小的值时不限制。"},
 		{"[app]", "default_page", "default_page = 3", "# Default starting page - the page displayed when the program starts.\n# 0 = Player page, 1 = PlayList page, 2 = Media page, 3 = memory (use saved page from last session).\n#\n# 默认启动页面 - 程序启动时显示的页面。\n# 0 = 播放器页面, 1 = 播放列表页面, 2 = 媒体库页面, 3 = 记忆（使用上次保存的页面）。"},
 		{"[app]", "default_play_mode", "default_play_mode = 3", "# Default play mode - the playback mode when the program starts.\n# 0 = repeat one, 1 = repeat all, 2 = random, 3 = memory (use saved play mode from last session).\n# Memory falls back to repeat one when no play mode has been saved yet.\n#\n# 默认播放模式 - 程序启动时的播放模式。\n# 0 = 单曲循环, 1 = 列表循环, 2 = 随机播放, 3 = 记忆（使用上次保存的播放模式）。\n# 记忆模式在尚未保存播放模式时使用单曲循环。"},
 		{"[app]", "default_sort", "default_sort = 3", "# Default sort mode - the sort order of the Media browsing lists when the program starts.\n# 0 = default (directories first, by name), 1 = modified time with the newest on top, 2 = selected on top, 3 = memory (use saved sort from last session).\n# Memory falls back to the default sort when no sort mode has been saved yet.\n# The sort mode can be changed at runtime from the Media page and the memory mode keeps that choice.\n#\n# 默认排序方式 - 程序启动时媒体库浏览列表的排序。\n# 0 = 默认（目录在前，按名称）, 1 = 按修改时间新的在上, 2 = 选中的在上, 3 = 记忆（使用上次保存的排序方式）。\n# 记忆模式在尚未保存排序方式时使用默认排序。\n# 排序方式可在媒体库页面运行时切换，记忆模式会沿用该选择。"},
@@ -733,7 +739,7 @@ func updateConfigFile(configPath string) error {
 		{"[app]", "confirm_quit_player", "confirm_quit_player = true", "# Whether to show a quit confirmation prompt on the Player page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在播放器页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
 		{"[app]", "confirm_quit_playlist", "confirm_quit_playlist = true", "# Whether to show a quit confirmation prompt on the PlayList page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在播放列表页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
 		{"[app]", "confirm_quit_media", "confirm_quit_media = true", "# Whether to show a quit confirmation prompt on the Media page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在媒体库页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
-		{"[app]", "help_language", "help_language = \"en\"", "# Language of the keyboard shortcuts help page - \"en\" for English, \"zh\" for Chinese.\n#\n# 快捷键帮助页的语言 - \"en\" 为英文，\"zh\" 为中文。"},
+		{"[app]", "help_language", "help_language = \"auto\"", "# Language of the interface texts - \"auto\" follows the system locale, \"en\" for English, \"zh\" for Chinese.\n#\n# 界面文本的语言 - \"auto\" 跟随系统区域设置，\"en\" 为英文，\"zh\" 为中文。"},
 		{"[app]", "remember_volume", "remember_volume = true", "# Whether to remember the volume of the last playback\n#\n# 是否记住上次播放的音量"},
 		{"[app]", "remember_playback_rate", "remember_playback_rate = true", "# Whether to remember the playback rate\n#\n# 是否记录播放速度"},
 		{"[app]", "default_color_r", "default_color_r = 100", "# Default text color - the color used for text display when no suitable color is found from album art.\n# RGB values range from 0 to 255.\n#\n# 默认文字颜色 - 当从专辑封面中找不到合适的颜色时，用于文字显示的颜色。\n# RGB 值的范围是 0 到 255。"},

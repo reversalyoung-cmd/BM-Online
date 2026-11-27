@@ -111,10 +111,10 @@ confirm_quit_playlist = true
 # 按 enter 退出程序，按 esc 关闭提示。
 confirm_quit_media = true
 
-# Language of the keyboard shortcuts help page - "en" for English, "zh" for Chinese.
+# Language of the interface texts - "auto" follows the system locale, "en" for English, "zh" for Chinese.
 #
-# 快捷键帮助页的语言 - "en" 为英文，"zh" 为中文。
-help_language = "en"
+# 界面文本的语言 - "auto" 跟随系统区域设置，"en" 为英文，"zh" 为中文。
+help_language = "auto"
 
 # Whether to remember the volume of the last playback
 #
@@ -244,6 +244,13 @@ library_refresh_bg_ms = 5000
 # 下载文件名格式 - "artist - title" 或 "title - artist"。
 # 它决定在线歌曲在播放列表和历史中的内存标识名称。
 name_format = "artist - title"
+
+# Cover cache limit in megabytes - the least recently used covers are deleted beyond it.
+# Covers re-download on demand. 0 or less disables the limit.
+#
+# 封面缓存上限（兆字节）- 超出时删除最久未使用的封面。封面可按需重下。
+# 取 0 或更小的值时不限制。
+cover_cache_mb = 500
 
 # Personal radar playlist id - opens the 私人雷达 playlist with this id.
 # 0 means the entry is not configured yet.
@@ -396,11 +403,13 @@ radar_playlist_id = 3136952023
     NavExitDir = ["h", "a", "left"]
 
     # Run the entry under the cursor: a song joins the playlist and plays, a
-    # playlist folder replaces the playlist with that folder's songs and plays
-    # the first song.
+    # playlist folder replaces the playlist with that folder's songs and starts
+    # playing without opening the song list: the first song, or a random one in
+    # shuffle mode. The song list opens with the enter-directory key.
     #
     # 执行光标处的条目：歌曲加入播放列表并播放，歌单文件夹用该文件夹的全部歌曲
-    # 替换播放列表并播放第一首。
+    # 替换播放列表并开始播放，不打开歌曲层：从第一首开始，随机模式下随机选一首。
+    # 歌曲层用进入键打开。
     PlaySong = ["enter"]
 
     # Toggle selection for the current item.
@@ -418,11 +427,14 @@ radar_playlist_id = 3136952023
     # 进入搜索模式。
     Search = ["/", "f"]
 
-    # Toggle the sort mode of the browsing lists - cycles default, modified time and selected.
-    # Does not affect search results.
+    # Sort key - local levels cycle the sort mode (default, modified time,
+    # selected) and remember it. Online levels switch between their own order
+    # and name order and fall back to their own order on the next entry. Only
+    # the current level re-sorts; search results never take part.
     #
-    # 切换浏览列表的排序方式 - 在默认、按修改时间、按选中之间循环。
-    # 不影响搜索结果。
+    # 排序键 - 本地层循环排序方式（默认、按修改时间、按选中）并记忆。
+    # 在线层在自身顺序与名称序之间切换，下次进入恢复自身顺序。
+    # 只有当前层重排，搜索结果不参与。
     Sort = [","]
 
     # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.
