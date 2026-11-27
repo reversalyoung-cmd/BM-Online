@@ -93,9 +93,10 @@ func (o *Media) iconFor(entry mediaEntry) string {
 	case mediaEntrySong, mediaEntryLocalFile:
 		return "♫"
 	case mediaEntryPlaylist:
-		switch {
-		case entry.name == "我喜欢的音乐":
+		if liked := o.index.LikedPlaylist(); liked != nil && entry.trackID == liked.id {
 			return "❤"
+		}
+		switch {
 		case entry.trackID == dailyPlaylistID:
 			return "☀"
 		case GlobalConfig.Online.RadarPlaylistID != 0 && entry.trackID == GlobalConfig.Online.RadarPlaylistID:

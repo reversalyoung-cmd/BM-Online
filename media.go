@@ -138,11 +138,11 @@ func (o *Media) rootEntries() []mediaEntry {
 	}
 	entries = append(entries,
 		mediaEntry{name: "我的音乐", kind: mediaEntryFolder},
-		mediaEntry{name: "每日推荐", kind: mediaEntryFolder, trackID: dailyPlaylistID},
+		mediaEntry{name: "每日推荐", kind: mediaEntryPlaylist, trackID: dailyPlaylistID},
 		mediaEntry{name: "本地音乐", kind: mediaEntryLocalRoot, path: o.app.LibraryPath},
 	)
 	if GlobalConfig.Online.RadarPlaylistID != 0 {
-		entries = append(entries, mediaEntry{name: "私人雷达", kind: mediaEntryFolder, trackID: GlobalConfig.Online.RadarPlaylistID})
+		entries = append(entries, mediaEntry{name: "私人雷达", kind: mediaEntryPlaylist, trackID: GlobalConfig.Online.RadarPlaylistID})
 	}
 	entries = append(entries, o.accountEntry())
 	return entries
@@ -164,10 +164,16 @@ func (o *Media) accountEntry() mediaEntry {
 	}
 }
 
-// currentLevel returns the level the cursor is on.
+// currentLevel returns the level the cursor is on. When no level exists yet,
+// which happens before the first Init on the session resume path, the root
+// level is built first.
 //
-// currentLevel 返回光标所在的层。
+// currentLevel 返回光标所在的层。还没有层时（会话续播路径上首次 Init 之前）
+// 先构建根层。
 func (o *Media) currentLevel() *mediaLevel {
+	if len(o.levels) == 0 {
+		o.levels = []mediaLevel{{entries: o.sortLevel(o.rootEntries())}}
+	}
 	return &o.levels[len(o.levels)-1]
 }
 
@@ -844,9 +850,11 @@ func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 }
 
 // enterLoaded sorts the folder songs, optionally replaces the playlist with
-// them and pushes the song level.
+// them and pushes the song level. With replace set the first song also starts
+// playing and the view switches to the player page.
 //
 // enterLoaded 排序文件夹歌曲，可选用它们替换播放列表，并压入歌曲层。
+// replace 为真时还播放第一首并切到播放器页。
 func (o *Media) enterLoaded(title string, pl idxPlaylist, replace bool) {
 	entries := o.sortLevel(songEntries(pl))
 	if replace {
@@ -854,6 +862,15 @@ func (o *Media) enterLoaded(title string, pl idxPlaylist, replace bool) {
 	}
 	o.levels = append(o.levels, mediaLevel{title: title, entries: entries})
 	o.setStatus(fmt.Sprintf("%s · %d 首", pl.name, len(pl.tracks)))
+	if !replace {
+		return
+	}
+	for _, entry := range entries {
+		if entry.kind == mediaEntrySong {
+			o.playEntry(entry)
+			return
+		}
+	}
 }
 
 // replacePlaylistWith clears the playlist and fills it with the placeholder

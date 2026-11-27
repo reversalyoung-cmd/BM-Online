@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -500,11 +501,6 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 		}
 	}
 
-	// Stop current playback.
-	// 停止当前播放。
-	a.stopCurrentPlayback()
-	a.invalidatePendingNext()
-
 	streamer, format, err := decodeAudioFile(songPath)
 	if err != nil {
 		a.MarkFileAsCorrupted(songPath)
@@ -522,6 +518,9 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 // 并重绘播放器页面。recordHistory 控制是否写入播放历史，notify 控制是否发送
 // 歌曲变更通知。
 func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, format beep.Format, switchToPlayer, forceRender, recordHistory, notify bool) error {
+	a.stopCurrentPlayback()
+	a.invalidatePendingNext()
+
 	var playerPage *PlayerPage
 	if page, ok := a.pages[0].(*PlayerPage); ok {
 		playerPage = page
@@ -1257,40 +1256,58 @@ func validateSongInput(songPath string) (string, error) {
 
 // validateInputsAndConfig resolves the music library directory for a normal
 // session, loading the configuration and remembering the path when asked to.
+// A remembered directory that vanished is cleared and replaced by the
+// interactive selection.
 //
-// validateInputsAndConfig 为常规会话解析音乐库目录，
-// 加载配置并在需要时记住该路径。
+// validateInputsAndConfig 为常规会话解析音乐库目录，加载配置并在需要时记住
+// 该路径。记住的目录消失后会被清除，改走交互式选择。
 func validateInputsAndConfig() (string, error) {
 	if err := validateConfig(); err != nil {
 		return "", err
 	}
 
 	var dirPath string
-	if len(os.Args) >= 2 {
+	fromArg := len(os.Args) >= 2
+	if fromArg {
 		dirPath = os.Args[1]
 	}
 
-	if GlobalConfig.App.SessionMemory >= 1 && dirPath == "" {
+	if dirPath == "" && GlobalConfig.App.SessionMemory >= 1 {
 		storageData, err := loadStorageData()
 		if err != nil {
 			return "", fmt.Errorf("Error loading storage data: %v\n\n加载存储数据时出错: %v", err, err)
 		}
-		if storageData.LibraryPath == "" {
-			return "", fmt.Errorf("`session_memory` is enabled but no path has been saved yet.\nPlease provide a directory path once for future use.\n\nUsage: %s <music_directory>\n\n`session_memory` 已启用，但尚未保存任何路径。\n请提供一次目录路径以便将来使用。 \n\n用法: %s <music_directory>", os.Args[0], os.Args[0])
-		}
 		dirPath = storageData.LibraryPath
 	}
 
-	if GlobalConfig.App.SessionMemory < 1 && dirPath == "" {
-		return "", fmt.Errorf("Please enter a music directory path.\nIf you want the application to remember the path, set `session_memory` to at least 1 in the config file.\n\nUsage: %s <music_directory>\n\n请输入音乐目录路径。\n如果希望应用记住该路径，请在配置文件中将 `session_memory` 设为 1 以上。\n\n用法: %s <music_directory>", os.Args[0], os.Args[0])
+	if dirPath != "" {
+		info, err := os.Stat(dirPath)
+		switch {
+		case err != nil && fromArg:
+			return "", fmt.Errorf("Unable to access path: %v\n\n无法访问路径: %v", err, err)
+		case err != nil:
+			l.Warnf("The saved music library folder %s is gone, clearing the record\n\n已保存的音乐库目录 %s 已不存在，清除该记录", dirPath, dirPath)
+			if clearErr := SaveLibraryPath(""); clearErr != nil {
+				l.Warnf("Unable to clear the saved music library path: %v\n\n警告: 无法清除已保存的音乐库路径: %v", clearErr, clearErr)
+			}
+			dirPath = ""
+		case !info.IsDir() && fromArg:
+			return "", fmt.Errorf("Input path must be a directory, not a file\n\n输入路径必须是目录，而不是文件")
+		case !info.IsDir():
+			l.Warnf("The saved music library path %s is no longer a directory, clearing the record\n\n已保存的音乐库路径 %s 不再是目录，清除该记录", dirPath, dirPath)
+			if clearErr := SaveLibraryPath(""); clearErr != nil {
+				l.Warnf("Unable to clear the saved music library path: %v\n\n警告: 无法清除已保存的音乐库路径: %v", clearErr, clearErr)
+			}
+			dirPath = ""
+		}
 	}
 
-	info, err := os.Stat(dirPath)
-	if err != nil {
-		return "", fmt.Errorf("Unable to access path: %v\n\n无法访问路径: %v", err, err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("Input path must be a directory, not a file\n\n输入路径必须是目录，而不是文件")
+	if dirPath == "" {
+		picked, err := promptLibraryDir()
+		if err != nil {
+			return "", err
+		}
+		dirPath = picked
 	}
 
 	if GlobalConfig.App.SessionMemory >= 1 {
@@ -1305,6 +1322,88 @@ func validateInputsAndConfig() (string, error) {
 	}
 
 	return dirPath, nil
+}
+
+// libraryDirCandidates lists the existing directories offered as quick
+// choices: the music folders of the user and the working directory.
+//
+// libraryDirCandidates 列出可快捷选择的已存在目录：用户的音乐目录与工作目录。
+func libraryDirCandidates() []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, 3)
+	add := func(dir string) {
+		if dir == "" || seen[dir] || !dirExists(dir) {
+			return
+		}
+		seen[dir] = true
+		out = append(out, dir)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		add(filepath.Join(home, "Music"))
+		add(filepath.Join(home, "音乐"))
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		add(cwd)
+	}
+	return out
+}
+
+// expandUserHome replaces a leading ~/ in a path with the user home directory.
+//
+// expandUserHome 把路径开头的 ~/ 替换为用户主目录。
+func expandUserHome(path string) string {
+	if !strings.HasPrefix(path, "~/") {
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return path
+	}
+	return filepath.Join(home, path[2:])
+}
+
+// promptLibraryDir interactively resolves the music library directory. It
+// lists the detected candidate directories with numbers and accepts either a
+// number or a directory path. A missing or invalid input repeats the prompt.
+//
+// promptLibraryDir 交互式解析音乐库目录。它列出检测到的候选目录并编号，
+// 输入编号或目录路径均可。输入无效时重复提示。
+func promptLibraryDir() (string, error) {
+	candidates := libraryDirCandidates()
+	l.Prompt("Select the music library folder. Enter a number or a directory path")
+	l.Prompt("选择音乐库目录。输入编号或目录路径")
+	for i, dir := range candidates {
+		fmt.Printf("  %d. %s\n", i+1, dir)
+	}
+	reader := bufio.NewReader(os.Stdin)
+	for {
+		l.Input("music library > ")
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return "", fmt.Errorf("No music library directory received\n\n未收到音乐库目录输入")
+		}
+		input := strings.TrimSpace(line)
+		if input == "" {
+			continue
+		}
+		if num, convErr := strconv.Atoi(input); convErr == nil && num >= 1 && num <= len(candidates) {
+			input = candidates[num-1]
+		}
+		path := expandUserHome(input)
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			l.Warnf("Cannot access the directory %s\n\n无法访问目录 %s", path, path)
+			continue
+		}
+		if !info.IsDir() {
+			l.Warnf("%s is not a directory\n\n%s 不是目录", path, path)
+			continue
+		}
+		if abs, absErr := filepath.Abs(path); absErr == nil {
+			return abs, nil
+		}
+		return path, nil
+	}
 }
 
 // runApplication runs the full player for the given music library. When
@@ -1431,6 +1530,7 @@ func runApplication(dirPath string, songPath string) error {
 	app.installOnlinePathHooks()
 	app.migrateLegacyOnlinePaths()
 	go app.cacheDailyCovers()
+	go app.refreshDailyFeeds()
 
 	if app.currentPageIndex < 0 || app.currentPageIndex >= len(app.pages) {
 		app.currentPageIndex = 0

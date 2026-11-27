@@ -23,7 +23,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Every row starts with a type icon: `❤` liked songs, `✦` folder, `☰` playlist, `☀` daily recommendations, `⚑` personal radar, `⌂` local music, `♫` song, `✉` QR code login, `✕` log out
 - QR code login, session stored in `~/.config/BM-online/ncm_cookie.json`
 - Playlist info lives in flat text indexes: the tree and the previews read them without a network wait
-- `enter` runs the row: songs play, a playlist folder enters and replaces the whole playlist with that folder's songs
+- `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing
 - `L`, `D` and `→` enter a layer without replacing the playlist
 - `space` adds songs to the playlist or removes them
 - Online songs stream over HTTP byte ranges and never touch the disk
@@ -137,7 +137,7 @@ Media
 ```
 
 1. Press `3` to open the Media page.
-2. Move to a playlist folder with `k` and `j`, then press `enter`. The program replaces the whole playlist with the songs of that folder and opens the song rows.
+2. Move to a playlist folder with `k` and `j`, then press `enter`. The program replaces the whole playlist with the songs of that folder, opens the song rows and starts playing the first song on the player page.
 3. Press `enter` on a song row. The song joins the playlist and starts streaming.
 4. Press `2` to open the PlayList page.
 
@@ -207,7 +207,7 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 | `J` / `S` / `↓` | Navigate down |
 | `L` / `D` / `→` | Enter the layer under the cursor without replacing the playlist |
 | `H` / `A` / `←` | Step outward one level |
-| `Enter` | Run the entry: play the song, or enter the folder and replace the playlist |
+| `Enter` | Run the entry: a song joins the playlist and plays, a playlist folder replaces the playlist and plays the first song |
 | `Space` | Add to or remove from the playlist |
 | `E` | Toggle selection of all items |
 | `F` / `/` | Search local files and online tracks |

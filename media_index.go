@@ -405,6 +405,33 @@ func (ix *onlineIndex) AllTracks() []idxTrack {
 	return out
 }
 
+// RefreshTracks re-fetches a playlist even when a fresh cache exists. It marks
+// the playlist stale first so entries opened during the flight wait for the
+// same request. A failed refresh keeps the cached playlist browsable and
+// leaves the retry to the next program start. It serves the feeds whose
+// content follows the calendar day.
+//
+// RefreshTracks 无视已有缓存重新取歌单。它先把歌单标为过期，使刷新期间进入
+// 的入口等待同一次请求。刷新失败时保留缓存歌单供浏览，重试留给下次启动。
+// 它服务于内容按天更新的每日栏目。
+func (ix *onlineIndex) RefreshTracks(client *ncm.Client, id int64, done func(idxPlaylist, error)) {
+	ix.mu.Lock()
+	if pl := ix.locateLocked(id); pl != nil {
+		pl.stale = true
+	}
+	ix.mu.Unlock()
+	ix.FetchTracks(client, id, func(pl idxPlaylist, err error) {
+		if err != nil {
+			ix.mu.Lock()
+			if cur := ix.locateLocked(id); cur != nil {
+				cur.stale = false
+			}
+			ix.mu.Unlock()
+		}
+		done(pl, err)
+	})
+}
+
 // locateLocked returns the playlist record for an id. The caller holds the lock.
 //
 // locateLocked 返回 id 对应的歌单记录。调用方持有锁。

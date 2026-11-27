@@ -395,10 +395,12 @@ radar_playlist_id = 3136952023
     # 向外退回一层。
     NavExitDir = ["h", "a", "left"]
 
-    # Run the entry under the cursor: play the song, or enter the folder or
-    # playlist folder and replace the playlist with that folder's songs.
+    # Run the entry under the cursor: a song joins the playlist and plays, a
+    # playlist folder replaces the playlist with that folder's songs and plays
+    # the first song.
     #
-    # 执行光标处的条目：歌曲行播放，歌单文件夹进入并用该文件夹的全部歌曲替换播放列表。
+    # 执行光标处的条目：歌曲加入播放列表并播放，歌单文件夹用该文件夹的全部歌曲
+    # 替换播放列表并播放第一首。
     PlaySong = ["enter"]
 
     # Toggle selection for the current item.

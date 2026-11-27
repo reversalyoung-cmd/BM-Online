@@ -737,9 +737,6 @@ func (p *PlayerPage) playSongFromHistory(songPath string, switchToPlayer bool) e
 		}
 	}
 
-	p.app.stopCurrentPlayback()
-	p.app.invalidatePendingNext()
-
 	streamer, format, err := decodeAudioFile(songPath)
 	if err != nil {
 		p.app.MarkFileAsCorrupted(songPath)

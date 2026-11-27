@@ -159,6 +159,30 @@ func (a *App) markOnlineFailure(path string) {
 	}
 }
 
+// refreshDailyFeeds re-fetches the daily recommendations and the personal
+// radar at program start so their content matches NetEase for the current
+// day. It runs off the main thread and does nothing when the account is not
+// logged in.
+//
+// refreshDailyFeeds 在启动时重新取每日推荐与私人雷达，使内容与网易云当天一致。
+// 在主线程之外运行，未登录时不做任何事。
+func (a *App) refreshDailyFeeds() {
+	if !a.ncmClient.LoggedIn() || a.onlineIndex == nil {
+		return
+	}
+	ids := []int64{dailyPlaylistID}
+	if GlobalConfig.Online.RadarPlaylistID != 0 {
+		ids = append(ids, int64(GlobalConfig.Online.RadarPlaylistID))
+	}
+	for _, id := range ids {
+		a.onlineIndex.RefreshTracks(a.ncmClient, id, func(pl idxPlaylist, err error) {
+			if err != nil {
+				l.Warnf("daily feed %d refresh failed: %v\n\n每日内容 %d 刷新失败: %v", id, err, id, err)
+			}
+		})
+	}
+}
+
 // cacheOnlineCover downloads the cover of an online song into the index cover
 // directory when it is not cached yet. It must run off the main thread.
 //
