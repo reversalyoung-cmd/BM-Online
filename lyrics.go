@@ -177,15 +177,16 @@ func lyricWindowRows(rows []lyricRow, active, height int) []lyricRow {
 }
 
 // drawLyricsWindow renders the lyric panel centered on the current line. The
-// current line keeps the song color, context lines are dim and translation
-// rows are faint gray, the closest a terminal gets to a smaller font. Every
-// row of the window is repainted and its blank band cleared, so no row of a
-// previous content survives. Unsynced documents show their rows from the top
-// without a highlight.
+// current original keeps the song color and its translation sits one tier
+// below it, then the context originals and finally the context translations,
+// the closest a terminal gets to a smaller font. Every row of the window is repainted and its blank band
+// cleared, so no row of a previous content survives. Unsynced documents show
+// their rows from the top without a highlight.
 //
-// drawLyricsWindow 绘制以当前行居中的歌词面板。当前行保持歌曲色，上下文行
-// 淡化，翻译行淡灰，这是终端能做的最接近小字号的效果。窗口每行重绘并清空
-// 本行空白带，旧内容不留残行。无时间戳的文档从顶部显示且无高亮。
+// drawLyricsWindow 绘制以当前行居中的歌词面板。当前原文保持歌曲色，当前句的
+// 翻译低一层，上下文原文再低一层，上下文翻译在深色档，这是终端能做的最接近
+// 小字号的效果。窗口每行重绘并清空本行空白带，旧内容不留残行。无时间戳的
+// 文档从顶部显示且无高亮。
 func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, colorCode string) {
 	if height <= 0 {
 		return
@@ -222,13 +223,15 @@ func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, 
 		text = truncateToWidthFromStart(text, maxTextWidth)
 		width := runewidth.StringWidth(text)
 		switch {
+		case !row.original && lyricRowActive(row, activeLine):
+			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), p.activeTransColorCode(), text)
 		case !row.original:
 			style := p.transColorCode()
 			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), style, text)
 		case lyricRowActive(row, activeLine):
 			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), colorCode, text)
 		default:
-			fmt.Printf("\x1b[%d;%dH%s\x1b[2m%s\x1b[0m", top+i, max(centerCol-width/2, 1), colorCode, text)
+			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), p.contextColorCode(), text)
 		}
 	}
 }

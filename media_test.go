@@ -36,6 +36,82 @@ func TestPlayGenGuard(t *testing.T) {
 	}
 }
 
+// captureMediaView renders the media page to a pipe and returns the captured
+// terminal output.
+//
+// captureMediaView 把媒体库页面渲染到管道，返回捕获的终端输出。
+func captureMediaView(t *testing.T, media *Media) string {
+	t.Helper()
+	oldOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	media.View()
+	w.Close()
+	os.Stdout = oldOut
+	out, _ := io.ReadAll(r)
+	return string(out)
+}
+
+// TestMediaEmptyLevelKeepsDividers checks that an empty level still draws its
+// divider so the empty screen keeps the same structure as a filled one.
+//
+// TestMediaEmptyLevelKeepsDividers 检查空层仍画出分隔线，
+// 空屏与有内容的屏保持同一结构。
+func TestMediaEmptyLevelKeepsDividers(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	media := NewMedia(app)
+	app.pages = []Page{media}
+	app.currentPageIndex = 0
+	root := mediaLevel{pinAccount: true}
+	root.setLevelEntries(nil)
+	media.levels = []mediaLevel{root}
+
+	screen := captureMediaView(t, media)
+	if !strings.Contains(screen, "│") {
+		t.Fatal("the empty level draws no divider")
+	}
+}
+
+// TestMediaSelectAdvance checks that the select key toggles the row and moves
+// the cursor down one row without wrapping.
+//
+// TestMediaSelectAdvance 检查选择键切换行选中且光标下移一行不循环。
+func TestMediaSelectAdvance(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	o := &Media{}
+	level := mediaLevel{entries: []mediaEntry{{name: "a", kind: mediaEntrySong}, {name: "b", kind: mediaEntrySong}}}
+	o.levels = []mediaLevel{level}
+	o.selectAdvance()
+	if o.currentLevel().cursor != 1 {
+		t.Fatalf("cursor %d, want 1", o.currentLevel().cursor)
+	}
+	o.selectAdvance()
+	if o.currentLevel().cursor != 1 {
+		t.Fatalf("cursor wrapped to %d, want 1", o.currentLevel().cursor)
+	}
+}
+
+// TestListScrollbarUsesBoxGlyphs checks that the shared scrollbar renders
+// with the box pair the playlist page uses, in every environment.
+//
+// TestListScrollbarUsesBoxGlyphs 检查共用滚动条在任何环境下都用
+// 播放列表页的制表符组合。
+func TestListScrollbarUsesBoxGlyphs(t *testing.T) {
+	out := drawListScrollbar(10, 2, 5, 20, 0)
+	if !strings.Contains(out, "│") {
+		t.Fatal("the scrollbar track glyph is missing")
+	}
+	if !strings.Contains(out, "┃") {
+		t.Fatal("the scrollbar thumb glyph is missing")
+	}
+	if strings.Contains(out, "#") {
+		t.Fatal("the scrollbar falls back to the ASCII glyphs")
+	}
+}
+
 // TestMediaEntryRowPinnedAccount checks that the account entry draws on the
 // bottom row of a pinned level while the other entries fill the top rows.
 //
@@ -881,26 +957,41 @@ func TestMediaIconComesFromTheActiveSet(t *testing.T) {
 	}
 }
 
-// TestDarkCoverColor checks that the translation color keeps the hue of the
-// cover color at the fixed dark brightness and clamps saturated primaries.
+// TestScaleCoverColor checks that a lyric tier color keeps the hue of the
+// cover color at its brightness and never rises above its share of the
+// original luma, so dark covers keep every tier below their own text.
 //
-// TestDarkCoverColor 检查翻译行颜色保留封面色相、亮度固定在深色档，
-// 并限制饱和原色的通道。
-func TestDarkCoverColor(t *testing.T) {
-	r, g, b := darkCoverColor(200, 200, 200)
-	if got := colorLuma(r, g, b); math.Abs(got-lyricTransLuma) > 1 {
-		t.Fatalf("gray luma %.1f, want %.1f", got, lyricTransLuma)
+// TestScaleCoverColor 检查歌词层级颜色保留封面色相、落在自己的亮度，
+// 且不超过原亮度的一定比例，暗封面下各层都低于正文本身。
+func TestScaleCoverColor(t *testing.T) {
+	want := func(r8, g8, b8 int, target, ratio float64) float64 {
+		return min(target, colorLuma(r8, g8, b8)*ratio)
 	}
-	r, g, b = darkCoverColor(255, 160, 0)
-	if got := colorLuma(r, g, b); math.Abs(got-lyricTransLuma) > 1 {
-		t.Fatalf("orange luma %.1f, want %.1f", got, lyricTransLuma)
+	r, g, b := scaleCoverColor(200, 200, 200, lyricTransLuma, 0.3)
+	if got := colorLuma(r, g, b); math.Abs(got-want(200, 200, 200, lyricTransLuma, 0.3)) > 1 {
+		t.Fatalf("gray luma %.1f, want %.1f", got, want(200, 200, 200, lyricTransLuma, 0.3))
 	}
+	r, g, b = scaleCoverColor(255, 160, 0, lyricTransLuma, 0.3)
 	if r <= g || g <= b {
 		t.Fatalf("orange lost its hue: %d,%d,%d", r, g, b)
 	}
-	r, g, b = darkCoverColor(0, 0, 255)
-	if r != 0 || g != 0 || b != 255 {
-		t.Fatalf("saturated blue changed to %d,%d,%d", r, g, b)
+	r, g, b = scaleCoverColor(0, 0, 255, lyricTransLuma, 0.3)
+	if r != 0 || g != 0 || b <= 0 {
+		t.Fatalf("saturated blue lost its hue: %d,%d,%d", r, g, b)
+	}
+	bright := colorLuma(200, 200, 200)
+	context := colorLuma(scaleCoverColor(200, 200, 200, lyricContextLuma, 0.4))
+	activeTrans := colorLuma(scaleCoverColor(200, 200, 200, lyricActiveTransLuma, 0.75))
+	trans := colorLuma(scaleCoverColor(200, 200, 200, lyricTransLuma, 0.3))
+	if !(bright > activeTrans && activeTrans > context && context > trans) {
+		t.Fatalf("bright cover tiers out of order: %.0f %.0f %.0f %.0f", bright, activeTrans, context, trans)
+	}
+	dark := colorLuma(40, 40, 40)
+	dContext := colorLuma(scaleCoverColor(40, 40, 40, lyricContextLuma, 0.4))
+	dActiveTrans := colorLuma(scaleCoverColor(40, 40, 40, lyricActiveTransLuma, 0.75))
+	dTrans := colorLuma(scaleCoverColor(40, 40, 40, lyricTransLuma, 0.3))
+	if !(dark > dActiveTrans && dActiveTrans > dContext && dContext > dTrans) {
+		t.Fatalf("dark cover tiers out of order: %.0f %.0f %.0f %.0f", dark, dActiveTrans, dContext, dTrans)
 	}
 }
 
@@ -1028,4 +1119,45 @@ func TestAnalyzeCoverColorOnLargeGradient(t *testing.T) {
 	if r%16 != 0 && r != 255 || g%16 != 0 || b%16 != 0 {
 		t.Fatalf("color %d,%d,%d, want quantized channels", r, g, b)
 	}
+}
+
+// TestTextLyricsLayoutKeepsThreeNameRows checks that the plain text lyric
+// layout keeps the original three row song info when the height allows and
+// collapses to one song line when it does not.
+//
+// TestTextLyricsLayoutKeepsThreeNameRows 检查纯文本歌词版式在高度足够时保留
+// 原有的三行歌名信息，高度不敷时收为一行歌名。
+func TestTextLyricsLayoutKeepsThreeNameRows(t *testing.T) {
+	old := GlobalConfig
+	GlobalConfig = &Config{App: AppConfig{ProgressBarWidth: 40}}
+	defer func() { GlobalConfig = old }()
+
+	p := &PlayerPage{app: &App{}, flacPath: filepath.Join("music", "Artist - Title.mp3")}
+	tall := captureTextLayout(t, func() { p.drawTextLyricsLayout(80, 24) })
+	if strings.Contains(tall, "Title - Artist") {
+		t.Fatal("the tall layout shows the one line song form")
+	}
+	if !strings.Contains(tall, "Title") || !strings.Contains(tall, "Artist") {
+		t.Fatal("the tall layout misses the three row song info")
+	}
+	short := captureTextLayout(t, func() { p.drawTextLyricsLayout(80, 8) })
+	if !strings.Contains(short, "Title - Artist") {
+		t.Fatal("the short layout misses the one line song form")
+	}
+}
+
+// captureTextLayout runs one player layout renderer and returns the captured
+// terminal output.
+//
+// captureTextLayout 运行一次播放器版式渲染，返回捕获的终端输出。
+func captureTextLayout(t *testing.T, draw func()) string {
+	t.Helper()
+	oldOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	draw()
+	w.Close()
+	os.Stdout = oldOut
+	out, _ := io.ReadAll(r)
+	return string(out)
 }

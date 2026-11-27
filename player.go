@@ -1155,20 +1155,30 @@ func textBlockStartRow(h, contentHeight int) int {
 //
 // updateTextOnlyMode 为纯文本布局渲染居中的文本块与进度条。
 // drawTextLyricsLayout renders the lyric form of the plain text layouts: the
-// song name near the top and the progress bar near the bottom with the lyric
-// window between them, one blank row on each side. The window takes about
-// three fifths of the height.
+// song info near the top and the progress bar near the bottom with the lyric
+// window between them, one blank row on each side. The song info keeps its
+// original three rows and collapses to one line when the height leaves the
+// lyric window too little. The window takes about three fifths of the height.
 //
-// drawTextLyricsLayout 渲染纯文本版式的歌词形态：歌名在上部、进度条在下部，
-// 歌词窗居其间，上下各隔一空行。窗口约占高度的五分之三。
+// drawTextLyricsLayout 渲染纯文本版式的歌词形态：歌名信息在上部、进度条在下部，
+// 歌词窗居其间，上下各隔一空行。歌名信息保持原有的三行，高度不敷时收为一行。
+// 窗口约占高度的五分之三。
 func (p *PlayerPage) drawTextLyricsLayout(w, h int) {
 	bar := progressBarWidth(w)
 	progressBarStartCol := (w - bar) / 2
-	lyricRows := min(max(h*3/5, 3), h-6)
-	top := textBlockStartRow(h, lyricRows+4)
-	p.drawSongLine(top, w/2, w-2, songLineText(p.flacPath))
-	p.drawLyricsWindow(top+2, lyricRows, w/2, w-2, p.getColorCode())
-	p.drawProgressBar(top+lyricRows+3, progressBarStartCol, bar, p.getColorCode())
+	nameRows := 3
+	if h < 9 {
+		nameRows = 1
+	}
+	lyricRows := min(max(h*3/5, 3), h-nameRows-3)
+	top := textBlockStartRow(h, lyricRows+nameRows+3)
+	if nameRows == 3 {
+		p.drawSongInfo(top, w/2, w-2)
+	} else {
+		p.drawSongLine(top, w/2, w-2, songLineText(p.flacPath))
+	}
+	p.drawLyricsWindow(top+nameRows+1, lyricRows, w/2, w-2, p.getColorCode())
+	p.drawProgressBar(top+nameRows+lyricRows+2, progressBarStartCol, bar, p.getColorCode())
 }
 
 func (p *PlayerPage) updateTextOnlyMode(w, h int) {
@@ -1317,40 +1327,84 @@ func (p *PlayerPage) getColorCode() string {
 	return "\x1b[37m"
 }
 
-// lyricTransLuma is the Rec.709 brightness that the lyric translation rows keep.
+// Lyric text brightness tiers. The cover color scales to a fixed brightness
+// per tier and never rises above a share of its own luma, so the tiers keep
+// their order on bright covers and on dark ones alike. The translation of the
+// current line is not a tier of its own: it dims the song color like the
+// context originals once did.
 //
-// lyricTransLuma 是歌词翻译行保持的 Rec.709 亮度。
-const lyricTransLuma = 90.0
+// 歌词文字亮度分层。封面色按层缩放到固定亮度，且不超过自身亮度的一定比例，
+// 亮封面与暗封面下各层顺序都不变。当前句的翻译不单独占一层：它把歌曲色按
+// dim 属性淡化，与上下文原文旧时的处理一致。
+const (
+	lyricActiveTransLuma = 150.0
+	lyricContextLuma     = 100.0
+	lyricTransLuma       = 90.0
+)
 
-// darkCoverColor scales a cover color to the translation brightness while its
-// hue and saturation stay. Channels clamp at 255, so a saturated primary keeps
-// its own darker brightness instead of washing out.
+// scaleCoverColor scales a cover color toward a target brightness while its
+// hue and saturation stay. The result never exceeds maxRatio of the original
+// luma, so a dark cover keeps every tier below its own text. Channels clamp
+// at 255, so a saturated primary keeps its own darker brightness instead of
+// washing out.
 //
-// darkCoverColor 把封面颜色缩放到翻译行的亮度，色相与饱和度保持不变。
-// 通道上限为 255，饱和的原色维持自身更暗的亮度，不会发白。
-func darkCoverColor(r8, g8, b8 int) (int, int, int) {
+// scaleCoverColor 把封面颜色缩放到目标亮度，色相与饱和度保持不变。结果不超过
+// 原亮度的 maxRatio，暗封面下各层都低于正文本身。通道上限为 255，饱和的原色
+// 维持自身更暗的亮度，不会发白。
+func scaleCoverColor(r8, g8, b8 int, targetLuma, maxRatio float64) (int, int, int) {
 	luma := colorLuma(r8, g8, b8)
 	if luma <= 0 {
 		return r8, g8, b8
 	}
-	scale := lyricTransLuma / luma
+	scale := min(targetLuma, luma*maxRatio) / luma
 	scaleChannel := func(v int) int {
 		return min(max(int(float64(v)*scale+0.5), 0), 255)
 	}
 	return scaleChannel(r8), scaleChannel(g8), scaleChannel(b8)
 }
 
-// transColorCode returns the ANSI color of the lyric translation rows: the
-// cover color at a fixed dark brightness. Without a color taken from the cover,
-// or while the text color is forced white, it falls back to dim gray.
+// transColorCode returns the ANSI color of the context translation rows: the
+// cover color at the dark tier. Without a color taken from the cover, or
+// while the text color is forced white, it falls back to dim gray.
 //
-// transColorCode 返回歌词翻译行的 ANSI 颜色：封面颜色，亮度固定在深色档。
+// transColorCode 返回上下文翻译行的 ANSI 颜色：封面颜色，深色档。
 // 封面没有给出颜色，或文字颜色被强制为白色时，回退到暗灰。
 func (p *PlayerPage) transColorCode() string {
 	if !p.useCoverColor || !p.coverColorFromCover {
 		return "\x1b[90m\x1b[2m"
 	}
-	r, g, b := darkCoverColor(p.coverColorR, p.coverColorG, p.coverColorB)
+	r, g, b := scaleCoverColor(p.coverColorR, p.coverColorG, p.coverColorB, lyricTransLuma, 0.3)
+	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", r, g, b)
+}
+
+// contextColorCode returns the ANSI color of the context original rows: the
+// cover color at the bright tier, one step below the current original.
+// Without a cover color it falls back to dimmed light gray.
+//
+// contextColorCode 返回上下文原文行的 ANSI 颜色：封面颜色，深一档，
+// 低于当前句的翻译。无封面色时回退到暗灰。
+func (p *PlayerPage) contextColorCode() string {
+	if !p.useCoverColor || !p.coverColorFromCover {
+		return "\x1b[90m"
+	}
+	r, g, b := scaleCoverColor(p.coverColorR, p.coverColorG, p.coverColorB, lyricContextLuma, 0.4)
+	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", r, g, b)
+}
+
+// activeTransColorCode returns the ANSI color of the translation of the
+// current line: the cover color at the middle tier between the context
+// originals and the context translations. The pair lights up together while
+// the boundary with the context originals stays clear. Without a cover color
+// it falls back to dim gray.
+//
+// activeTransColorCode 返回当前句翻译的 ANSI 颜色：封面颜色，紧跟当前原文的
+// 亮的一档。同句两行一起亮，与上下文原文的分界也清楚。无封面色时回退到淡化的
+// 亮灰。
+func (p *PlayerPage) activeTransColorCode() string {
+	if !p.useCoverColor || !p.coverColorFromCover {
+		return "\x1b[37m\x1b[2m"
+	}
+	r, g, b := scaleCoverColor(p.coverColorR, p.coverColorG, p.coverColorB, lyricActiveTransLuma, 0.75)
 	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", r, g, b)
 }
 

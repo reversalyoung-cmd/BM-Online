@@ -132,6 +132,14 @@ func (o *Media) View() {
 	o.dirSelectionCache = nil
 	buf.WriteString(o.renderColumns(w, listHeight, set))
 
+	total, offset := 0, 0
+	if len(o.levels) > 0 {
+		level := o.currentLevel()
+		total = len(level.entries)
+		offset = level.offset
+	}
+	buf.WriteString(drawListScrollbar(w, mediaListTop, listHeight, total, offset))
+
 	footer := truncateToWidth(o.footerText(set), w)
 	if o.searchMode != searchNone {
 		footer = truncateToWidth(fmt.Sprintf(uiText("Search: %s", "搜索: %s"), o.searchQuery+"|"), w)

@@ -46,3 +46,33 @@ func drawColumnCell(x, width, y int, line, style string, isCursor, dim bool) str
 	pad := max(width-runewidth.StringWidth(line), 0)
 	return fmt.Sprintf("\x1b[%d;%dH%s%s\x1b[0m%s", y, x, style, line, strings.Repeat(" ", pad))
 }
+
+// drawListScrollbar draws a list scrollbar in the rightmost column: the thumb
+// marks the visible part and the column stays blank when the whole list fits
+// on screen. The playlist and the media tree share one rendering.
+//
+// drawListScrollbar 在最右列画列表滚动条：滑块标出可见部分，列表一屏放得下时
+// 该列留空。播放列表与媒体库树共用同一套渲染。
+func drawListScrollbar(w, startRow, listHeight, total, offset int) string {
+	thumbSize := 0
+	thumbStart := 0
+	if total > listHeight {
+		thumbSize = max(listHeight*listHeight/total, 1)
+		scrollRange := total - listHeight
+		thumbRange := listHeight - thumbSize
+		if scrollRange > 0 {
+			thumbStart = offset * thumbRange / scrollRange
+		}
+	}
+	var buf strings.Builder
+	for i := range listHeight {
+		cell := "│"
+		if total <= listHeight {
+			cell = " "
+		} else if i >= thumbStart && i < thumbStart+thumbSize {
+			cell = "┃"
+		}
+		fmt.Fprintf(&buf, "\x1b[%d;%dH%s", i+startRow, w, cell)
+	}
+	return buf.String()
+}

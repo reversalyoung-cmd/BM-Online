@@ -399,7 +399,7 @@ func (w *streamWarmer) warm(path string) {
 		return
 	}
 	w.app.covers.request(song, path, coverPriUpcoming)
-	streamer, format, err := openSongStream(song, w.client)
+	streamer, format, err := openSongStream(song, w.client, true)
 	if err != nil {
 		return
 	}
@@ -539,7 +539,7 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 		dec, format, ok := a.takeWarmedStream(placeholder)
 		var err error
 		if !ok {
-			dec, format, err = openSongStream(song, a.ncmClient)
+			dec, format, err = openSongStream(song, a.ncmClient, false)
 		}
 		a.actionQueue <- func() {
 			delete(a.onlinePending, placeholder)
@@ -586,7 +586,7 @@ func (a *App) startOnlineAdvance(path string) {
 		dec, format, ok := a.takeWarmedStream(path)
 		var err error
 		if !ok {
-			dec, format, err = openSongStream(song, a.ncmClient)
+			dec, format, err = openSongStream(song, a.ncmClient, true)
 		}
 		a.actionQueue <- func() {
 			delete(a.onlinePending, path)

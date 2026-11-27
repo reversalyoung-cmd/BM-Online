@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -52,7 +53,7 @@ func TestHTTPRangeStreamReadsAndSeeks(t *testing.T) {
 	data := buildPatternFile(streamChunkSize*3 + 1234)
 	server, _ := patternServer(t, data)
 
-	s := newHTTPRangeStream(server.URL, int64(len(data)))
+	s := newHTTPRangeStream(server.URL, int64(len(data)), false)
 	defer s.Close()
 
 	all, err := readStreamAll(s, len(data))
@@ -122,7 +123,7 @@ func readStreamAll(s *httpRangeStream, size int) ([]byte, error) {
 // TestCloseDuringStore 检查流关闭后到达的字节被丢弃，
 // 不会因写入已释放的块缓存而崩溃。
 func TestCloseDuringStore(t *testing.T) {
-	s := newHTTPRangeStream("http://127.0.0.1:0", streamChunkSize*4)
+	s := newHTTPRangeStream("http://127.0.0.1:0", streamChunkSize*4, true)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -135,6 +136,88 @@ func TestCloseDuringStore(t *testing.T) {
 	time.Sleep(time.Millisecond)
 	s.Close()
 	<-done
+}
+
+// TestHTTPRangeStreamFetchesInParallel checks that several points of one
+// song buffer at the same time: the served requests overlap instead of
+// following each other.
+//
+// TestHTTPRangeStreamFetchesInParallel 检查同一首歌的多个位置同时缓冲：
+// 服务端看到的请求相互重叠，而不是串行相接。
+func TestHTTPRangeStreamFetchesInParallel(t *testing.T) {
+	data := buildPatternFile(streamChunkSize*8 + 7)
+	var mu sync.Mutex
+	live, peak := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		live++
+		peak = max(peak, live)
+		mu.Unlock()
+		time.Sleep(60 * time.Millisecond)
+		http.ServeContent(w, r, "song.mp3", time.Time{}, bytes.NewReader(data))
+		mu.Lock()
+		live--
+		mu.Unlock()
+	}))
+	defer server.Close()
+
+	s := newHTTPRangeStream(server.URL, int64(len(data)), false)
+	defer s.Close()
+
+	done := make(chan []byte, 1)
+	go func() {
+		out, err := readStreamAll(s, len(data))
+		if err != nil {
+			done <- nil
+			return
+		}
+		done <- out
+	}()
+
+	select {
+	case out := <-done:
+		if out == nil {
+			t.Fatal("read failed")
+		}
+		if !bytes.Equal(out, data) {
+			t.Fatal("parallel read mismatch")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("parallel read timed out")
+	}
+	mu.Lock()
+	got := peak
+	mu.Unlock()
+	if got < 2 {
+		t.Fatalf("peak %d concurrent requests, want at least 2", got)
+	}
+}
+
+// TestUpcomingYieldsToPlaying checks that an upcoming stream pauses its
+// fetches while a playing stream reports a thin buffer.
+//
+// TestUpcomingYieldsToPlaying 检查正在播的流报告缓冲不足时预取流暂停抓取。
+func TestUpcomingYieldsToPlaying(t *testing.T) {
+	playbackBandwidth.setThin(1)
+	defer playbackBandwidth.setThin(-1)
+
+	s := &httpRangeStream{cancels: make(map[int]context.CancelFunc)}
+	done := make(chan struct{})
+	go func() {
+		s.waitBandwidth(0)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("upstream wait returned while the buffer was thin")
+	case <-time.After(300 * time.Millisecond):
+	}
+	playbackBandwidth.setThin(-1)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream wait did not resume after the buffer recovered")
+	}
 }
 
 // stubStreamer is a sample source with a fixed pattern for the buffered

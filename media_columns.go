@@ -313,13 +313,17 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 	geoms, preview := o.planColumns(w)
 	if len(geoms) == 0 {
-		// The search screen starts without levels; the rows still clear so no
-		// content of the previous view survives on screen.
+		// The search screen starts without levels; the rows still clear and the
+		// divider of the nominal empty column still draws, so an empty screen
+		// keeps the same structure as a filled one.
 		//
-		// 搜索屏初始没有层，行仍要清空，上一屏的内容不留残影。
+		// 搜索屏初始没有层，行仍要清空，名义空列的分隔线仍要画出，
+		// 空屏与有内容的屏保持同一结构。
 		var buf strings.Builder
 		for row := range listHeight {
-			fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", row+mediaListTop)
+			y := row + mediaListTop
+			fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
+			fmt.Fprintf(&buf, "\x1b[%d;2H%s│\x1b[0m", y, mediaBorderColor)
 		}
 		return buf.String()
 	}
@@ -332,9 +336,7 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 
 	gaps := make([]int, 0, len(geoms))
 	for i := range geoms {
-		if i < last || preview != nil {
-			gaps = append(gaps, geoms[i].x+geoms[i].width)
-		}
+		gaps = append(gaps, geoms[i].x+geoms[i].width)
 	}
 
 	var buf strings.Builder

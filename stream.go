@@ -31,12 +31,69 @@ const (
 	streamChunkSize    = 256 * 1024
 	streamReadAhead    = 96 * streamChunkSize
 	streamKeepBehind   = 128 * streamChunkSize
-	streamWarmAhead    = 4 * streamChunkSize
+	streamWarmAhead    = 16 * streamChunkSize
 	streamFetchRetries = 3
 	streamStallTimeout = 10 * time.Second
 	streamDialTimeout  = 10 * time.Second
 	streamHeaderLimit  = 15 * time.Second
 )
+
+// streamParallelFetchers is how many range requests fill one song from
+// different points at the same time. Each fetcher owns one contiguous
+// segment of the file, so one song still costs a handful of requests.
+//
+// streamParallelFetchers 是同时从不同位置填充一首歌的范围请求数。
+// 每个抓取器负责文件的一个连续段，一首歌仍只需少数请求。
+const streamParallelFetchers = 4
+
+// streamPriorityThreshold is how far the continuous buffer ahead of the read
+// position may drop before the playing stream reports a thin buffer and the
+// upcoming streams pause their fetches.
+//
+// streamPriorityThreshold 是读位置前方连续缓冲允许下降到的限度，低于它时
+// 正在播的流报告缓冲不足，预取流暂停抓取。
+const streamPriorityThreshold = 8 * streamChunkSize
+
+// streamPriorityPause is how long an upcoming fetcher waits before it
+// rechecks the buffer state of the playing streams.
+//
+// streamPriorityPause 是预取抓取器复查正在播的流的缓冲状态前等待的时长。
+const streamPriorityPause = 100 * time.Millisecond
+
+// streamBandwidth arbitrates the bandwidth between the song that plays and
+// the songs that prefetch. While a playing stream reports a thin buffer the
+// upcoming streams pause, so the playing song always refills first.
+//
+// streamBandwidth 在正在播的歌与预取的歌之间仲裁带宽。正在播的流报告缓冲不足
+// 期间预取流暂停，让正在播的歌始终先补足。
+type streamBandwidth struct {
+	mu   sync.Mutex
+	thin int
+}
+
+// playbackBandwidth is the gate shared by every stream of the program.
+//
+// playbackBandwidth 是程序内所有流共用的带宽闸。
+var playbackBandwidth = &streamBandwidth{}
+
+// setThin adjusts the thin counter of the playing side.
+//
+// setThin 调整正在播一侧的缓冲不足计数。
+func (b *streamBandwidth) setThin(delta int) {
+	b.mu.Lock()
+	b.thin += delta
+	b.mu.Unlock()
+}
+
+// thinNow reports whether any playing stream currently reports a thin
+// buffer.
+//
+// thinNow 报告当前是否有正在播的流报告缓冲不足。
+func (b *streamBandwidth) thinNow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.thin > 0
+}
 
 // streamHTTPClient fetches the range streams. The transport bounds the dial
 // and the response headers; the body read uses the stall timeout.
@@ -71,42 +128,51 @@ const streamPrerollTimeout = 400 * time.Millisecond
 // 协程，使停顿的网络不会冻住调用方。
 const streamStopWait = 50 * time.Millisecond
 
-// httpRangeStream reads a remote file with open-ended HTTP range requests and
+// httpRangeStream reads a remote file with parallel HTTP range requests and
 // caches the chunks inside a moving window in memory, so playback never
-// touches the disk. One request streams continuously instead of one request
-// per chunk; a seek re-anchors the stream when its target is not cached.
+// touches the disk. Several fetchers fill one song from different points at
+// the same time and each request streams continuously to its segment end; a
+// seek re-anchors the fetchers when the target is not cached.
 //
-// httpRangeStream 用开放式 HTTP 范围请求读取远程文件，只在内存的滑动窗口里
-// 缓存数据块，播放全程不落盘。一条请求连续流式传输，不再是每块一条请求；
-// 跳转目标未缓存时重新锚定流。
+// httpRangeStream 用并行的 HTTP 范围请求读取远程文件，只在内存的滑动窗口里
+// 缓存数据块，播放全程不落盘。多个抓取器同时从不同位置填充一首歌，每条请求
+// 连续传到自己的段末；跳转目标未缓存时重新锚定抓取器。
 type httpRangeStream struct {
-	url  string
-	size int64
+	url      string
+	size     int64
+	upcoming bool
 
-	mu          sync.Mutex
-	cond        *sync.Cond
-	chunks      map[int64][]byte
-	pos         int64
-	playing     bool
-	reposition  bool
-	err         error
-	closed      bool
-	cancelFetch context.CancelFunc
+	mu           sync.Mutex
+	cond         *sync.Cond
+	chunks       map[int64][]byte
+	pos          int64
+	playing      bool
+	epoch        uint64
+	err          error
+	closed       bool
+	cancels      map[int]context.CancelFunc
+	thinReported bool
 }
 
 // newHTTPRangeStream opens a range stream over the given URL. total is the
-// file size reported by the API and must be positive.
+// file size reported by the API and must be positive. An upcoming stream
+// prefetches for a song that is not playing yet and yields the bandwidth to
+// the playing song while its buffer is thin.
 //
 // newHTTPRangeStream 在给定 URL 上打开范围流。total 是接口给出的文件大小，
-// 必须为正数。
-func newHTTPRangeStream(url string, total int64) *httpRangeStream {
+// 必须为正数。预取流为尚未播放的歌预下载，正在播的歌缓冲不足时让出带宽。
+func newHTTPRangeStream(url string, total int64, upcoming bool) *httpRangeStream {
 	s := &httpRangeStream{
-		url:    url,
-		size:   total,
-		chunks: make(map[int64][]byte),
+		url:      url,
+		size:     total,
+		upcoming: upcoming,
+		chunks:   make(map[int64][]byte),
+		cancels:  make(map[int]context.CancelFunc),
 	}
 	s.cond = sync.NewCond(&s.mu)
-	go s.fetchLoop()
+	for lane := range streamParallelFetchers {
+		go s.fetchWorker(lane)
+	}
 	return s
 }
 
@@ -135,6 +201,7 @@ func (s *httpRangeStream) Read(p []byte) (int, error) {
 			n := copy(p, chunk[off:])
 			s.pos += int64(n)
 			s.evictLocked()
+			s.refreshPriorityLocked()
 			s.cond.Broadcast()
 			return n, nil
 		}
@@ -170,11 +237,10 @@ func (s *httpRangeStream) Seek(offset int64, whence int) (int64, error) {
 	s.pos = abs
 	s.evictLocked()
 	if !s.chunkDoneLocked(abs / streamChunkSize) {
-		s.reposition = true
-		if s.cancelFetch != nil {
-			s.cancelFetch()
-		}
+		s.epoch++
+		s.cancelFetchersLocked()
 	}
+	s.refreshPriorityLocked()
 	s.cond.Broadcast()
 	return abs, nil
 }
@@ -187,11 +253,88 @@ func (s *httpRangeStream) Close() error {
 	defer s.mu.Unlock()
 	s.closed = true
 	s.chunks = nil
-	if s.cancelFetch != nil {
-		s.cancelFetch()
+	s.cancelFetchersLocked()
+	if s.thinReported {
+		s.thinReported = false
+		playbackBandwidth.setThin(-1)
 	}
 	s.cond.Broadcast()
 	return nil
+}
+
+// cancelFetchersLocked stops every in-flight range request of this stream.
+// The caller must hold s.mu.
+//
+// cancelFetchersLocked 停止本流的全部在途范围请求。调用方必须持有 s.mu。
+func (s *httpRangeStream) cancelFetchersLocked() {
+	for lane, cancel := range s.cancels {
+		cancel()
+		delete(s.cancels, lane)
+	}
+}
+
+// refreshPriorityLocked reports the buffer state of a playing stream to the
+// bandwidth gate so the upcoming streams yield while it refills. The caller
+// must hold s.mu.
+//
+// refreshPriorityLocked 向带宽闸报告正在播的流的缓冲状态，使其补足期间预取流
+// 让行。调用方必须持有 s.mu。
+func (s *httpRangeStream) refreshPriorityLocked() {
+	if s.upcoming {
+		return
+	}
+	thin := s.bufferedAheadLocked() < streamPriorityThreshold
+	if thin == s.thinReported {
+		return
+	}
+	s.thinReported = thin
+	if thin {
+		playbackBandwidth.setThin(1)
+	} else {
+		playbackBandwidth.setThin(-1)
+	}
+}
+
+// bufferedAheadLocked measures the complete bytes from the read position up
+// to the first gap. The caller must hold s.mu.
+//
+// bufferedAheadLocked 测量从读位置到第一个缺口之间的完整字节数。调用方必须持有 s.mu。
+func (s *httpRangeStream) bufferedAheadLocked() int64 {
+	total := int64(0)
+	idx := s.pos / streamChunkSize
+	for {
+		chunk, ok := s.chunks[idx]
+		if !ok {
+			return total
+		}
+		want := min(streamChunkSize, s.size-idx*streamChunkSize)
+		if int64(len(chunk)) < want {
+			return total
+		}
+		total += want
+		idx++
+		if idx*streamChunkSize >= s.pos+streamReadAhead {
+			return total
+		}
+	}
+}
+
+// waitBandwidth blocks this upcoming stream while a playing stream reports a
+// thin buffer. It returns early when the stream closed or repositioned. The
+// caller must not hold s.mu.
+//
+// waitBandwidth 在正在播的流报告缓冲不足期间阻塞这个预取流。流关闭或重定位时
+// 提前返回。调用方不得持有 s.mu。
+func (s *httpRangeStream) waitBandwidth(epoch uint64) {
+	for playbackBandwidth.thinNow() {
+		s.mu.Lock()
+		dead := s.closed || s.epoch != epoch
+		s.mu.Unlock()
+		if dead {
+			return
+		}
+		time.Sleep(streamPriorityPause)
+	}
 }
 
 // evictLocked drops cached chunks outside the window around the read
@@ -239,26 +382,41 @@ func (s *httpRangeStream) windowEndLocked() int64 {
 	return min(s.pos+ahead, s.size)
 }
 
-// fetchStartLocked reports the offset of the first incomplete chunk inside
-// the window around the read position. The caller must hold s.mu.
+// windowStartLocked returns the first byte the chunk window keeps around the
+// read position. The caller must hold s.mu.
 //
-// fetchStartLocked 返回读位置窗口内第一个未完成块的偏移。调用方必须持有 s.mu。
-func (s *httpRangeStream) fetchStartLocked() (int64, bool) {
-	lo := int64(0)
+// windowStartLocked 返回块窗口在读位置后方保留的首字节。调用方必须持有 s.mu。
+func (s *httpRangeStream) windowStartLocked() int64 {
 	if s.pos > streamKeepBehind {
-		lo = (s.pos - streamKeepBehind) / streamChunkSize
+		return s.pos - streamKeepBehind
 	}
-	hi := s.windowEndLocked()/streamChunkSize + 1
+	return 0
+}
+
+// claimSegmentLocked reports the byte range one fetcher streams next: the
+// first incomplete chunk of its file segment inside the window, up to the
+// segment end. Each fetcher owns one segment, so several points of the same
+// song buffer at once. The caller must hold s.mu.
+//
+// claimSegmentLocked 报告一个抓取器接下来传输的字节范围：其文件段内窗口里
+// 第一个未完成的块，到段末为止。每个抓取器负责一段，同一首歌可从多个位置
+// 同时缓冲。调用方必须持有 s.mu。
+func (s *httpRangeStream) claimSegmentLocked(lane int) (int64, int64, bool) {
 	last := (s.size + streamChunkSize - 1) / streamChunkSize
-	if hi > last {
-		hi = last
+	seg := (last + streamParallelFetchers - 1) / streamParallelFetchers
+	lo := int64(lane) * seg
+	hi := min(lo+seg, last)
+	lo = max(lo, s.windowStartLocked()/streamChunkSize)
+	hiEnd := s.windowEndLocked()/streamChunkSize + 1
+	if hi > hiEnd {
+		hi = hiEnd
 	}
 	for idx := lo; idx < hi; idx++ {
 		if !s.chunkDoneLocked(idx) {
-			return idx * streamChunkSize, true
+			return idx * streamChunkSize, min((idx+1)*streamChunkSize, s.size), true
 		}
 	}
-	return 0, false
+	return 0, 0, false
 }
 
 // storeLocked appends streamed bytes into the chunk cache at the given
@@ -290,68 +448,68 @@ func (s *httpRangeStream) storeLocked(at int64, data []byte) {
 	}
 }
 
-// fetchLoop keeps the chunk window around the read position filled with one
-// open-ended range request at a time. The request streams continuously from
-// the first incomplete chunk, so a song costs a handful of requests instead
-// of one per chunk.
+// fetchWorker keeps the chunks of one file segment filled with one range
+// request at a time. The request streams continuously to the segment end, so
+// one song costs a handful of requests while several segments buffer in
+// parallel.
 //
-// fetchLoop 用一条接一条的开放式范围请求填满读位置周围的块窗口。
-// 请求从第一个未完成块起连续流式传输，一首歌只需少数几次请求，
-// 而不是每块一次。
-func (s *httpRangeStream) fetchLoop() {
+// fetchWorker 用一条接一条的范围请求填满一个文件段的块。请求连续传到段末，
+// 一首歌只需少数请求，同时多个段并行缓冲。
+func (s *httpRangeStream) fetchWorker(lane int) {
 	for {
 		s.mu.Lock()
-		var from int64
+		var from, to int64
 		for {
 			if s.closed || s.err != nil {
 				s.mu.Unlock()
 				return
 			}
-			at, ok := s.fetchStartLocked()
+			var ok bool
+			from, to, ok = s.claimSegmentLocked(lane)
 			if ok {
-				from = at
 				break
 			}
 			s.cond.Wait()
 		}
-		s.reposition = false
+		epoch := s.epoch
 		ctx, cancel := context.WithCancel(context.Background())
-		s.cancelFetch = cancel
+		s.cancels[lane] = cancel
 		s.mu.Unlock()
 
-		_, err := s.streamRange(ctx, from)
+		_, err := s.streamRange(ctx, from, to, epoch)
 
 		cancel()
 		s.mu.Lock()
-		s.cancelFetch = nil
-		if err != nil && !errors.Is(err, context.Canceled) {
+		delete(s.cancels, lane)
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) {
 			s.err = err
 			s.cond.Broadcast()
 			s.mu.Unlock()
 			return
 		}
+		s.cond.Broadcast()
 		s.mu.Unlock()
 	}
 }
 
-// streamRange streams into the chunk cache from the given offset and retries
+// streamRange streams into the chunk cache inside one segment and retries
 // transient failures from where they stopped. It reports the failure that
 // finally stopped it.
 //
-// streamRange 从给定偏移把数据流式写入块缓存，瞬时失败从停止处重试。
+// streamRange 在一个文件段内把数据流式写入块缓存，瞬时失败从停止处重试。
 // 返回最终终止它的失败。
-func (s *httpRangeStream) streamRange(ctx context.Context, from int64) (int64, error) {
+func (s *httpRangeStream) streamRange(ctx context.Context, from, to int64, epoch uint64) (int64, error) {
 	at := from
 	var lastErr error
 	for range streamFetchRetries {
-		next, err := s.streamOnce(ctx, at)
+		next, err := s.streamOnce(ctx, at, to, epoch)
 		at = next
 		if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 			return at, nil
 		}
 		lastErr = err
 		s.mu.Lock()
-		stop := s.closed || s.reposition || at >= s.size
+		stop := s.closed || s.epoch != epoch || at >= s.size
 		s.mu.Unlock()
 		if stop {
 			return at, nil
@@ -360,18 +518,19 @@ func (s *httpRangeStream) streamRange(ctx context.Context, from int64) (int64, e
 	return at, lastErr
 }
 
-// streamOnce runs one open-ended range request and stores its bytes into the
-// chunk cache until the window ahead of the read position is complete, the
-// stream is repositioned or the request is cancelled.
+// streamOnce runs one range request and stores its bytes into the chunk
+// cache until the segment ends, the window ahead of the read position is
+// complete, the stream repositions or the request is cancelled. An upcoming
+// stream pauses its reads while a playing stream reports a thin buffer.
 //
-// streamOnce 执行一条开放式范围请求，把字节存入块缓存，直到读位置前方的窗口
-// 填满、流被重定位或请求取消。
-func (s *httpRangeStream) streamOnce(ctx context.Context, from int64) (int64, error) {
+// streamOnce 执行一条范围请求，把字节存入块缓存，直到段结束、读位置前方的
+// 窗口填满、流被重定位或请求取消。正在播的流报告缓冲不足时预取流暂停读取。
+func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch uint64) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url, nil)
 	if err != nil {
 		return from, err
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", from))
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", from, to-1))
 	resp, err := streamHTTPClient.Do(req)
 	if err != nil {
 		return from, err
@@ -384,16 +543,20 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from int64) (int64, er
 	buf := make([]byte, 32*1024)
 	for {
 		s.mu.Lock()
-		stop := s.closed || s.reposition || at >= s.windowEndLocked()
+		stop := s.closed || s.epoch != epoch || at >= to || at >= s.windowEndLocked() || at < s.windowStartLocked()
 		s.mu.Unlock()
 		if stop {
 			return at, nil
+		}
+		if s.upcoming {
+			s.waitBandwidth(epoch)
 		}
 		n, err := readStalled(resp.Body, buf)
 		if n > 0 {
 			s.mu.Lock()
 			if !s.closed {
 				s.storeLocked(at, buf[:n])
+				s.refreshPriorityLocked()
 				s.cond.Broadcast()
 			}
 			s.mu.Unlock()
@@ -742,7 +905,7 @@ func waitDone(done <-chan struct{}, timeout time.Duration) bool {
 //
 // openSongStream 解析一首在线歌曲的可播放地址，经由内存范围流解码，
 // 音频不落盘。调用方不能在主线程上：解析地址与打开解码器都要访问网络。
-func openSongStream(song ncm.SongItem, client *ncm.Client) (beep.StreamSeekCloser, beep.Format, error) {
+func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool) (beep.StreamSeekCloser, beep.Format, error) {
 	level := ncm.BestLevel(client, song.ID)
 	info, err := client.SongURL(song.ID, level)
 	if err != nil {
@@ -751,7 +914,7 @@ func openSongStream(song ncm.SongItem, client *ncm.Client) (beep.StreamSeekClose
 	if info.URL == "" || info.Size <= 0 {
 		return nil, beep.Format{}, fmt.Errorf("song %d has no streamable url\n\n歌曲 %d 没有可串流的地址", song.ID, song.ID)
 	}
-	raw := newHTTPRangeStream(info.URL, info.Size)
+	raw := newHTTPRangeStream(info.URL, info.Size, upcoming)
 	var streamer beep.StreamSeekCloser
 	var format beep.Format
 	if strings.ToLower(info.Type) == "flac" {
@@ -871,7 +1034,7 @@ func (r *rateStream) unscale(n int) int {
 func (a *App) decodeAudioSource(path string) (beep.StreamSeekCloser, beep.Format, error) {
 	if !fileExists(path) {
 		if song, ok := a.onlineSongFor(path); ok {
-			return openSongStream(song, a.ncmClient)
+			return openSongStream(song, a.ncmClient, true)
 		}
 	}
 	return decodeAudioFile(path)

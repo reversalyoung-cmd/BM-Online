@@ -477,6 +477,7 @@ func (o *Media) HandleKey(key rune) (Page, bool, error) {
 		o.enterLayer()
 	case IsKey(key, GlobalConfig.Keymap.Media.ToggleSelect):
 		o.toggleCursor()
+		o.selectAdvance()
 	case IsKey(key, GlobalConfig.Keymap.Media.ToggleSelectAll):
 		o.toggleLevel()
 	}
@@ -1407,6 +1408,20 @@ func (o *Media) replacePlaylistWith(entries []mediaEntry) {
 		paths = append(paths, entry.track.path)
 	}
 	o.commitPlaylist(paths)
+}
+
+// selectAdvance moves the cursor one row down without wrapping, so pressing
+// space on row after row selects one song after another. It is the selection
+// flow of the original BM library.
+//
+// selectAdvance 把光标下移一行不循环，空格逐行按下去就逐行选中，
+// 沿用原版 BM 媒体库的选择流。
+func (o *Media) selectAdvance() {
+	level := o.currentLevel()
+	if level.cursor < len(level.entries)-1 {
+		level.cursor++
+		o.prefetchPreview()
+	}
 }
 
 // toggleCursor adds or removes the songs of the entry under the cursor. On a

@@ -407,9 +407,7 @@ func (p *PlayList) View() {
 	title := uiText("PlayList", "播放列表")
 	titleX := (w - runewidth.StringWidth(title)) / 2
 	fmt.Printf("\x1b[1;1H\x1b[K\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
-	rule := strings.Repeat("─", w)
-	fmt.Printf("\x1b[2;1H%s%s\x1b[0m", mediaBorderColor, rule)
-	fmt.Printf("\x1b[%d;1H%s%s\x1b[0m", h-1, mediaBorderColor, rule)
+	fmt.Printf("\x1b[2;1H\x1b[K")
 
 	listHeight := h - 4
 
@@ -471,26 +469,7 @@ func (p *PlayList) View() {
 
 	fmt.Printf("\x1b[%d;1H\x1b[K", h-1)
 
-	totalItems := len(p.viewPlaylist)
-	thumbSize := 0
-	thumbStart := 0
-	if totalItems > listHeight {
-		thumbSize = max(listHeight*listHeight/totalItems, 1)
-		scrollRange := totalItems - listHeight
-		thumbRange := listHeight - thumbSize
-		if scrollRange > 0 {
-			thumbStart = p.offset * thumbRange / scrollRange
-		}
-	}
-	for i := range listHeight {
-		cell := "│"
-		if totalItems <= listHeight {
-			cell = " "
-		} else if i >= thumbStart && i < thumbStart+thumbSize {
-			cell = "┃"
-		}
-		fmt.Printf("\x1b[%d;%dH%s", i+3, w, cell)
-	}
+	fmt.Print(drawListScrollbar(w, 3, listHeight, len(p.viewPlaylist), p.offset))
 }
 
 // drawTrackListRow renders one playlist row, erasing the row first.
