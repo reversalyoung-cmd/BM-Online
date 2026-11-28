@@ -71,6 +71,8 @@ func TestCopyPathTree(t *testing.T) {
 // TestPathOpsStopAtSymlinkCycle 检查指回祖先的目录只被遍历一次：歌曲列表
 // 保留其歌曲，复制保留其树，两者都不会无限递归。
 func TestPathOpsStopAtSymlinkCycle(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "song.flac"), []byte("x"), 0644); err != nil {
 		t.Fatal(err)
@@ -78,7 +80,7 @@ func TestPathOpsStopAtSymlinkCycle(t *testing.T) {
 	if err := os.Symlink(dir, filepath.Join(dir, "loop")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	songs := collectLocalSongs(dir)
+	songs := newMediaTestPage(t).collectSongsSorted(dir)
 	if len(songs) != 1 {
 		t.Fatalf("walk returned %d songs, want 1", len(songs))
 	}

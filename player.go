@@ -648,6 +648,20 @@ func (p *PlayerPage) playPreviousInRandomMode() {
 	p.lastSwitchTime = time.Now()
 }
 
+// randomStartPreferred reports whether a fresh playlist should start at a
+// random position: the active play mode or the last recorded play mode is
+// shuffle.
+//
+// randomStartPreferred 报告新歌单是否应从随机位置开始：
+// 当前播放模式或记录的上个播放模式是随机。
+func (a *App) randomStartPreferred() bool {
+	if a.playMode == 2 {
+		return true
+	}
+	saved, err := LoadPlayMode()
+	return err == nil && saved == 2
+}
+
 // pickRandomIndex selects a random index from the playlist for shuffle mode.
 // It uses a sliding window: excludes the last N unique songs from play history
 // to avoid frequent repeats. The window is capped at playlistLen-2 to ensure

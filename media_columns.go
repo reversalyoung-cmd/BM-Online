@@ -4,18 +4,16 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-
-	"github.com/mattn/go-runewidth"
 )
 
 // mediaGeometry describes where one tree column is drawn on screen.
 //
 // mediaGeometry 描述一个树列在屏幕上的绘制位置。
 type mediaGeometry struct {
-	x       int
-	width   int
-	col     mediaLevel
-	namePad int
+	x          int
+	width      int
+	col        mediaLevel
+	nameWidths nameWidths
 }
 
 // songEntries converts playlist tracks into song rows.
@@ -47,11 +45,11 @@ func levelFileNames(entries []mediaEntry) []string {
 // its entry names without cutting any of them.
 //
 // columnContentWidth 测量列完整显示所有条目名所需的显示宽度，不截断任何名字。
-func (o *Media) columnContentWidth(col mediaLevel, pad int) int {
+func (o *Media) columnContentWidth(col mediaLevel, widths nameWidths) int {
 	width := 1
 	for _, entry := range col.entries {
-		line, _ := o.entryLine(col, entry, false, nil, pad)
-		width = max(width, runewidth.StringWidth(line))
+		row, _ := o.entryLine(col, entry, false, nil)
+		width = max(width, rowDisplayWidth(row, widths))
 	}
 	return width
 }
@@ -60,28 +58,29 @@ func (o *Media) columnContentWidth(col mediaLevel, pad int) int {
 // fixed, so the column width never depends on the selection state.
 //
 // entryLine 生成一个条目的行文本与样式。标记宽度固定，列宽与选中状态无关。
-func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set map[string]bool, pad int) (string, string) {
+func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set map[string]bool) (rowText, string) {
 	icon := o.iconFor(entry)
-	name := entry.name
+	row := rowText{prefix: icon + " "}
 	if entry.kind == mediaEntrySong || entry.kind == mediaEntryLocalFile {
-		name = displaySongName(name, o.nameDisplayMode, pad)
+		row.first, row.second, row.aligned = nameDisplayRow(entry.name, o.nameDisplayMode)
+	} else {
+		row.first = entry.name
 	}
-	line := icon + " " + name
 	style := "\x1b[0m"
 	if isDirEntry(entry.kind) && entry.kind != mediaEntryAccount {
-		line += " ›"
+		row.first += " ›"
 	}
 	if o.rowMarked(col, entry, set) {
 		style += "\x1b[32m"
 	}
 	if entry.kind == mediaEntryLoading {
-		line = "  " + name
+		row = rowText{prefix: "  ", first: entry.name}
 		style = "\x1b[0m\x1b[90m"
 	}
 	if isCursor {
 		style += "\x1b[7m"
 	}
-	return line, style
+	return row, style
 }
 
 // iconFor returns the type icon of an entry from the active icon set. Every
@@ -264,19 +263,20 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 		cols = []mediaLevel{scope}
 	}
 	minWidth := GlobalConfig.App.MinColumnWidth
-	pads := make([]int, len(cols))
+	pads := make([]nameWidths, len(cols))
 	full := make([]int, len(cols))
 	for i, col := range cols {
-		pads[i] = nameDisplayPad(o.nameDisplayMode, levelFileNames(col.entries))
+		pads[i] = nameDisplayWidths(o.nameDisplayMode, levelFileNames(col.entries))
 		full[i] = o.columnContentWidth(col, pads[i])
 	}
 	var pcol *mediaLevel
 	if len(o.levels) > 0 {
 		pcol = o.previewColumn()
 	}
-	var pfull, ppad int
+	var pfull int
+	var ppad nameWidths
 	if pcol != nil {
-		ppad = nameDisplayPad(o.nameDisplayMode, levelFileNames(pcol.entries))
+		ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
 		pfull = o.columnContentWidth(*pcol, ppad)
 	}
 
@@ -386,7 +386,7 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	geoms := make([]mediaGeometry, 0, len(placed))
 	for _, i := range slices.Backward(placed) {
 
-		geoms = append(geoms, mediaGeometry{x: x, width: widths[i], col: cols[i], namePad: pads[i]})
+		geoms = append(geoms, mediaGeometry{x: x, width: widths[i], col: cols[i], nameWidths: pads[i]})
 		x += widths[i] + 1
 	}
 
@@ -403,7 +403,7 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 			previewWidth = previewAvail
 		}
 		if previewWidth > 0 {
-			preview = &mediaGeometry{x: previewX, width: previewWidth, col: *pcol, namePad: ppad}
+			preview = &mediaGeometry{x: previewX, width: previewWidth, col: *pcol, nameWidths: ppad}
 		}
 	}
 	return geoms, preview
@@ -509,9 +509,9 @@ func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim, gutter bool, set 
 	if idx < 0 || idx >= len(col.entries) {
 		return ""
 	}
-	line, style := o.entryLine(col, col.entries[idx], idx == col.cursor, set, geom.namePad)
+	line, style := o.entryLine(col, col.entries[idx], idx == col.cursor, set)
 	if gutter {
-		line = strings.Repeat(" ", leftColumnGutter) + line
+		line.prefix = strings.Repeat(" ", leftColumnGutter) + line.prefix
 	}
-	return drawColumnCell(geom.x, geom.width, row+mediaListTop, line, style, idx == col.cursor, dim)
+	return drawColumnCell(geom.x, geom.width, row+mediaListTop, line, style, idx == col.cursor, dim, geom.nameWidths)
 }

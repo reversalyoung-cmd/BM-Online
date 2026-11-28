@@ -1073,9 +1073,10 @@ func (o *Media) searchSongEntries(songs []ncm.SongItem) []mediaEntry {
 }
 
 // playListStart plays the song that starts a replaced list: the first one, or
-// a random one in shuffle mode.
+// a random one when the shuffle mode is active or was the last recorded one.
 //
-// playListStart 播放替换列表的起播曲目：第一首，随机模式下随机一首。
+// playListStart 播放替换列表的起播曲目：第一首；随机模式当前生效或上次记录时
+// 随机一首。
 func (o *Media) playListStart(entries []mediaEntry) {
 	songs := make([]mediaEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -1087,7 +1088,7 @@ func (o *Media) playListStart(entries []mediaEntry) {
 		return
 	}
 	pick := 0
-	if o.app.playMode == 2 {
+	if o.app.randomStartPreferred() {
 		pick = rand.Intn(len(songs))
 	}
 	o.playEntry(songs[pick])
@@ -1241,13 +1242,13 @@ func (o *Media) cycleSortMode() {
 }
 
 // cycleNameDisplayMode switches to the next song name display mode, remembers
-// the choice for the memory mode and shows the new mode in the footer.
+// the choice for the memory mode and shows the new mode in the footer. The
+// sync option keeps the PlayList on the same mode.
 //
 // cycleNameDisplayMode 切换到下一个歌曲名显示模式，为记忆模式保存该选择，
-// 并在页脚显示新模式。
+// 并在页脚显示新模式。同步选项开启时播放列表跟随同一模式。
 func (o *Media) cycleNameDisplayMode() {
-	o.nameDisplayMode = (o.nameDisplayMode + 1) % nameDisplayMemory
-	SaveNameDisplay(true, o.nameDisplayMode)
+	o.app.applyNameDisplayMode(true, (o.nameDisplayMode+1)%nameDisplayMemory)
 	o.nameDisplayTimer = nameDisplayTicks
 	o.sortDisplayTimer = 0
 }
@@ -1735,7 +1736,7 @@ func (o *Media) toggleCursor() {
 		}
 		o.toggleTracks(pl.tracks)
 	case mediaEntryLocalRoot, mediaEntryLocalDir:
-		o.togglePaths(collectLocalSongs(entry.path))
+		o.togglePaths(o.collectSongsSorted(entry.path))
 	}
 }
 

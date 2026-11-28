@@ -1,0 +1,70 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// TestAlignSeparatorColHugsShorterField checks that the separator hugs the
+// shorter name field so the longer one takes the remaining space, and that a
+// side never drops below half of the available space.
+//
+// TestAlignSeparatorColHugsShorterField 检查分隔符贴靠较短的名称字段，
+// 较长的字段占满剩余空间，且任一侧不低于可用空间的一半。
+func TestAlignSeparatorColHugsShorterField(t *testing.T) {
+	if got := alignSeparatorCol(nameWidths{first: 10, second: 4}, 2, 30); got != 24 {
+		t.Fatalf("short second field puts the separator at %d, want 24", got)
+	}
+	if got := alignSeparatorCol(nameWidths{first: 4, second: 10}, 2, 30); got != 7 {
+		t.Fatalf("short first field puts the separator at %d, want 7", got)
+	}
+	if got := alignSeparatorCol(nameWidths{first: 8, second: 8}, 2, 30); got != 15 {
+		t.Fatalf("equal fields split the space at %d, want 15", got)
+	}
+}
+
+// TestNameDisplayRowSplitsOnlyAlignedModes checks that the aligned modes split
+// one name into the two fields around the separator and every other mode keeps
+// the whole line in the first field.
+//
+// TestNameDisplayRowSplitsOnlyAlignedModes 检查对齐模式把名称拆成两个字段，
+// 其他模式整行放第一字段。
+func TestNameDisplayRowSplitsOnlyAlignedModes(t *testing.T) {
+	first, second, aligned := nameDisplayRow("A - B.mp3", nameDisplayAlign)
+	if !aligned || first != "A" || second != "B.mp3" {
+		t.Fatalf("align mode split into %q and %q, aligned %v", first, second, aligned)
+	}
+	first, second, aligned = nameDisplayRow("A - B.mp3", nameDisplayTitleFirstAlign)
+	if !aligned || first != "B" || second != "A" {
+		t.Fatalf("title first mode split into %q and %q, aligned %v", first, second, aligned)
+	}
+	first, second, aligned = nameDisplayRow("A - B.mp3", nameDisplayNoExt)
+	if aligned || first != "A - B" || second != "" {
+		t.Fatalf("whole line mode split into %q and %q, aligned %v", first, second, aligned)
+	}
+}
+
+// TestDrawAlignedColumnCellPlacesSeparatorAtFixedColumn checks that the
+// separator is drawn at the computed column whatever the field widths are, so
+// unusual glyph widths in a name can never move it.
+//
+// TestDrawAlignedColumnCellPlacesSeparatorAtFixedColumn 检查分隔符画在计算出的
+// 固定列，与字段宽度无关，名称字形宽度异常也不会移动它。
+func TestDrawAlignedColumnCellPlacesSeparatorAtFixedColumn(t *testing.T) {
+	widths := nameWidths{first: 10, second: 4}
+	row := rowText{prefix: "✓ ", first: "first", second: "second", aligned: true}
+	sepCol := alignSeparatorCol(widths, 2, 30)
+	out := drawAlignedColumnCell(1, 30, 1, row, "\x1b[0m", false, widths)
+	if !containsAtColumn(out, 1, 1+sepCol) {
+		t.Fatalf("separator is not at column %d: %q", 1+sepCol, out)
+	}
+}
+
+// containsAtColumn reports whether the output holds a cursor escape to the
+// given row and column.
+//
+// containsAtColumn 报告输出里是否有光标转义定位到给定行列。
+func containsAtColumn(out string, row, col int) bool {
+	return strings.Contains(out, fmt.Sprintf("\x1b[%d;%dH", row, col))
+}

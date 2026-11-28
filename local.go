@@ -74,13 +74,15 @@ func realDirPath(path string) string {
 	return filepath.Clean(path)
 }
 
-// collectLocalSongs recursively lists every audio file under a directory. A
-// directory already on the walk path is skipped, so a symlink cycle never
-// recurses forever.
+// collectSongsSorted collects every audio file under one directory in the
+// order the library shows them: each level follows the active sort mode and
+// directories stay above files. A directory already on the walk path is
+// skipped, so a symlink cycle never recurses forever.
 //
-// collectLocalSongs 递归列出一个目录下的全部音频文件。已在遍历路径上的目录
-// 会被跳过，符号链接成环时不会无限递归。
-func collectLocalSongs(dir string) []string {
+// collectSongsSorted 按媒体库显示的顺序收集目录下的全部音频文件：每层目录都
+// 遵循当前排序方式，目录在文件上方。已在遍历路径上的目录会被跳过，
+// 符号链接成环时不会无限递归。
+func (o *Media) collectSongsSorted(dir string) []string {
 	songs := make([]string, 0)
 	onPath := make(map[string]bool)
 	var walk func(string)
@@ -91,27 +93,11 @@ func collectLocalSongs(dir string) []string {
 		}
 		onPath[real] = true
 		defer delete(onPath, real)
-		files, err := os.ReadDir(dirPath)
-		if err != nil {
-			return
-		}
-		for _, file := range files {
-			entryPath := filepath.Join(dirPath, file.Name())
-			info, err := file.Info()
-			if err != nil {
-				continue
-			}
-			isDir := info.IsDir()
-			if info.Mode()&os.ModeSymlink != 0 {
-				statInfo, statErr := os.Stat(entryPath)
-				if statErr != nil {
-					continue
-				}
-				isDir = statInfo.IsDir()
-			}
-			if isDir {
+		for _, entry := range o.sortLevel(localEntries(dirPath)) {
+			entryPath := filepath.Join(dirPath, entry.name)
+			if entry.kind == mediaEntryLocalDir {
 				walk(entryPath)
-			} else if isAudioFile(file.Name()) {
+			} else {
 				songs = append(songs, entryPath)
 			}
 		}

@@ -51,23 +51,30 @@ default_sort = 3
 
 # Default song name display mode of the Library lists - how song file names are shown in the browsing lists and the search results.
 # 0 = default (file name as is), 1 = hide the file extension, 2 = force align, 3 = hide the extension with the title before the artist, 4 = hide the extension with the title before the artist and force align, 5 = memory (use saved mode from last session).
-# Force align pads the first name field so the separator and the second field start in the same column in every listing.
+# Force align draws the separator at one fixed column so it lines up in every listing.
 # Names without a " - " separator are always shown unchanged. The mode can be changed at runtime and the memory mode keeps that choice.
-# The Media page and the PlayList keep separate settings and their search results follow their page.
+# sync_name_display decides whether the Media page and the PlayList share one mode; their search results follow their page.
 #
 # 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲名的显示方式。
 # 0 = 默认（原名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 记忆（使用上次保存的模式）。
-# 强制对齐会填充第一个名称字段，使分隔符和第二个字段在每个列表内各列对齐。
+# 强制对齐把分隔符画在固定的一列，在每个列表内都对齐。
 # 不含 " - " 分隔符的名称始终原样显示。模式可在运行时切换，记忆模式会沿用该选择。
-# 媒体库与播放列表各自独立设置，搜索结果跟随所在页面。
+# sync_name_display 决定媒体库与播放列表是否共用一个模式，搜索结果跟随所在页面。
 default_name_display_media = 5
 
 # Default song name display mode of the PlayList - see default_name_display_media for the mode values.
-# The PlayList keeps its own setting and its search results follow it.
+# The PlayList setting applies when sync_name_display is off; its search results follow it.
 #
 # 播放列表的默认歌曲名显示模式 - 模式取值见 default_name_display_media。
-# 播放列表独立设置，其搜索结果跟随该设置。
+# sync_name_display 关闭时播放列表用自己的设置，其搜索结果跟随该设置。
 default_name_display_playlist = 5
+
+# Sync the song name display mode between the Media and the PlayList - one mode drives both pages and switching on either page applies to both.
+# Set to false to keep separate modes, the Media setting drives the Media and the PlayList setting drives the PlayList.
+#
+# 同步媒体库与播放列表的歌曲名显示模式 - 一个模式驱动两个页面，在任一页面切换都同时生效。
+# 设为 false 时各自独立，媒体库用媒体库的设置，播放列表用播放列表的设置。
+sync_name_display = true
 
 # Player page layout - the layout displayed when the program starts.
 # 0 = auto, 1 = narrow style, 2 = text only, 3 = cover only, 4 = memory (use saved layout from last session).

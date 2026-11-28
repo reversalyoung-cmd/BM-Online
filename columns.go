@@ -27,24 +27,92 @@ func truncateWithEllipsis(text string, width int) string {
 // 使高亮围绕每个名字保持对称，选中与未选中的行观感一致。
 const cursorRowPad = 2
 
+// rowText is the display text of one list row before layout. The aligned name
+// display modes split the song name into first and second; every other mode
+// keeps the whole line in first and leaves aligned unset.
+//
+// rowText 是一行列表显示文本布局前的结构。对齐显示模式把歌曲名拆成 first 与
+// second；其他模式整行放 first，aligned 留空。
+type rowText struct {
+	prefix  string
+	first   string
+	second  string
+	aligned bool
+}
+
+// rowDisplayWidth measures the display width one row needs without any
+// cutting. Aligned rows measure the padded first field plus the separator and
+// the second field.
+//
+// rowDisplayWidth 测量一行不截断所需的显示宽度。对齐行按填充后的第一字段加
+// 分隔符加第二字段测量。
+func rowDisplayWidth(row rowText, widths nameWidths) int {
+	if row.aligned {
+		return runewidth.StringWidth(row.prefix) + widths.first + 3 + runewidth.StringWidth(row.second)
+	}
+	return runewidth.StringWidth(row.prefix + row.first)
+}
+
+// alignMinColumns is the smallest column width where the aligned name display
+// keeps its two-field layout. Narrower columns fall back to whole-line
+// drawing so the fields do not collapse into ellipses.
+//
+// alignMinColumns 是对齐显示保持双字段布局的最小列宽。更窄的列回退到整行
+// 绘制，避免字段塌成省略号。
+const alignMinColumns = 10
+
+// drawAlignedColumnCell draws one aligned row: the first field fills the space
+// before the fixed separator column and the second field fills the rest of the
+// column, both cut with a tail ellipsis. The separator is placed by cursor
+// escape so unusual glyph widths in a name can never move it.
+//
+// drawAlignedColumnCell 绘制一行对齐内容：第一字段占固定分隔符列之前的空间，
+// 第二字段占列内剩余空间，两者都以尾部省略号截断。分隔符用光标转义定位，
+// 名称字形宽度异常也不会移动它。
+func drawAlignedColumnCell(x, width, y int, row rowText, style string, isCursor bool, widths nameWidths) string {
+	prefixW := runewidth.StringWidth(row.prefix)
+	sepCol := alignSeparatorCol(widths, prefixW, width)
+	head := row.prefix + truncateWithEllipsis(row.first, sepCol-prefixW-1)
+	tail := truncateWithEllipsis(row.second, width-sepCol-2)
+	var buf strings.Builder
+	fmt.Fprintf(&buf, "\x1b[%d;%dH%s%s", y, x, style, head)
+	if gap := sepCol - runewidth.StringWidth(head); gap > 0 {
+		buf.WriteString(strings.Repeat(" ", gap))
+	}
+	fmt.Fprintf(&buf, "\x1b[%d;%dH- %s", y, x+sepCol, tail)
+	used := sepCol + 2 + runewidth.StringWidth(tail)
+	end := width
+	if isCursor {
+		end = min(width, used+cursorRowPad)
+	}
+	buf.WriteString(strings.Repeat(" ", max(end-used, 0)))
+	buf.WriteString("\x1b[0m")
+	buf.WriteString(strings.Repeat(" ", max(width-end, 0)))
+	return buf.String()
+}
+
 // drawColumnCell draws one cell inside a column, padding it with spaces so no
-// stale content survives without touching neighbouring columns. The entry name
-// is cut to the same width as anywhere else and the cursor highlight extends
+// stale content survives without touching neighbouring columns. Aligned rows
+// draw the separator at the fixed column and cut both name fields with a tail
+// ellipsis; other rows keep whole-line drawing. The cursor highlight extends
 // cursorRowPad columns past the name, capped at the column width.
 //
 // drawColumnCell 绘制列内单元，用空格补齐避免残留旧内容且不碰相邻列。
-// 条目名与其他地方截断到同一宽度，光标高亮在名字右侧延伸 cursorRowPad 列，
-// 不超过列宽。
-func drawColumnCell(x, width, y int, line, style string, isCursor, dim bool) string {
-	line = truncateWithEllipsis(line, width)
-	if isCursor {
-		line += strings.Repeat(" ", min(cursorRowPad, width-runewidth.StringWidth(line)))
-	}
+// 对齐行把分隔符画在固定列，两个名称字段尾部省略号截断；
+// 其他行保持整行绘制。光标高亮在名字右侧延伸 cursorRowPad 列，不超过列宽。
+func drawColumnCell(x, width, y int, row rowText, style string, isCursor, dim bool, widths nameWidths) string {
 	if dim {
 		style += "\x1b[2m"
 	}
-	pad := max(width-runewidth.StringWidth(line), 0)
-	return fmt.Sprintf("\x1b[%d;%dH%s%s\x1b[0m%s", y, x, style, line, strings.Repeat(" ", pad))
+	if row.aligned && width >= alignMinColumns {
+		return drawAlignedColumnCell(x, width, y, row, style, isCursor, widths)
+	}
+	line := truncateWithEllipsis(row.prefix+row.first, width)
+	if isCursor {
+		line += strings.Repeat(" ", min(cursorRowPad, width-runewidth.StringWidth(line)))
+	}
+	padRight := max(width-runewidth.StringWidth(line), 0)
+	return fmt.Sprintf("\x1b[%d;%dH%s%s\x1b[0m%s", y, x, style, line, strings.Repeat(" ", padRight))
 }
 
 // drawListScrollbar draws a list scrollbar in the rightmost column: the thumb

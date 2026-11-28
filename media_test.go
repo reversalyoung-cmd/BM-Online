@@ -605,6 +605,7 @@ func newMediaTestPage(t *testing.T, songs ...string) *Media {
 	media := NewMedia(app)
 	app.pages = []Page{media}
 	app.currentPageIndex = 0
+	app.mediaPage = media
 	root := mediaLevel{pinAccount: true}
 	root.setLevelEntries([]mediaEntry{{name: "root", kind: mediaEntryFolder}})
 	media.levels = []mediaLevel{root}
@@ -1432,7 +1433,7 @@ func TestSearchScopeColumnStaysLeftAndWide(t *testing.T) {
 // TestCursorRowHighlightExtendsPastName 检查光标行的白色框在名字右侧
 // 延伸 cursorRowPad 列。
 func TestCursorRowHighlightExtendsPastName(t *testing.T) {
-	out := drawColumnCell(1, 12, 1, "● 歌曲", "\x1b[7m", true, false)
+	out := drawColumnCell(1, 12, 1, rowText{prefix: "● ", first: "歌曲"}, "\x1b[7m", true, false, nameWidths{})
 	if !strings.Contains(out, "● 歌曲  \x1b[0m") {
 		t.Fatalf("cursor box does not extend past the name: %q", out)
 	}
@@ -1446,7 +1447,7 @@ func TestSearchScopeRowBoxExtendsLeft(t *testing.T) {
 
 	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
 	media := NewMedia(app)
-	geom := mediaGeometry{x: 1, width: 12, col: searchScopeLevel("搜索: q"), namePad: 0}
+	geom := mediaGeometry{x: 1, width: 12, col: searchScopeLevel("搜索: q"), nameWidths: nameWidths{}}
 	out := media.drawMediaRow(geom, 0, false, true, nil, 10)
 	if !strings.Contains(out, "\x1b[7m  ● 歌曲") {
 		t.Fatalf("scope row box does not extend left: %q", out)
@@ -1469,8 +1470,8 @@ func TestRootCursorBoxExtendsLeft(t *testing.T) {
 	if len(geoms) != 1 {
 		t.Fatalf("root renders %d columns, want 1", len(geoms))
 	}
-	pad := nameDisplayPad(media.nameDisplayMode, levelFileNames(media.levels[0].entries))
-	full := media.columnContentWidth(media.levels[0], pad)
+	widths := nameDisplayWidths(media.nameDisplayMode, levelFileNames(media.levels[0].entries))
+	full := media.columnContentWidth(media.levels[0], widths)
 	if geoms[0].width != full+leftColumnExtraWidth {
 		t.Fatalf("root column width %d, want %d", geoms[0].width, full+leftColumnExtraWidth)
 	}
