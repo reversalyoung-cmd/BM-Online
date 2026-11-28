@@ -22,7 +22,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 ![](images/image2.png)
 
 - One tree holds the online catalog and the local music browsing, with a preview column
-- Every row starts with a type icon: `♥` liked songs, `★` daily recommendations, `⚑` personal radar, `▣` my music and folders, `☰` playlist, `▤` album, `■` local music, `♪` song, `◆` search category, `✉` QR code login, `✕` log out. Every glyph has display width one and the same visual weight
+- Every row starts with a type icon: `●` liked songs, `●` daily recommendations, `●` personal radar, `●` my music and folders, `☰` playlist, `●` a playlist the account cannot modify, `☰` album, `●` local music, `♪` song, `●` search category, `●` QR code login, `✕` log out. Every glyph has display width one and the same visual weight
 - QR code login, session stored in `~/.config/BM-online/ncm_cookie.json`
 - Playlist info lives in flat text indexes: the tree and the previews read them without a network wait
 - `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing without opening the song list. In shuffle mode the starting song is picked at random
@@ -41,7 +41,10 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - `/` searches: on the root level it opens the online search screen; on every other level it filters that level in place and only the matching rows stay visible
 - The filter box sits on the last row and matches while you type. `left` and `right` move the caret inside the input. `enter` and `esc` both close it and keep the filter; the next `esc` clears the filter
 - The online search screen takes a query on `enter`. The left column lists the five scopes: songs, artists, albums, playlists and lyrics. The right column follows the cursor with that scope's results, with no row limit
-- On the online search screen `/` starts a new query, `esc` walks out to the tree, and `tab` leaves the screen but never enters it
+- On the online search screen `/` and `f` no longer start a new query once results are shown. The back keys only step out of a result category and stop at the scope column. `esc` walks out to the tree, and `tab` leaves the screen but never enters it
+- On the online search screen `ctrl+e`, `shift+e`, `alt+x` or `ctrl+y` opens the media library tree. The tree sits to the right of the results and the picker selects the result under the cursor
+- `enter` lands the selection on the level under the cursor. A playlist level takes it in, a local directory downloads it, and a playlist or an album opens a folder of its own name there
+- `esc` closes the tree and puts the cursor back on the search result
 - The first program start after a boot caches every daily recommend cover
 - Cover downloads run by priority: the playing song first, upcoming songs next and the daily batch last
 - A lyric panel on the player page, toggled with `Y` and remembered across runs. Synced lines follow the playback position. The current line keeps its translation first and the surrounding lines fill the rest by importance. Rows follow a fixed brightness ladder scaled from the cover color: the current original, its translation at 75 percent, the context originals at 40 percent and the context translations at 30 percent, so the pair of the current line highlights together and the tiers stay apart on every terminal. Translations can be hidden with `T`, appear in the Chinese interface only, and lyrics are cached under the index directory
@@ -66,6 +69,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - 5 song name display styles, set separately for Media and PlayList
 - Fuzzy search in Chinese and English
 - Dynamic playlist
+- A playlist edit mode: a yazi style three column screen that cuts, copies, pastes and deletes playlists and songs
 - Corrupted files get marked automatically
 
 ### System integration
@@ -132,7 +136,7 @@ bm-online --version
 ### QR code login
 
 1. Press `3` to open the Media page.
-2. Move to `✉ 扫码登录` with `k` and `j`.
+2. Move to `● 扫码登录` with `k` and `j`.
 3. Press `enter`. The program draws a QR code.
 4. Scan it with the NetEase Cloud Music app and confirm on the phone.
 5. Press `esc` to return to the tree.
@@ -198,7 +202,7 @@ Player UI icons and media tree icons configure in the `[icons]` section. Named i
 
 Player keys: `play`, `pause`, `progress_filled`, `progress_empty`, `repeat_one`, `repeat_all`, `shuffle`, `notifications_on`, `notifications_off`.
 
-Media keys: `media_song`, `media_local_root`, `media_folder`, `media_playlist`, `media_liked`, `media_daily`, `media_radar`, `media_album`, `media_account_in`, `media_account_out`, `media_search_cat`, `media_unknown`. Keep each value one column wide.
+Media keys: `media_song`, `media_local_root`, `media_folder`, `media_playlist`, `media_playlist_readonly`, `media_liked`, `media_daily`, `media_radar`, `media_album`, `media_account_in`, `media_account_out`, `media_search_cat`, `media_unknown`. Keep each value one column wide.
 
 ## Data storage
 
@@ -241,6 +245,41 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 | `F` / `/` | Filter the current level; open the online search on the root |
 | `,` | Cycle the sort mode |
 | `.` | Cycle the song name display mode |
+| `Ctrl+E` / `Shift+E` / `Alt+X` / `Ctrl+Y` | Open the playlist edit mode |
+
+### Playlist edit mode
+
+Open it from the Media page. The screen matches yazi: the left column is the parent level, the middle column is the current level and the right column shows the level below. The cursor starts in the middle column. At the root level there is no parent column: the current level sits at the left edge and the left divider is gone.
+
+| Key | Action |
+|------|------|
+| `ESC` / `Ctrl+C` | Leave the playlist edit mode |
+| `K` / `W` / `↑` | Navigate up |
+| `J` / `S` / `↓` | Navigate down |
+| `L` / `D` / `→` / `Enter` | Open the level under the cursor without playing |
+| `H` / `A` / `←` | Step outward one level |
+| `Space` | Mark or unmark the row under the cursor |
+| `Ctrl+A` | Mark or unmark the whole level |
+| `Y` | Copy the marked rows |
+| `X` | Cut the marked rows |
+| `P` | Paste into the current playlist |
+| `Shift+D` / `Z` | Delete the marked rows |
+
+Warning: deleting local files and local directories removes them from the disk. They cannot be recovered.
+
+Notes:
+
+- Without marks, copy, cut and delete act on the cursor row.
+- A pasted song joins the playlist. A cut paste also removes it from the source playlist.
+- A playlist never pastes into a playlist and the root level accepts no paste. A playlist only pastes into `Local Music`, which downloads it.
+- Local files and local directories pasted into a local directory move on a cut and copy on a copy.
+- Online songs and playlists pasted cut into `Local Music` ask whether to copy instead.
+- Cut, delete and paste do nothing on Daily Recommendations and Personal Radar.
+- Cut, delete and paste do nothing on a playlist the account cannot modify. Copy stays possible.
+- Leaving the playlist edit mode throws the clipboard away.
+- The playlists of the root level cannot be deleted.
+- Every delete asks for confirmation first.
+- Every key is configurable in `[keymap.media]` and `[keymap.media.EditMode]`.
 
 ### Player page
 

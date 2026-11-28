@@ -1,0 +1,279 @@
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+
+	"bm-online/ncm"
+)
+
+// The media tree picker of the search screen. Pressing the playlist edit key
+// on a search result opens the media library tree to the right of the search
+// results, with that result already selected. Moving right descends into the
+// tree, enter lands the selection on the level under the cursor, and esc
+// closes the tree and puts the cursor back on the search result. Every other
+// key behaves the way the playlist edit mode behaves.
+//
+// 搜索屏的媒体树选择器。在搜索结果上按歌单编辑键会打开媒体库树，树位于搜索
+// 结果右侧，且该结果已被选中。向右进入下一层，enter 把选中项落到光标所在的层，
+// esc 关闭树并把光标放回搜索结果。其余按键与歌单编辑模式一致。
+
+// enterPickMode opens the media tree picker with the search result under the
+// cursor already selected. Only a song, a playlist or an album can be picked.
+//
+// enterPickMode 打开媒体树选择器，光标处的搜索结果已被选中。
+// 只有歌曲、歌单与专辑可以被选中。
+func (o *Media) enterPickMode() {
+	if o.view != onlineViewSearch {
+		o.setStatus(uiText("The picker opens on the search screen only", "选择器只在搜索屏打开"))
+		return
+	}
+	level := o.currentLevel()
+	entry, ok := entryAtCursor(level)
+	if !ok {
+		return
+	}
+	switch entry.kind {
+	case mediaEntrySong, mediaEntryPlaylist, mediaEntryAlbum:
+	default:
+		o.setStatus(uiText("Pick a song, a playlist or an album first", "请先选中一首歌、一个歌单或一个专辑"))
+		return
+	}
+	o.pickEntry = entry
+	o.pickMode = true
+	o.pickBaseLevels = len(o.levels)
+	if o.editSel == nil {
+		o.editSel = make(map[string]bool)
+	}
+	o.editSel[editMarkKey(*level, entry)] = true
+	o.levels = append(o.levels, o.buildPickRootLevel())
+	o.rebuildLevelEntries(o.currentLevel(), false)
+	o.setStatus("")
+	o.redraw()
+}
+
+// buildPickRootLevel builds the media tree root for the picker: the same root
+// the tree view uses, without the account row.
+//
+// buildPickRootLevel 为选择器构建媒体库树根：与树视图同一个根，去掉账号行。
+func (o *Media) buildPickRootLevel() mediaLevel {
+	root := o.buildRootLevel()
+	rows := make([]mediaEntry, 0, len(root.entries))
+	for _, entry := range root.entries {
+		if entry.kind == mediaEntryAccount {
+			continue
+		}
+		rows = append(rows, entry)
+	}
+	root.pinAccount = false
+	root.setLevelEntries(rows)
+	return root
+}
+
+// exitPickMode closes the tree picker and puts the cursor back on the search
+// result it started from. Every tree level opened after it is dropped at once.
+//
+// exitPickMode 关闭树选择器，把光标放回起点所在的搜索结果。
+// 之后打开的树层一次性全部丢弃。
+func (o *Media) exitPickMode() {
+	if o.pickBaseLevels > 0 && len(o.levels) > o.pickBaseLevels {
+		o.levels = o.levels[:o.pickBaseLevels]
+	}
+	o.pickEntry = mediaEntry{}
+	o.pickMode = false
+	o.pickBaseLevels = 0
+	o.editSel = nil
+	o.editClip = editClipboard{}
+	o.setStatus("")
+	o.redraw()
+}
+
+// handlePickKey processes one key press while the tree picker is open.
+//
+// handlePickKey 处理树选择器打开时的一次按键。
+func (o *Media) handlePickKey(key rune) {
+	edit := GlobalConfig.Keymap.Media.Edit
+	switch {
+	case IsKey(key, edit.Exit):
+		o.exitPickMode()
+	case IsKey(key, edit.Cut):
+		o.editMark(true)
+	case IsKey(key, edit.Copy):
+		o.editMark(false)
+	case IsKey(key, edit.Paste):
+		o.editPaste()
+	case IsKey(key, edit.Select):
+		o.editToggleSelect()
+	case IsKey(key, edit.SelectAll):
+		o.editToggleSelectAll()
+	case IsKey(key, edit.Delete):
+		o.editDelete()
+	case IsKey(key, GlobalConfig.Keymap.Media.NavUp):
+		o.moveCursor(-1)
+	case IsKey(key, GlobalConfig.Keymap.Media.NavDown):
+		o.moveCursor(1)
+	case IsKey(key, GlobalConfig.Keymap.Media.NavEnterDir):
+		o.enterLayer()
+	case IsKey(key, GlobalConfig.Keymap.Media.NavExitDir):
+		o.popLevel()
+	case IsKey(key, GlobalConfig.Keymap.Media.PlaySong):
+		o.pickCommit()
+	}
+	o.redraw()
+}
+
+// pickCommit lands the selected search result on the level under the cursor: a
+// playlist level takes it into that playlist, a local directory downloads it
+// there. A playlist or an album download opens a folder of its own name under
+// that directory; a song lands there directly.
+//
+// pickCommit 把选中的搜索结果落到光标所在的层：歌单层把它加入该歌单，
+// 本地目录把它下载到那里。歌单或专辑下载在该目录下建一个同名文件夹，
+// 歌曲直接落在该目录。
+func (o *Media) pickCommit() {
+	level := o.currentLevel()
+	switch {
+	case isDailyRadarID(level.playlistID):
+		o.setStatus(uiText("Not available for Daily Recommendations and Personal Radar", "每日推荐与私人雷达不支持该操作"))
+	case level.readonly:
+		o.setStatus(editReadonlyText())
+	case level.dirPath != "":
+		o.pickDownload(level.dirPath)
+	case level.playlistID != 0:
+		o.pickAddToPlaylist(level)
+	default:
+		o.setStatus(uiText("Land on a playlist or a local directory", "请停在歌单或本地目录上"))
+	}
+}
+
+// pickDownload queues the selected result for download into one directory. A
+// playlist or an album result opens a folder of its own name and fills it with
+// the songs of that result; a song result is downloaded on its own.
+//
+// pickDownload 把选中的结果排进下载队列，落到一个目录。歌单或专辑结果建一个
+// 同名文件夹，里面是该结果的全部歌曲；歌曲结果单独下载。
+func (o *Media) pickDownload(dstDir string) {
+	entry := o.pickEntry
+	switch entry.kind {
+	case mediaEntrySong:
+		o.download.start([]downloadTask{{track: entry.track, folder: dstDir}})
+		o.setStatus(fmt.Sprintf(uiText("Downloading 1 song to %s", "开始下载 1 首到 %s"), dstDir))
+	case mediaEntryPlaylist:
+		o.pickFetchPlaylist(entry, func(songs []mediaEntry) {
+			o.pickDownloadSongs(dstDir, entry.name, songs)
+		})
+	case mediaEntryAlbum:
+		o.pickFetchAlbum(entry, func(songs []mediaEntry) {
+			o.pickDownloadSongs(dstDir, entry.name, songs)
+		})
+	}
+}
+
+// pickDownloadSongs queues the songs of one playlist or album result into a
+// folder of its own name under the destination directory.
+//
+// pickDownloadSongs 把一个歌单或专辑结果的歌曲排进下载队列，
+// 落到目标目录下的同名文件夹。
+func (o *Media) pickDownloadSongs(dstDir, name string, songs []mediaEntry) {
+	folder := filepath.Join(dstDir, ncm.SanitizeFileName(name))
+	queued := make([]downloadTask, 0, len(songs))
+	for _, song := range songs {
+		queued = append(queued, downloadTask{track: song.track, folder: folder})
+	}
+	if len(queued) == 0 {
+		o.setStatus(uiText("Nothing to download", "没有可下载的内容"))
+		return
+	}
+	o.download.start(queued)
+	o.setStatus(fmt.Sprintf(uiText("Downloading %d songs to %s", "开始下载 %d 首到 %s"), len(queued), folder))
+}
+
+// pickAddToPlaylist adds the selected result to one playlist. A song result is
+// added on its own; a playlist or an album result brings all of its songs.
+//
+// pickAddToPlaylist 把选中的结果加入一个歌单。歌曲结果单独加入；
+// 歌单或专辑结果带上它的全部歌曲。
+func (o *Media) pickAddToPlaylist(level *mediaLevel) {
+	entry := o.pickEntry
+	name := entry.name
+	switch entry.kind {
+	case mediaEntrySong:
+		o.pickAddSongs(level.playlistID, name, []mediaEntry{entry})
+	case mediaEntryPlaylist:
+		o.pickFetchPlaylist(entry, func(songs []mediaEntry) {
+			o.pickAddSongs(level.playlistID, name, songs)
+		})
+	case mediaEntryAlbum:
+		o.pickFetchAlbum(entry, func(songs []mediaEntry) {
+			o.pickAddSongs(level.playlistID, name, songs)
+		})
+	}
+}
+
+// pickAddSongs writes the given songs into one playlist and repaints every
+// level of that playlist. It runs on the main thread.
+//
+// pickAddSongs 把给定歌曲写入一个歌单，并重画该歌单的每一层。在主线程运行。
+func (o *Media) pickAddSongs(target int64, name string, songs []mediaEntry) {
+	ids := make([]int64, 0, len(songs))
+	for _, song := range songs {
+		ids = append(ids, song.trackID)
+	}
+	if len(ids) == 0 {
+		o.setStatus(uiText("Nothing to add", "没有可加入的内容"))
+		return
+	}
+	go func() {
+		err := o.client.PlaylistTracksAdd(target, ids)
+		o.app.enqueueAction(func() {
+			if err != nil {
+				o.app.sendErrorNotification(uiText("Failed to add: ", "加入失败：") + err.Error())
+				return
+			}
+			o.editAddSongRows(target, songs)
+			o.editRefreshPlaylist(target)
+			o.setStatus(fmt.Sprintf(uiText("Added %d songs from %s", "已加入 %d 首，来自 %s"), len(ids), name))
+		})
+	}()
+}
+
+// pickFetchPlaylist hands the songs of one playlist result to the callback,
+// loading the playlist first when it is not in the index yet. The callback runs
+// on the main thread.
+//
+// pickFetchPlaylist 把一个歌单结果的歌曲交给回调，索引里还没有该歌单时先加载。
+// 回调在主线程运行。
+func (o *Media) pickFetchPlaylist(entry mediaEntry, take func([]mediaEntry)) {
+	if pl := o.index.Playlist(entry.trackID); pl != nil && pl.loaded && !pl.stale {
+		take(songEntries(*pl))
+		return
+	}
+	o.index.FetchTracks(o.client, entry.trackID, func(pl idxPlaylist, err error) {
+		o.app.enqueueAction(func() {
+			if err != nil {
+				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
+				return
+			}
+			take(songEntries(pl))
+		})
+	})
+}
+
+// pickFetchAlbum hands the songs of one album result to the callback. The
+// album songs are not in the index, so they are fetched first. The callback
+// runs on the main thread.
+//
+// pickFetchAlbum 把一个专辑结果的歌曲交给回调。专辑歌曲不在索引里，先取回。
+// 回调在主线程运行。
+func (o *Media) pickFetchAlbum(entry mediaEntry, take func([]mediaEntry)) {
+	go func() {
+		_, songs, err := o.client.AlbumDetail(entry.trackID)
+		o.app.enqueueAction(func() {
+			if err != nil {
+				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
+				return
+			}
+			take(o.searchSongEntries(songs))
+		})
+	}()
+}

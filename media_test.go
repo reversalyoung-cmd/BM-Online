@@ -262,24 +262,33 @@ func TestKeepMediaCursor(t *testing.T) {
 }
 
 // TestPauseForSwitchSettles checks that every switch press is accepted and
-// the pause of the last one is undone when it fails.
+// that only the newest one decides whether the pause is undone. A superseded
+// press, for example one stuck behind a dead network, never blocks that
+// decision.
 //
-// TestPauseForSwitchSettles 检查每次切歌按键都被接受，
-// 最后一次失败时撤销其暂停。
+// TestPauseForSwitchSettles 检查每次切歌按键都被接受，且只有最新一次决定
+// 是否撤销暂停。被顶替的按键，例如卡在断网上的那次，不会阻塞这个判定。
 func TestPauseForSwitchSettles(t *testing.T) {
 	app := &App{}
-	app.pauseForSwitch()
-	app.pauseForSwitch()
-	if app.switchesInFlight != 2 {
-		t.Fatalf("in flight %d, want 2", app.switchesInFlight)
+	stuck := app.pauseForSwitch()
+	latest := app.pauseForSwitch()
+	if stuck == latest {
+		t.Fatal("switch presses share one token")
 	}
-	app.settleSwitch(false)
-	app.settleSwitch(true)
-	if app.switchesInFlight != 0 {
-		t.Fatalf("in flight %d, want 0", app.switchesInFlight)
-	}
+	app.settleSwitch(latest, true)
 	if app.switchPaused {
-		t.Fatal("pause flag survived the settled switches")
+		t.Fatal("a stuck older press kept the pause of the newest one")
+	}
+
+	fresh := app.pauseForSwitch()
+	app.settleSwitch(fresh, false)
+	if app.switchPaused {
+		t.Fatal("a successful switch left the pause flag set")
+	}
+
+	app.settleSwitch(stuck, true)
+	if app.switchPaused {
+		t.Fatal("a superseded press set the pause flag again")
 	}
 }
 
@@ -323,7 +332,8 @@ func TestMediaCurrentLevelBeforeInit(t *testing.T) {
 //
 // TestSendNotificationKeepsLast 检查连续切歌合并为对最后那首的一条待发通知。
 func TestSendNotificationKeepsLast(t *testing.T) {
-	app := &App{notificationsEnabled: true}
+	app := &App{}
+	app.notificationsEnabled.Store(true)
 	app.sendNotification("first", "one", "")
 	app.sendNotification("last", "two", "")
 	defer app.notifyTimer.Stop()
@@ -788,6 +798,129 @@ func TestSearchAtRootOpensOnlineScreen(t *testing.T) {
 	}
 }
 
+// useMediaPickKeys installs the key bindings the tree picker needs.
+//
+// useMediaPickKeys 装上树选择器需要的键位。
+func useMediaPickKeys(t *testing.T) {
+	t.Helper()
+	useMediaSearchKeys(t)
+	GlobalConfig.Keymap.Media.PlaylistEdit = Key{"E"}
+	GlobalConfig.Keymap.Media.NavUp = Key{"k"}
+	GlobalConfig.Keymap.Media.NavDown = Key{"j"}
+	GlobalConfig.Keymap.Media.NavEnterDir = Key{"l"}
+	GlobalConfig.Keymap.Media.NavExitDir = Key{"h"}
+	GlobalConfig.Keymap.Media.PlaySong = Key{"enter"}
+	GlobalConfig.Keymap.Media.Edit.Exit = Key{"esc"}
+	GlobalConfig.Keymap.Media.Edit.Select = Key{"space"}
+}
+
+// newMediaSearchResultsPage builds a media page on the search screen with one
+// song result under the cursor.
+//
+// newMediaSearchResultsPage 构建一个处于搜索屏、光标落在一首歌结果上的媒体库页面。
+func newMediaSearchResultsPage(t *testing.T) *Media {
+	t.Helper()
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchData = &onlineSearch{query: "q", songs: []ncm.SongItem{{ID: 11, Artists: "A", Name: "T"}}}
+	media.levels = []mediaLevel{searchScopeLevel("Search: q")}
+	media.pushSearchCategory(searchCatSongs)
+	return media
+}
+
+// TestSearchResultsScreenKeepsSearchBoxClosed checks that the search key does
+// not reopen the search input once the screen shows results, so a search in
+// progress is never reset.
+//
+// TestSearchResultsScreenKeepsSearchBoxClosed 检查搜索屏有了结果之后，搜索键
+// 不再重开输入框，进行中的搜索不会被重置。
+func TestSearchResultsScreenKeepsSearchBoxClosed(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaPickKeys(t)
+	quietStdout(t)
+
+	media := newMediaSearchResultsPage(t)
+	media.searchQuery = "q"
+	media.HandleKey('f')
+	if media.searchMode != searchNone {
+		t.Fatalf("search mode %d, want the input closed", media.searchMode)
+	}
+	if media.searchQuery != "q" {
+		t.Fatalf("query %q, want q kept", media.searchQuery)
+	}
+}
+
+// TestPickModeSelectsResultAndOpensTree checks that the playlist edit key on a
+// search result opens the media tree to the right of the results with that
+// result already selected, and that escape drops the tree and keeps the
+// result.
+//
+// TestPickModeSelectsResultAndOpensTree 检查在搜索结果上按歌单编辑键会打开
+// 媒体库树到结果右侧，且该结果已被选中；esc 丢掉树并保留结果。
+func TestPickModeSelectsResultAndOpensTree(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaPickKeys(t)
+	quietStdout(t)
+
+	media := newMediaSearchResultsPage(t)
+	base := len(media.levels)
+	media.HandleKey('E')
+	if !media.pickMode {
+		t.Fatal("the playlist edit key did not open the tree picker")
+	}
+	if len(media.levels) != base+1 {
+		t.Fatalf("tree holds %d levels, want %d", len(media.levels), base+1)
+	}
+	if media.pickEntry.kind != mediaEntrySong {
+		t.Fatalf("picked kind %d, want a song", media.pickEntry.kind)
+	}
+	for _, entry := range media.levels[base].entries {
+		if entry.kind == mediaEntryAccount {
+			t.Fatal("the picker tree kept the account row")
+		}
+	}
+	results := media.levels[base-1]
+	entry, ok := entryAtCursor(&results)
+	if !ok {
+		t.Fatal("the search result level lost its cursor row")
+	}
+	if !media.rowMarked(results, entry, nil) {
+		t.Fatal("the picked search result is not marked")
+	}
+
+	media.HandleKey('\x1b')
+	if media.pickMode {
+		t.Fatal("escape left the tree picker open")
+	}
+	if len(media.levels) != base {
+		t.Fatalf("levels %d, want the %d of the search results", len(media.levels), base)
+	}
+	if media.rowMarked(results, entry, nil) {
+		t.Fatal("the pick mark survived the picker")
+	}
+}
+
+// TestPickModeEnterNeedsATarget checks that enter on a level that is neither a
+// playlist nor a local directory reports it instead of acting.
+//
+// TestPickModeEnterNeedsATarget 检查 enter 落在既非歌单也非本地目录的层上时会
+// 提示，而不是执行动作。
+func TestPickModeEnterNeedsATarget(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaPickKeys(t)
+	quietStdout(t)
+
+	media := newMediaSearchResultsPage(t)
+	media.HandleKey('E')
+	media.HandleKey(KeyEnter)
+	if media.status == "" {
+		t.Fatal("enter on the tree root reported nothing")
+	}
+	if media.download == nil {
+		t.Fatal("the media page lost its downloader")
+	}
+}
+
 // TestInitLeavesSearchScreen checks that a page switch back to the media page
 // drops the search screen and the search input, so typed keys reach the tree
 // again.
@@ -905,7 +1038,7 @@ func TestMediaPageDropsFrameRules(t *testing.T) {
 	if !strings.Contains(screen, "\x1b[2;1H\x1b[K") {
 		t.Fatal("the first list row is not on row 2")
 	}
-	if !strings.Contains(screen, "▣ row") {
+	if !strings.Contains(screen, "● row") {
 		t.Fatal("the row is missing from the list")
 	}
 }
@@ -930,7 +1063,7 @@ func TestIconSetFillsMediaDefaults(t *testing.T) {
 	if got := config.ActiveIcons.MediaSong; got != "X" {
 		t.Fatalf("song icon %q, want the override", got)
 	}
-	if got := config.ActiveIcons.MediaFolder; got != "▣" {
+	if got := config.ActiveIcons.MediaFolder; got != "●" {
 		t.Fatalf("folder icon %q, want the built-in glyph", got)
 	}
 }
@@ -1246,5 +1379,157 @@ func TestLyricTranslationAvailable(t *testing.T) {
 	GlobalConfig = &Config{App: AppConfig{HelpLanguage: "ja"}}
 	if lyricTranslationAvailable() {
 		t.Fatal("another interface offers the lyric translation")
+	}
+}
+
+// TestSearchScreenDrawsScopeColumn 检查搜索屏在输入阶段就画出左侧范围列，
+// 且树根不混进来。
+func TestSearchScreenDrawsScopeColumn(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	media := NewMedia(app)
+	media.view = onlineViewSearch
+	media.searchMode = searchOnline
+
+	screen := captureMediaView(t, media)
+	if !strings.Contains(screen, "歌曲") {
+		t.Fatal("the typing screen misses the search scope column")
+	}
+	if strings.Contains(screen, "我的音乐") {
+		t.Fatal("the tree root leaked into the typing screen")
+	}
+}
+
+// TestSearchScopeColumnStaysLeftAndWide 检查结果分组与详情层都打开后，
+// 范围列仍排在最左且宽度有余量。
+func TestSearchScopeColumnStaysLeftAndWide(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	media := NewMedia(app)
+	media.view = onlineViewSearch
+	media.levels = []mediaLevel{
+		searchScopeLevel("搜索: q"),
+		{entries: []mediaEntry{{name: strings.Repeat("歌", 40), kind: mediaEntrySong}}},
+		{entries: []mediaEntry{{name: strings.Repeat("曲", 40), kind: mediaEntrySong}}},
+	}
+
+	geoms, _ := media.planColumns(80)
+	if len(geoms) < 2 {
+		t.Fatalf("scope column collapsed, %d columns left", len(geoms))
+	}
+	if geoms[0].x != 1 {
+		t.Fatalf("scope column starts at %d, want 1", geoms[0].x)
+	}
+	if geoms[0].width < searchScopeMinWidth {
+		t.Fatalf("scope column width %d, want at least %d", geoms[0].width, searchScopeMinWidth)
+	}
+}
+
+// TestCursorRowHighlightExtendsPastName 检查光标行的白色框在名字右侧
+// 延伸 cursorRowPad 列。
+func TestCursorRowHighlightExtendsPastName(t *testing.T) {
+	out := drawColumnCell(1, 12, 1, "● 歌曲", "\x1b[7m", true, false)
+	if !strings.Contains(out, "● 歌曲  \x1b[0m") {
+		t.Fatalf("cursor box does not extend past the name: %q", out)
+	}
+}
+
+// TestSearchScopeRowBoxExtendsLeft 检查搜索范围列每行左侧留出两列空白、
+// 文字右移，白色框从列首开始并向左盖过图标。
+func TestSearchScopeRowBoxExtendsLeft(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	media := NewMedia(app)
+	geom := mediaGeometry{x: 1, width: 12, col: searchScopeLevel("搜索: q"), namePad: 0}
+	out := media.drawMediaRow(geom, 0, false, true, nil, 10)
+	if !strings.Contains(out, "\x1b[7m  ● 歌曲") {
+		t.Fatalf("scope row box does not extend left: %q", out)
+	}
+}
+
+// TestRootCursorBoxExtendsLeft 检查媒体库根目录列在内容之外加宽，
+// 光标白色框从列首开始并向左盖过图标。
+func TestRootCursorBoxExtendsLeft(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	media := NewMedia(app)
+	root := mediaLevel{pinAccount: true}
+	root.setLevelEntries([]mediaEntry{{name: "我的音乐", kind: mediaEntryFolder}})
+	media.levels = []mediaLevel{root}
+
+	geoms, _ := media.planColumns(80)
+	if len(geoms) != 1 {
+		t.Fatalf("root renders %d columns, want 1", len(geoms))
+	}
+	pad := nameDisplayPad(media.nameDisplayMode, levelFileNames(media.levels[0].entries))
+	full := media.columnContentWidth(media.levels[0], pad)
+	if geoms[0].width != full+leftColumnExtraWidth {
+		t.Fatalf("root column width %d, want %d", geoms[0].width, full+leftColumnExtraWidth)
+	}
+	out := media.drawMediaRow(geoms[0], 0, false, true, nil, 10)
+	if !strings.Contains(out, "\x1b[7m  ") {
+		t.Fatalf("root cursor box does not extend left: %q", out)
+	}
+}
+
+// TestReadonlyPlaylistRowIcon checks that a playlist row the account cannot
+// modify wears the readonly icon while an own playlist keeps the playlist icon.
+//
+// TestReadonlyPlaylistRowIcon 检查账号无法修改的歌单行用只读图标，
+// 自己的歌单保持歌单图标。
+func TestReadonlyPlaylistRowIcon(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	old := GlobalConfig
+	GlobalConfig = &Config{}
+	t.Cleanup(func() { GlobalConfig = old })
+
+	media := NewMedia(&App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()})
+	if got := media.iconFor(mediaEntry{kind: mediaEntryPlaylist, trackID: 1, readonly: true}); got != "●" {
+		t.Fatalf("readonly playlist icon = %q, want the dot", got)
+	}
+	if got := media.iconFor(mediaEntry{kind: mediaEntryPlaylist, trackID: 1}); got != "☰" {
+		t.Fatalf("own playlist icon = %q, want the playlist glyph", got)
+	}
+}
+
+// TestSearchBackKeyStaysOnTheScreen checks that the back key never leaves the
+// search screen: it steps out of a result category and stops at the scope
+// column, where only esc and tab leave the screen.
+//
+// TestSearchBackKeyStaysOnTheScreen 检查退回键从不离开搜索屏：
+// 它退出结果分组并停在范围列，离屏只用 esc 与 tab。
+func TestSearchBackKeyStaysOnTheScreen(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	useMediaSearchKeys(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchMode = searchNone
+	media.levels = []mediaLevel{
+		searchScopeLevel("搜索: q"),
+		{title: "songs", entries: []mediaEntry{{name: "s", kind: mediaEntrySong}}},
+	}
+
+	media.navExitDir()
+	if media.view != onlineViewSearch || len(media.levels) != 1 {
+		t.Fatalf("the back key left the category wrongly: view=%d levels=%d", media.view, len(media.levels))
+	}
+	media.navExitDir()
+	if media.view != onlineViewSearch {
+		t.Fatal("the back key left the search screen")
+	}
+	if len(media.levels) != 1 {
+		t.Fatalf("the back key dropped the scope column: %d", len(media.levels))
+	}
+	media.escapeBack()
+	if media.view != onlineViewTree {
+		t.Fatal("esc did not leave the search screen")
 	}
 }

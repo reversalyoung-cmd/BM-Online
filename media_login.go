@@ -19,7 +19,7 @@ func (o *Media) startLogin() {
 	o.redraw()
 	go func() {
 		key, err := o.client.LoginQRKey()
-		o.app.actionQueue <- func() {
+		o.app.enqueueAction(func() {
 			if o.view != onlineViewQR {
 				return
 			}
@@ -39,7 +39,7 @@ func (o *Media) startLogin() {
 			o.qrMessage = uiText("Scan with the NetEase Cloud Music app", "请用网易云音乐 App 扫码")
 			o.qrPolled = time.Now()
 			o.redraw()
-		}
+		})
 	}()
 }
 
@@ -77,10 +77,10 @@ func (o *Media) Tick() {
 	key := o.qrKey
 	go func() {
 		code, err := o.client.LoginQRCheck(key)
-		o.app.actionQueue <- func() {
+		o.app.enqueueAction(func() {
 			o.qrPolling = false
 			o.applyQRCode(code, err)
-		}
+		})
 	}()
 }
 

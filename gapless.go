@@ -238,7 +238,6 @@ func (q *gaplessQueue) takeErrored() (string, error) {
 	e := q.erroredErr
 	q.erroredPath = ""
 	q.erroredErr = nil
-	q.erroredErr = nil
 	return p, e
 }
 
@@ -260,16 +259,18 @@ func (a *App) tickPlayback() {
 		}
 	}
 
-	a.prepareNextIfNeeded()
+	if a.playMode == 0 {
+		return
+	}
+	speaker.Lock()
+	pos := a.player.streamer.Position()
+	total := a.player.streamer.Len()
+	speaker.Unlock()
 
-	if a.playMode != 0 {
-		speaker.Lock()
-		pos := a.player.streamer.Position()
-		total := a.player.streamer.Len()
-		speaker.Unlock()
-		if total > 0 && pos >= total {
-			a.handleAutoAdvance()
-		}
+	a.prepareNextIfNeeded(pos, total)
+
+	if total > 0 && pos >= total {
+		a.handleAutoAdvance()
 	}
 }
 
@@ -287,12 +288,12 @@ func (a *App) computeNextPath(currentPath string) (string, bool) {
 	}
 	switch a.playMode {
 	case 1:
-		return a.Playlist[(idx+1)%len(a.Playlist)], true
+		return a.nextPlayablePath((idx + 1) % len(a.Playlist))
 	case 2:
 		if a.isNavigatingHistory && a.historyIndex >= 0 && a.historyIndex < len(a.playHistory)-1 {
-			return a.playHistory[a.historyIndex+1], true
+			return a.nextPlayableHistory(a.historyIndex + 1)
 		}
-		return a.Playlist[a.pickRandomIndex(currentPath)], true
+		return a.nextPlayablePath(a.pickRandomIndex(currentPath))
 	default:
 		return "", false
 	}
@@ -302,10 +303,13 @@ func (a *App) computeNextPath(currentPath string) (string, bool) {
 // one is within the predecode window of its end. Same-rate songs are queued
 // into the gapless queue for a seamless handoff; songs needing a sample-rate
 // change are held for the advance path, which still skips the decode wait.
+// The position and the length come from the caller, so one speaker lock per
+// tick serves both this and the end-of-song check.
 //
 // prepareNextIfNeeded 在当前歌曲进入预解码窗口后于后台解码下一首。采样率相同的
 // 歌曲排入无缝队列；需要变更采样率的歌曲暂存给推进路径，仍然省去解码等待。
-func (a *App) prepareNextIfNeeded() {
+// 位置与总长由调用方传入，一次 speaker 锁同时服务本函数与曲终检查。
+func (a *App) prepareNextIfNeeded(pos, total int) {
 	if a.player == nil || a.player.queue == nil {
 		return
 	}
@@ -313,10 +317,6 @@ func (a *App) prepareNextIfNeeded() {
 		return
 	}
 
-	speaker.Lock()
-	pos := a.player.streamer.Position()
-	total := a.player.streamer.Len()
-	speaker.Unlock()
 	if total <= 0 || pos > total {
 		return
 	}
@@ -345,12 +345,14 @@ func (a *App) prepareNextIfNeeded() {
 	go func() {
 		dec, format, err := a.decodeAudioSource(path)
 		if err != nil {
-			a.actionQueue <- func() {
-				a.MarkFileAsCorrupted(path)
+			a.enqueueAction(func() {
+				if !isNetworkFailure(err) {
+					a.MarkFileAsCorrupted(path)
+				}
 				a.pendingMu.Lock()
 				a.pendingPreparing = false
 				a.pendingMu.Unlock()
-			}
+			})
 			return
 		}
 
@@ -425,11 +427,10 @@ func (a *App) handleAutoAdvance() {
 		return
 	}
 	if ep, epErr := q.takeErrored(); ep != "" {
-		if isNetworkFailure(epErr) {
-			a.resumeSongAfterNetwork(ep)
-			return
-		}
 		a.MarkFileAsCorrupted(ep)
+		if epErr != nil {
+			a.sendErrorNotification(uiText("Playback failed: ", "播放失败：") + epErr.Error())
+		}
 	}
 	if a.advancing.Swap(true) {
 		return
@@ -523,9 +524,7 @@ func (a *App) finishAutoSongSwitch(path string) {
 		}
 	}
 	if len(a.Playlist) > 1 {
-		title, artist, _ := getSongMetadata(path)
-		coverPath := saveCoverArt(path)
-		a.sendNotification(artist, title, coverPath)
+		a.notifySongChange(path)
 	}
 }
 

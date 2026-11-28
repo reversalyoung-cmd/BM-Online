@@ -328,7 +328,7 @@ func (p *PlayerPage) loadLyricsFor(songPath string) {
 		} else {
 			doc, err = embeddedLyrics(songPath)
 		}
-		p.app.actionQueue <- func() {
+		p.app.enqueueAction(func() {
 			if p.lyrics.gen != gen {
 				return
 			}
@@ -340,17 +340,22 @@ func (p *PlayerPage) loadLyricsFor(songPath string) {
 			p.lyrics.lines = doc.Lines
 			p.lyrics.synced = doc.Synced
 			p.app.refreshCurrentView()
-		}
+		})
 	}()
 }
 
 // loadSongLyrics returns the lyrics of an online song, preferring the cache so
-// an offline replay still shows them.
+// an offline replay still shows them. Without network only the cache counts
+// and no request is sent.
 //
 // loadSongLyrics 返回在线歌曲歌词，优先读缓存，离线重播仍能显示。
+// 无网络时只认缓存，不发请求。
 func (a *App) loadSongLyrics(song ncm.SongItem) (ncm.Lyrics, error) {
 	if doc, ok := loadCachedLyrics(song.ID); ok {
 		return doc, nil
+	}
+	if a.offlineMode {
+		return ncm.Lyrics{}, ncm.ErrNoLyrics
 	}
 	doc, err := a.ncmClient.SongLyrics(song.ID)
 	if err == nil && len(doc.Lines) > 0 {

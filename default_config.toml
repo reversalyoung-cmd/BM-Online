@@ -462,6 +462,14 @@ radar_playlist_id = 3136952023
     # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。
     # 不含 " - " 分隔符的名称始终原样显示。
     NameDisplay = ["."]
+
+    # Open the playlist edit mode - the yazi style file manager for the
+    # account playlists. The mode marks rows and cuts, copies, pastes and
+    # deletes them with the keys of [keymap.media.EditMode].
+    #
+    # 打开歌单编辑模式 - 管理账号歌单的 yazi 风格文件管理界面。
+    # 该模式标记行，并用 [keymap.media.EditMode] 的按键剪切、复制、粘贴与删除。
+    PlaylistEdit = ["ctrl+e", "shift+e", "alt+x", "ctrl+y"]
     
     # Search mode keybindings.
     #
@@ -484,6 +492,51 @@ radar_playlist_id = 3136952023
       #
       # 搜索框退格。
       SearchBackspace = ["backspace"]
+
+    # Playlist edit mode keybindings - x cuts, y copies, p pastes, ctrl+a
+    # marks all rows and shift+d or z delete. Cut, delete and paste do nothing
+    # on Daily Recommendations and Personal Radar. Pasting songs into a playlist
+    # adds them; a cut paste also removes them from the source playlist.
+    #
+    # 歌单编辑模式快捷键 - x 剪切，y 复制，p 粘贴，ctrl+a 标记全部行，
+    # shift+d 与 z 删除。剪切、删除与粘贴对每日推荐和私人雷达禁用。
+    # 歌曲粘贴进歌单会追加，剪切粘贴同时从源歌单移除。
+    [keymap.media.EditMode]
+
+      # Leave the playlist edit mode.
+      #
+      # 退出歌单编辑模式。
+      Exit = ["esc", "ctrl+c"]
+
+      # Cut the marked rows.
+      #
+      # 剪切已标记的行。
+      Cut = ["x"]
+
+      # Copy the marked rows.
+      #
+      # 复制已标记的行。
+      Copy = ["y"]
+
+      # Paste into the current playlist.
+      #
+      # 粘贴到当前歌单。
+      Paste = ["p"]
+
+      # Mark or unmark the row under the cursor.
+      #
+      # 标记或取消标记光标处的行。
+      Select = ["space"]
+
+      # Mark or unmark every row of the current level.
+      #
+      # 标记或取消当前层的全部行。
+      SelectAll = ["ctrl+a"]
+
+      # Delete the marked rows.
+      #
+      # 删除已标记的行。
+      Delete = ["shift+d", "z"]
 
   # Playlist page keybindings.
   #
@@ -589,23 +642,29 @@ notifications_on = "🕭"
 notifications_off = "✗"
 
 # Media page icons - one glyph per row type, all display width 1.
-# Every icon is filled and has the same visual weight, so a column never mixes
+# Every icon has the same visual weight, so a column never mixes
 # one small light glyph with one big heavy glyph.
 #
 # 媒体库页面图标 - 每种行一个字符，显示宽度都是 1。
-# 图标都是实心且视觉重量一致，同一列中不会混入又小又轻的字符。
+# 图标视觉重量一致，同一列中不会混入又小又轻的字符。
 media_song = "♪"
-media_local_root = "■"
-media_folder = "▣"
+media_local_root = "●"
+media_folder = "●"
 media_playlist = "☰"
-media_liked = "♥"
-media_daily = "★"
-media_radar = "⚑"
-media_album = "▤"
-media_account_in = "✉"
+
+# Playlist row the account cannot modify - a subscribed playlist of another
+# user.
+#
+# 账号无法修改的歌单行 - 收藏的别人歌单。
+media_playlist_readonly = "●"
+media_liked = "●"
+media_daily = "●"
+media_radar = "●"
+media_album = "☰"
+media_account_in = "●"
 media_account_out = "✕"
-media_search_cat = "◆"
-media_unknown = "▸"
+media_search_cat = "●"
+media_unknown = "●"
 
 [icons.xterm-ghostty]
 play = "▶"

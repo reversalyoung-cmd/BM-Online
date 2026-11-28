@@ -74,6 +74,15 @@ var helpDescriptions = map[string][2]string{
 	"Media.ConfirmSearch":   {"Confirm search, keep the filter", "确认搜索，保留过滤"},
 	"Media.EscapeSearch":    {"Close the search box, then clear the filter", "关闭搜索框，再按一次清除过滤"},
 	"Media.SearchBackspace": {"Delete search character", "删除搜索字符"},
+
+	"Media.PlaylistEdit": {"Open the playlist edit mode", "打开歌单编辑模式"},
+	"Media.Exit":         {"Leave the playlist edit mode", "退出歌单编辑模式"},
+	"Media.Cut":          {"Cut the marked rows", "剪切已标记的行"},
+	"Media.Copy":         {"Copy the marked rows", "复制已标记的行"},
+	"Media.Paste":        {"Paste into the current playlist", "粘贴到当前歌单"},
+	"Media.Select":       {"Mark or unmark the row", "标记或取消标记"},
+	"Media.SelectAll":    {"Mark or unmark the whole level", "标记或取消整层"},
+	"Media.Delete":       {"Delete the marked rows", "删除已标记的行"},
 }
 
 // helpSectionTitles holds the English and Chinese names of the help page sections.
@@ -84,6 +93,7 @@ var helpSectionTitles = map[string][2]string{
 	"Player":   {"Player", "播放器"},
 	"PlayList": {"PlayList", "播放列表"},
 	"Media":    {"Media", "媒体库"},
+	"Edit":     {"Playlist Edit", "歌单编辑"},
 }
 
 // helpDescription returns the localized label for a keymap action, falling back
@@ -164,16 +174,16 @@ func collectHelpBlocks() []helpBlock {
 		for i := range v.NumField() {
 			field := v.Field(i)
 			action := t.Field(i).Name
-			if keys, ok := field.Interface().(Key); ok {
+			if keys, ok := reflect.TypeAssert[Key](field); ok {
 				block.rows = append(block.rows, helpRow{
 					name: helpDescription(section, action),
 					keys: strings.Join(keys, ", "),
 				})
-			} else if searchMode, ok := field.Interface().(SearchModeKeymap); ok {
+			} else if searchMode, ok := reflect.TypeAssert[SearchModeKeymap](field); ok {
 				sv := reflect.ValueOf(searchMode)
 				st := sv.Type()
 				for j := range sv.NumField() {
-					if keys, ok := sv.Field(j).Interface().(Key); ok {
+					if keys, ok := reflect.TypeAssert[Key](sv.Field(j)); ok {
 						subAction := st.Field(j).Name
 						block.rows = append(block.rows, helpRow{
 							name:   helpDescription(section, subAction),
@@ -186,6 +196,25 @@ func collectHelpBlocks() []helpBlock {
 		}
 		blocks = append(blocks, block)
 	}
+
+	edit := helpBlock{title: helpTitle("Edit")}
+	edit.rows = append(edit.rows, helpRow{
+		name: helpDescription("Media", "PlaylistEdit"),
+		keys: strings.Join(GlobalConfig.Keymap.Media.PlaylistEdit, ", "),
+	})
+	ev := reflect.ValueOf(GlobalConfig.Keymap.Media.Edit)
+	et := ev.Type()
+	for i := range ev.NumField() {
+		field := ev.Field(i)
+		action := et.Field(i).Name
+		if keys, ok := reflect.TypeAssert[Key](field); ok {
+			edit.rows = append(edit.rows, helpRow{
+				name: helpDescription("Media", action),
+				keys: strings.Join(keys, ", "),
+			})
+		}
+	}
+	blocks = append(blocks, edit)
 	return blocks
 }
 
@@ -366,7 +395,7 @@ func renderHelpLine(y, x, colWidth, keysWidth int, line helpLine) {
 //
 // overlayOpen 判断快捷键帮助页或退出确认提示是否正在显示。
 func (a *App) overlayOpen() bool {
-	return a.helpOpen || a.confirmQuitOpen
+	return a.helpOpen || a.confirmQuitOpen || a.confirmOpen
 }
 
 // redrawOverlay redraws the topmost overlay on top of whatever the page just
@@ -380,6 +409,8 @@ func (a *App) redrawOverlay() {
 		a.drawHelpPage()
 	} else if a.confirmQuitOpen {
 		a.drawQuitPrompt()
+	} else if a.confirmOpen {
+		a.drawConfirmPrompt()
 	}
 }
 
@@ -416,12 +447,6 @@ func wantsQuitConfirm(page Page) bool {
 	return quitPromptFits(w, h)
 }
 
-// handleOverlayKey processes a key while the keyboard shortcuts help page or the
-// quit confirmation prompt is open. Both overlays are modal and consume every
-// key. The return value reports whether the application should quit.
-//
-// handleOverlayKey 处理快捷键帮助页或退出确认提示打开时的按键。
-// 两个浮层均为模态并消费所有按键，返回值表示应用程序是否应退出。
 // pageIndexForKey returns the index of the page the key jumps to directly, or
 // -1 when the key is not one of the direct page shortcuts.
 //
@@ -440,7 +465,34 @@ func pageIndexForKey(key rune) int {
 	return -1
 }
 
+// handleOverlayKey processes a key while a modal overlay is open: the keyboard
+// shortcuts help page, the quit confirmation prompt or the confirmation box.
+// Every overlay consumes all keys. The return value reports whether the
+// application should quit.
+//
+// handleOverlayKey 处理模态浮层打开时的按键：快捷键帮助页、
+// 退出确认提示或确认框。每个浮层都消费所有按键。
+// 返回值表示应用程序是否应退出。
 func (a *App) handleOverlayKey(key rune) bool {
+	if a.confirmOpen {
+		if key == KeyEnter {
+			action := a.confirmAction
+			a.confirmOpen = false
+			a.confirmAction = nil
+			if action != nil {
+				action()
+			} else {
+				a.pages[a.currentPageIndex].View()
+			}
+			return false
+		}
+		if key == '\x1b' || IsKey(key, GlobalConfig.Keymap.Global.Quit) {
+			a.confirmOpen = false
+			a.confirmAction = nil
+			a.pages[a.currentPageIndex].View()
+		}
+		return false
+	}
 	if a.confirmQuitOpen {
 		if key == KeyEnter {
 			return true
@@ -541,27 +593,124 @@ func (a *App) drawHelpPage() {
 	fmt.Printf("\x1b[%d;%dH\x1b[90m%s\x1b[0m", h, hintX, hint)
 }
 
-// buildQuitKeysLine renders the quit prompt key hint sized to fit the given
-// width, dropping the action words when space is tight.
+// buildPromptKeysLine renders the confirm and cancel key hint of a prompt box
+// sized to fit the given width, dropping the action words when space is tight.
 //
-// buildQuitKeysLine 在给定宽度内渲染退出提示的按键行，
+// buildPromptKeysLine 在给定宽度内渲染提示框的确认与取消按键行，
 // 空间不足时省略动作词。
-func buildQuitKeysLine(width int, confirmKey, cancelKey string) string {
-	suffixConfirm := uiText(" Quit", " 退出")
-	suffixCancel := uiText(" Cancel", " 取消")
+func buildPromptKeysLine(width int, confirmKey, confirmLabel, cancelKey, cancelLabel string) string {
 	gap := 6
-	total := runewidth.StringWidth(confirmKey+suffixConfirm) + gap + runewidth.StringWidth(cancelKey+suffixCancel)
+	total := runewidth.StringWidth(confirmKey+confirmLabel) + gap + runewidth.StringWidth(cancelKey+cancelLabel)
 	if total > width {
-		suffixConfirm = ""
-		suffixCancel = ""
+		confirmLabel = ""
+		cancelLabel = ""
 		gap = 2
 		total = runewidth.StringWidth(confirmKey) + gap + runewidth.StringWidth(cancelKey)
 	}
 	pad := max((width-total)/2, 0)
 	tail := max(width-total-pad, 0)
 	return strings.Repeat(" ", pad) +
-		"\x1b[32m" + confirmKey + "\x1b[0m" + suffixConfirm + strings.Repeat(" ", gap) +
-		"\x1b[32m" + cancelKey + "\x1b[0m" + suffixCancel + strings.Repeat(" ", tail)
+		"\x1b[32m" + confirmKey + "\x1b[0m" + confirmLabel + strings.Repeat(" ", gap) +
+		"\x1b[32m" + cancelKey + "\x1b[0m" + cancelLabel + strings.Repeat(" ", tail)
+}
+
+// buildQuitKeysLine renders the quit prompt key hint sized to fit the given
+// width, dropping the action words when space is tight.
+//
+// buildQuitKeysLine 在给定宽度内渲染退出提示的按键行，
+// 空间不足时省略动作词。
+func buildQuitKeysLine(width int, confirmKey, cancelKey string) string {
+	return buildPromptKeysLine(width, confirmKey, uiText(" Quit", " 退出"), cancelKey, uiText(" Cancel", " 取消"))
+}
+
+// wrapToWidth breaks one message into lines that fit the given display width.
+// Whole words stay on one line where possible; a word wider than the box is
+// broken by character.
+//
+// wrapToWidth 把一条消息拆成适合给定显示宽度的行。能保住的词留在同一行；
+// 超过方框宽度的词按字符断开。
+func wrapToWidth(text string, width int) []string {
+	if width <= 0 {
+		return []string{""}
+	}
+	var lines []string
+	var current strings.Builder
+	currentWidth := 0
+	flush := func() {
+		lines = append(lines, current.String())
+		current.Reset()
+		currentWidth = 0
+	}
+	for word := range strings.SplitSeq(text, " ") {
+		wordWidth := runewidth.StringWidth(word)
+		if wordWidth > width {
+			if currentWidth > 0 {
+				flush()
+			}
+			for _, r := range word {
+				rw := runewidth.RuneWidth(r)
+				if currentWidth+rw > width {
+					flush()
+				}
+				current.WriteRune(r)
+				currentWidth += rw
+			}
+			continue
+		}
+		if currentWidth > 0 && currentWidth+1+wordWidth > width {
+			flush()
+		}
+		if currentWidth > 0 {
+			current.WriteByte(' ')
+			currentWidth++
+		}
+		current.WriteString(word)
+		currentWidth += wordWidth
+	}
+	if current.Len() > 0 || len(lines) == 0 {
+		flush()
+	}
+	return lines
+}
+
+// drawPromptBox renders a modal box with one message and one key line centred
+// over the current page. The box grows with the message and only overwrites
+// the columns it occupies.
+//
+// drawPromptBox 在当前页面之上居中渲染带一条消息与一条按键行的模态框。
+// 方框随消息增高，只覆写它占用的列。
+func (a *App) drawPromptBox(msg string, keys func(inner int) string) {
+	a.beginFrame()
+	defer a.endFrame()
+	w, h, err := term.GetSize(int(os.Stdout.Fd()))
+	if err != nil {
+		w, h = 80, 24
+	}
+	if !quitPromptFits(w, h) {
+		return
+	}
+	const boxW = 38
+	width := min(boxW, w)
+	inner := width - 2
+	msgLines := wrapToWidth(msg, inner)
+	maxLines := max(h-4, 1)
+	if len(msgLines) > maxLines {
+		msgLines = msgLines[:maxLines]
+		msgLines[maxLines-1] = truncateToWidthFromStart(msgLines[maxLines-1]+"...", inner)
+	}
+	boxH := len(msgLines) + 4
+	left := max((w-width)/2, 0) + 1
+	top := max((h-boxH)/2, 0) + 1
+	fmt.Printf("\x1b[%d;%dH\x1b[90m┌%s┐\x1b[0m", top, left, strings.Repeat("─", inner))
+	for i, line := range msgLines {
+		lineWidth := runewidth.StringWidth(line)
+		pad := max((inner-lineWidth)/2, 0)
+		row := strings.Repeat(" ", pad) + line + strings.Repeat(" ", max(inner-lineWidth-pad, 0))
+		fmt.Printf("\x1b[%d;%dH\x1b[90m│\x1b[0m\x1b[1m%s\x1b[0m\x1b[90m│\x1b[0m", top+1+i, left, row)
+	}
+	fmt.Printf("\x1b[%d;%dH\x1b[90m│%s│\x1b[0m", top+1+len(msgLines), left, strings.Repeat(" ", inner))
+	fmt.Printf("\x1b[%d;%dH\x1b[90m│\x1b[0m%s\x1b[90m│\x1b[0m", top+2+len(msgLines), left, keys(inner))
+	fmt.Printf("\x1b[%d;%dH\x1b[90m└%s┘\x1b[0m", top+3+len(msgLines), left, strings.Repeat("─", inner))
 }
 
 // drawQuitPrompt renders the modal quit confirmation prompt centered over the
@@ -570,43 +719,39 @@ func buildQuitKeysLine(width int, confirmKey, cancelKey string) string {
 // drawQuitPrompt 在当前页面之上居中渲染模态的退出确认提示，
 // 只覆写方框占用的列。
 func (a *App) drawQuitPrompt() {
-	a.beginFrame()
-	defer a.endFrame()
-	w, h, err := term.GetSize(int(os.Stdout.Fd()))
-	if err != nil {
-		w, h = 80, 24
-	}
-
 	confirmKey := "enter"
 	cancelKey := "esc"
 	if keys := GlobalConfig.Keymap.Global.Quit; len(keys) > 0 {
 		cancelKey = keys[0]
 	}
+	a.drawPromptBox(uiText("Are you sure you want to quit?", "确定要退出吗？"), func(inner int) string {
+		return buildQuitKeysLine(inner, confirmKey, cancelKey)
+	})
+}
 
-	if !quitPromptFits(w, h) {
-		return
+// openConfirm shows the modal confirmation box with one question and runs the
+// action when the user confirms with enter.
+//
+// openConfirm 显示带一个问题的模态确认框，用户按 enter 确认后执行动作。
+func (a *App) openConfirm(text string, action func()) {
+	a.confirmText = text
+	a.confirmAction = action
+	a.confirmOpen = true
+	a.drawConfirmPrompt()
+}
+
+// drawConfirmPrompt renders the modal confirmation box centered over the
+// current page, overwriting only the columns the box occupies.
+//
+// drawConfirmPrompt 在当前页面之上居中渲染模态确认框，
+// 只覆写方框占用的列。
+func (a *App) drawConfirmPrompt() {
+	confirmKey := "enter"
+	cancelKey := "esc"
+	if keys := GlobalConfig.Keymap.Global.Quit; len(keys) > 0 {
+		cancelKey = keys[0]
 	}
-
-	const boxW = 38
-	const boxH = 5
-	width := min(boxW, w)
-	inner := width - 2
-	left := max((w-width)/2, 0) + 1
-	top := max((h-boxH)/2, 0) + 1
-
-	fmt.Printf("\x1b[%d;%dH\x1b[90m┌%s┐\x1b[0m", top, left, strings.Repeat("─", inner))
-
-	msg := uiText("Are you sure you want to quit?", "确定要退出吗？")
-	msg = truncateToWidthFromStart(msg, inner)
-	msgWidth := runewidth.StringWidth(msg)
-	msgPad := max((inner-msgWidth)/2, 0)
-	msgLine := strings.Repeat(" ", msgPad) + msg + strings.Repeat(" ", max(inner-msgWidth-msgPad, 0))
-	fmt.Printf("\x1b[%d;%dH\x1b[90m│\x1b[0m\x1b[1m%s\x1b[0m\x1b[90m│\x1b[0m", top+1, left, msgLine)
-
-	fmt.Printf("\x1b[%d;%dH\x1b[90m│%s│\x1b[0m", top+2, left, strings.Repeat(" ", inner))
-
-	keysLine := buildQuitKeysLine(inner, confirmKey, cancelKey)
-	fmt.Printf("\x1b[%d;%dH\x1b[90m│\x1b[0m%s\x1b[90m│\x1b[0m", top+3, left, keysLine)
-
-	fmt.Printf("\x1b[%d;%dH\x1b[90m└%s┘\x1b[0m", top+4, left, strings.Repeat("─", inner))
+	a.drawPromptBox(a.confirmText, func(inner int) string {
+		return buildPromptKeysLine(inner, confirmKey, uiText(" Confirm", " 确认"), cancelKey, uiText(" Cancel", " 取消"))
+	})
 }

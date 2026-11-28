@@ -59,13 +59,15 @@ func (t idxTrack) songItem() ncm.SongItem {
 	}
 }
 
-// idxPlaylist is one playlist folder of the tree.
+// idxPlaylist is one playlist folder of the tree. owned marks a playlist of
+// the logged in account that can be modified.
 //
-// idxPlaylist 是树中的一个歌单文件夹。
+// idxPlaylist 是树中的一个歌单文件夹。owned 标记登录账号可修改的歌单。
 type idxPlaylist struct {
 	id     int64
 	name   string
 	count  int
+	owned  bool
 	tracks []idxTrack
 	loaded bool
 	stale  bool
@@ -202,8 +204,12 @@ func (ix *onlineIndex) loadAll() {
 				}
 				id, _ := strconv.ParseInt(fields[0], 10, 64)
 				count, _ := strconv.ParseInt(fields[2], 10, 64)
+				owned := true
+				if len(fields) > 3 {
+					owned, _ = strconv.ParseBool(fields[3])
+				}
 				ix.byID[id] = len(ix.playlists)
-				ix.playlists = append(ix.playlists, idxPlaylist{id: id, name: fields[1], count: int(count)})
+				ix.playlists = append(ix.playlists, idxPlaylist{id: id, name: fields[1], count: int(count), owned: owned})
 			}
 		}
 	}
@@ -315,7 +321,7 @@ func (ix *onlineIndex) saveUser() {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\t%d\n", sanitizeField(ix.userName), ix.userID)
 	for _, pl := range ix.playlists {
-		fmt.Fprintf(&b, "%d\t%s\t%d\n", pl.id, sanitizeField(pl.name), pl.count)
+		fmt.Fprintf(&b, "%d\t%s\t%d\t%t\n", pl.id, sanitizeField(pl.name), pl.count, pl.owned)
 	}
 	os.WriteFile(filepath.Join(ix.dir, indexUserFile), []byte(b.String()), 0644)
 }
@@ -625,11 +631,31 @@ func (ix *onlineIndex) RefreshUser(client *ncm.Client) error {
 	ix.byID = make(map[int64]int)
 	for _, item := range items {
 		ix.byID[item.ID] = len(ix.playlists)
-		ix.playlists = append(ix.playlists, idxPlaylist{id: item.ID, name: item.Name, count: item.TrackCount})
+		ix.playlists = append(ix.playlists, idxPlaylist{id: item.ID, name: item.Name, count: item.TrackCount, owned: item.Owned})
 	}
 	ix.saveUser()
 	ix.mu.Unlock()
 	return nil
+}
+
+// RemovePlaylist drops one playlist from the account list, saves the list and
+// deletes the stored song file of the playlist.
+//
+// RemovePlaylist 从账号列表移除一个歌单，保存列表并删除该歌单的歌曲文件。
+func (ix *onlineIndex) RemovePlaylist(id int64) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	pos, ok := ix.byID[id]
+	if ok && pos >= 0 && pos < len(ix.playlists) && ix.playlists[pos].id == id {
+		ix.playlists = append(ix.playlists[:pos], ix.playlists[pos+1:]...)
+		ix.byID = make(map[int64]int, len(ix.playlists))
+		for i := range ix.playlists {
+			ix.byID[ix.playlists[i].id] = i
+		}
+		ix.saveUser()
+	}
+	delete(ix.standalone, id)
+	os.Remove(filepath.Join(ix.dir, tracksFileName(id)))
 }
 
 // fetchTracks loads the song list of one playlist and stores it.

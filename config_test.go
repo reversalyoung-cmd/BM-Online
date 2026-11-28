@@ -115,10 +115,73 @@ func TestMigrateConfigContent(t *testing.T) {
 //
 // TestMigrateConfigContentKeepsNewConfig 检查已是合并格式的配置原样通过。
 func TestMigrateConfigContentKeepsNewConfig(t *testing.T) {
-	content := "[keymap.media]\nPlaySong = [\"enter\"]\n"
+	content := "[keymap.media]\nPlaySong = [\"enter\"]\n\n[keymap.media.EditMode]\nExit = [\"esc\", \"ctrl+c\"]\n"
 	migrated, updated := migrateConfigContent(content)
 	if updated {
 		t.Errorf("migration touched a current config:\n%s", migrated)
+	}
+}
+
+// TestMigrateInsertsEditModeSection checks that a config file written before
+// the playlist edit mode gains its keymap section and that a second run keeps
+// the file unchanged.
+//
+// TestMigrateInsertsEditModeSection 检查早于歌单编辑模式的配置文件
+// 补上按键节，第二次运行不再改写。
+func TestMigrateInsertsEditModeSection(t *testing.T) {
+	migrated, updated := migrateConfigContent("[keymap.media]\nPlaySong = [\"enter\"]\n")
+	if !updated {
+		t.Fatal("migration reported no change")
+	}
+	if !strings.Contains(migrated, "[keymap.media.EditMode]") {
+		t.Fatalf("the edit mode section is missing:\n%s", migrated)
+	}
+	again, updated := migrateConfigContent(migrated)
+	if updated {
+		t.Errorf("the second migration still rewrote the config:\n%s", again)
+	}
+}
+
+// TestStringToRuneModifiers checks the modifier prefixes of the key strings:
+// ctrl is the control character, alt sets the high bit like the input reader
+// and shift is the upper case letter. A shift key stays case sensitive.
+//
+// TestStringToRuneModifiers 检查键字符串的修饰前缀：ctrl 是控制字符，
+// alt 像输入读取器一样置高位，shift 是大写字母。shift 键区分大小写。
+func TestStringToRuneModifiers(t *testing.T) {
+	if got, err := stringToRune("ctrl+e"); err != nil || got != 5 {
+		t.Fatalf("ctrl+e = %d, %v, want 5", got, err)
+	}
+	if got, err := stringToRune("alt+x"); err != nil || got != 'x'|0x80 {
+		t.Fatalf("alt+x = %d, %v, want %d", got, err, 'x'|0x80)
+	}
+	if got, err := stringToRune("shift+e"); err != nil || got != 'E' {
+		t.Fatalf("shift+e = %d, %v, want 'E'", got, err)
+	}
+	if IsKey('e', Key{"shift+e"}) {
+		t.Fatal("a shift key matched its lower case press")
+	}
+	if !IsKey('E', Key{"shift+e"}) {
+		t.Fatal("a shift key missed its own press")
+	}
+}
+
+// TestEditModeKeymapDefaults checks that the edit mode keys are filled in when
+// the config has none and that the defaults pass the conflict validation.
+//
+// TestEditModeKeymapDefaults 检查配置缺失时编辑模式按键被补上，
+// 且默认值通过冲突校验。
+func TestEditModeKeymapDefaults(t *testing.T) {
+	var keymap Keymap
+	applyMediaKeymapDefaults(&keymap)
+	if err := validateKeymap(keymap); err != nil {
+		t.Fatalf("default keymap rejected: %v", err)
+	}
+	if len(keymap.Media.PlaylistEdit) == 0 {
+		t.Fatal("PlaylistEdit has no default keys")
+	}
+	if len(keymap.Media.Edit.Cut) == 0 || len(keymap.Media.Edit.Delete) == 0 {
+		t.Fatal("the edit mode keys have no defaults")
 	}
 }
 
@@ -138,6 +201,37 @@ func TestMigrateHelpLanguage(t *testing.T) {
 	migrated, updated = migrateConfigContent("[app]\nhelp_language = \"zh\"\n")
 	if updated {
 		t.Errorf("migration touched an explicit zh setting:\n%s", migrated)
+	}
+}
+
+// TestMigrateIconDefaults checks that the media icons shipped as old defaults
+// become the current glyphs while icon values that differ from the old
+// defaults survive the migration.
+//
+// TestMigrateIconDefaults 检查旧随附默认的媒体库图标改为当前字符，
+// 与旧默认值不同的图标取值在迁移后保留。
+func TestMigrateIconDefaults(t *testing.T) {
+	migrated, updated := migrateConfigContent("[icons.default]\nmedia_liked = \"♥\"\nmedia_album = \"▤\"\nmedia_unknown = \"▸\"\n")
+	if !updated {
+		t.Fatal("migration reported no change")
+	}
+	lines := strings.Split(migrated, "\n")
+	if got, _, _ := sectionValue(lines, "[icons.default]", "media_liked"); got != `"●"` {
+		t.Errorf("media_liked = %s, want \"●\"", got)
+	}
+	if got, _, _ := sectionValue(lines, "[icons.default]", "media_album"); got != `"☰"` {
+		t.Errorf("media_album = %s, want \"☰\"", got)
+	}
+	if got, _, _ := sectionValue(lines, "[icons.default]", "media_unknown"); got != `"●"` {
+		t.Errorf("media_unknown = %s, want \"●\"", got)
+	}
+	migrated, updated = migrateConfigContent("[icons.default]\nmedia_liked = \"❤\"\n")
+	if updated {
+		t.Errorf("migration touched a custom icon:\n%s", migrated)
+	}
+	migrated, updated = migrateConfigContent("[icons.default]\nmedia_liked = \"●\"\nmedia_album = \"☰\"\n")
+	if updated {
+		t.Errorf("migration touched current icon defaults:\n%s", migrated)
 	}
 }
 
@@ -175,4 +269,23 @@ func sectionValue(lines []string, header, key string) (string, string, bool) {
 		}
 	}
 	return "", "", false
+}
+
+// TestMigrateEditDeleteKey checks that the old default delete keys of the
+// playlist edit mode become the new ones and that a custom value survives.
+//
+// TestMigrateEditDeleteKey 检查歌单编辑模式的旧默认删除键改为新值，
+// 自定义取值保留。
+func TestMigrateEditDeleteKey(t *testing.T) {
+	migrated, updated := migrateConfigContent("[keymap.media.EditMode]\nDelete = [\"d\", \"z\"]\n")
+	if !updated {
+		t.Fatal("migration reported no change")
+	}
+	if !strings.Contains(migrated, `Delete = ["shift+d", "z"]`) {
+		t.Fatalf("the delete keys did not migrate:\n%s", migrated)
+	}
+	migrated, updated = migrateConfigContent("[keymap.media.EditMode]\nDelete = [\"x\"]\n")
+	if updated {
+		t.Errorf("migration touched a custom delete binding:\n%s", migrated)
+	}
 }

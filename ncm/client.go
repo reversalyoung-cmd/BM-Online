@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,8 +25,16 @@ const (
 	ncmUAAPI     = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
 )
 
-// Client wraps the NetEase weapi and eapi endpoints with persistent cookies
+// Client wraps the NetEase weapi and eapi endpoints with persistent cookies.
+// Every request reads the cookie map and the account id while the response
+// merge and the login flow write them, and requests run on several goroutines
+// at once, so mu guards both.
+//
+// Client 封装网易云 weapi 与 eapi 端点，并持久化 cookie。每条请求都读取
+// cookie 映射与账号 id，响应合并与登录流程写入它们，而请求由多个协程
+// 同时发起，因此两者都由 mu 保护。
 type Client struct {
+	mu       sync.Mutex
 	cookies  map[string]string
 	deviceID string
 	uid      int64
@@ -70,13 +79,36 @@ type ArtistItem struct {
 	AlbumSize int    `json:"albumSize"`
 }
 
-// PlaylistItem holds metadata for one playlist of the logged in user
+// PlaylistItem holds metadata for one playlist of the logged in user. Owned
+// reports whether the playlist belongs to that account and can be modified.
+//
+// PlaylistItem 保存登录账号一个歌单的元数据。Owned 报告歌单是否属于
+// 该账号且可修改。
 type PlaylistItem struct {
 	ID         int64  `json:"id"`
 	Name       string `json:"name"`
 	CoverURL   string `json:"coverUrl"`
 	TrackCount int    `json:"trackCount"`
 	PlayCount  int64  `json:"playCount"`
+	Owned      bool   `json:"-"`
+}
+
+// playlistOwned reports whether one raw playlist record belongs to the given
+// account. The subscribed flag and a foreign creator both mark a playlist the
+// account cannot modify.
+//
+// playlistOwned 报告一个原始歌单记录是否属于给定账号。
+// 订阅标记与别人的创建者都标出账号无法修改的歌单。
+func playlistOwned(obj map[string]any, uid int64) bool {
+	if sub, ok := obj["subscribed"].(bool); ok && sub {
+		return false
+	}
+	if creator, ok := obj["creator"].(map[string]any); ok {
+		if id := int64FromAny(creator["userId"]); id != 0 && id != uid {
+			return false
+		}
+	}
+	return true
 }
 
 // ConfigDir returns the BM-online configuration directory under the user config home
@@ -145,10 +177,12 @@ func (c *Client) Save() error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
+	c.mu.Lock()
 	data, err := json.MarshalIndent(map[string]any{
 		"deviceId": c.deviceID,
 		"cookies":  c.cookies,
 	}, "", "  ")
+	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -157,7 +191,16 @@ func (c *Client) Save() error {
 
 // LoggedIn reports whether a login cookie is present
 func (c *Client) LoggedIn() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.cookies["MUSIC_U"] != ""
+}
+
+// currentUID returns the account id the session resolved.
+func (c *Client) currentUID() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.uid
 }
 
 // Account validates the current cookies and returns the account nickname
@@ -170,13 +213,16 @@ func (c *Client) Account() (string, error) {
 	if profile == nil {
 		return "", fmt.Errorf("not logged in")
 	}
+	c.mu.Lock()
 	c.uid = int64FromAny(profile["userId"])
+	c.mu.Unlock()
 	nickname, _ := profile["nickname"].(string)
 	return nickname, nil
 }
 
 // Logout clears the login cookies while keeping the anonymous device identity
 func (c *Client) Logout() error {
+	c.mu.Lock()
 	delete(c.cookies, "MUSIC_U")
 	delete(c.cookies, "MUSIC_A")
 	delete(c.cookies, "MUSIC_A_T")
@@ -185,18 +231,21 @@ func (c *Client) Logout() error {
 	delete(c.cookies, "MUSIC_SNS")
 	delete(c.cookies, "__csrf")
 	c.uid = 0
+	c.mu.Unlock()
 	return c.Save()
 }
 
 // UserPlaylists returns the playlists of the logged in account
 func (c *Client) UserPlaylists() ([]PlaylistItem, error) {
-	if c.uid == 0 {
+	uid := c.currentUID()
+	if uid == 0 {
 		if _, err := c.Account(); err != nil {
 			return nil, err
 		}
+		uid = c.currentUID()
 	}
 	body, err := c.post("/api/user/playlist", map[string]any{
-		"uid":    c.uid,
+		"uid":    uid,
 		"limit":  100,
 		"offset": 0,
 	}, false)
@@ -216,6 +265,7 @@ func (c *Client) UserPlaylists() ([]PlaylistItem, error) {
 		item.CoverURL, _ = obj["coverImgUrl"].(string)
 		item.TrackCount = int(int64FromAny(obj["trackCount"]))
 		item.PlayCount = int64FromAny(obj["playCount"])
+		item.Owned = playlistOwned(obj, c.uid)
 		out = append(out, item)
 	}
 	return out, nil
@@ -394,6 +444,7 @@ func (c *Client) SearchAlbums(keyword string, limit, offset int) ([]AlbumItem, i
 
 // SearchPlaylists searches playlists by keyword
 func (c *Client) SearchPlaylists(keyword string, limit, offset int) ([]PlaylistItem, int, error) {
+	uid := c.currentUID()
 	body, err := c.post("/api/cloudsearch/pc", map[string]any{
 		"s":      keyword,
 		"type":   1000,
@@ -422,6 +473,7 @@ func (c *Client) SearchPlaylists(keyword string, limit, offset int) ([]PlaylistI
 		item.CoverURL, _ = obj["coverImgUrl"].(string)
 		item.TrackCount = int(int64FromAny(obj["trackCount"]))
 		item.PlayCount = int64FromAny(obj["playCount"])
+		item.Owned = playlistOwned(obj, uid)
 		playlists = append(playlists, item)
 	}
 	return playlists, int(total), nil
@@ -930,6 +982,8 @@ func (c *Client) send(endpoint string, form url.Values, headers map[string]strin
 
 // mergeCookies stores Set-Cookie values from a response into the session
 func (c *Client) mergeCookies(cookies []*http.Cookie) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, ck := range cookies {
 		if ck.Name != "" {
 			c.cookies[ck.Name] = ck.Value
@@ -939,8 +993,10 @@ func (c *Client) mergeCookies(cookies []*http.Cookie) {
 
 // requestCookies builds the cookie map sent with a request
 func (c *Client) requestCookies(uri string) map[string]string {
+	c.mu.Lock()
 	cookie := make(map[string]string, len(c.cookies)+8)
 	maps.Copy(cookie, c.cookies)
+	c.mu.Unlock()
 	cookie["os"] = "pc"
 	cookie["osver"] = "Microsoft-Windows-10-Professional-build-19045-64bit"
 	cookie["appver"] = "3.1.17.204416"
@@ -967,14 +1023,14 @@ func (c *Client) eapiHeader(cookie map[string]string) map[string]string {
 		"versioncode": "140",
 		"buildver":    fmt.Sprintf("%d", time.Now().Unix()),
 		"resolution":  "1920x1080",
-		"__csrf":      c.cookies["__csrf"],
+		"__csrf":      cookie["__csrf"],
 		"channel":     "netease",
 		"requestId":   fmt.Sprintf("%d_%04d", time.Now().UnixMilli(), time.Now().UnixNano()%1000),
 	}
-	if v := c.cookies["MUSIC_U"]; v != "" {
+	if v := cookie["MUSIC_U"]; v != "" {
 		header["MUSIC_U"] = v
 	}
-	if v := c.cookies["MUSIC_A"]; v != "" {
+	if v := cookie["MUSIC_A"]; v != "" {
 		header["MUSIC_A"] = v
 	}
 	return header

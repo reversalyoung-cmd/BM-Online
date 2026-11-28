@@ -20,22 +20,29 @@ import (
 
 // Range stream tuning: the cache chunk granularity, how far the fetcher
 // fills ahead of the read position and how far chunks stay behind it, the
-// per-request retry count, and the stall limits. The stall timeout is the
-// longest pause without any byte before a fetch attempt fails; every byte
-// received resets it.
+// retry interval of a failed range request and its cap, the server failure
+// budget, and the stall limits. The read ahead is the buffering depth that
+// keeps the sound alive through an outage, so it stays large; the keep
+// behind only serves backward seeks and stays small. The stall timeout is
+// the longest pause without any byte before a fetch attempt fails; every
+// byte received resets it.
 //
 // 范围流调优参数：缓存块粒度、抓取器在读位置前方填充的距离、
-// 块在读位置后方保留的距离、每条请求的重试次数，以及停顿限制。
+// 块在读位置后方保留的距离、失败请求的重试间隔与其上限、服务端故障的
+// 等待预算，以及停顿限制。前方填充是撑过断网的缓冲深度，因此保持较大；
+// 后方保留只服务向后跳转，保持较小。
 // 停顿时限是抓取尝试失败前允许的最长无字节间隔，每收到字节就重置。
 const (
-	streamChunkSize    = 256 * 1024
-	streamReadAhead    = 96 * streamChunkSize
-	streamKeepBehind   = 128 * streamChunkSize
-	streamWarmAhead    = 16 * streamChunkSize
-	streamFetchRetries = 3
-	streamStallTimeout = 10 * time.Second
-	streamDialTimeout  = 10 * time.Second
-	streamHeaderLimit  = 15 * time.Second
+	streamChunkSize         = 256 * 1024
+	streamReadAhead         = 96 * streamChunkSize
+	streamKeepBehind        = 32 * streamChunkSize
+	streamWarmAhead         = 16 * streamChunkSize
+	streamRetryBackoff      = 1 * time.Second
+	streamRetryBackoffCap   = 10 * time.Second
+	streamServerRetryBudget = 40 * time.Second
+	streamStallTimeout      = 10 * time.Second
+	streamDialTimeout       = 10 * time.Second
+	streamHeaderLimit       = 15 * time.Second
 )
 
 // streamParallelFetchers is how many range requests fill one song from
@@ -113,6 +120,40 @@ var streamHTTPClient = &http.Client{
 // errStreamStall 报告停顿时限内没有字节到达。
 var errStreamStall = errors.New("stream stalled without data\n\n流停顿且无数据")
 
+// httpStatusError reports a range request the server answered with a status
+// code instead of audio bytes, so the retry policy can tell a server failure
+// from a broken link.
+//
+// httpStatusError 报告服务端用状态码而非音频字节应答的范围请求，
+// 重试策略据此区分服务端故障与链路故障。
+type httpStatusError struct {
+	code int
+}
+
+// Error returns the bilingual message the upper layers show.
+//
+// Error 返回上层展示的双语文案。
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("stream failed: http %d\n\n流失败: http %d", e.code, e.code)
+}
+
+// isServerError reports whether a fetch failure is a server answer that may
+// clear up on its own: a request timeout, a rate limit or any 5xx. Such a
+// failure waits out the budget instead of waiting forever the way a transport
+// failure does.
+//
+// isServerError 报告抓取失败是否为可能自行恢复的服务端应答：请求超时、限流
+// 或任意 5xx。这类失败在预算内等待，而不是像传输故障那样一直等。
+func isServerError(err error) bool {
+	var statusErr *httpStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.code == http.StatusRequestTimeout ||
+		statusErr.code == http.StatusTooManyRequests ||
+		statusErr.code >= 500
+}
+
 // streamPrerollTimeout bounds how long a start or a seek waits for the first
 // buffered chunk before playback falls back to silence.
 //
@@ -120,12 +161,12 @@ var errStreamStall = errors.New("stream stalled without data\n\n流停顿且无�
 // 超时后回退到静音。
 const streamPrerollTimeout = 400 * time.Millisecond
 
-// streamStopWait bounds how long a stop or a reposition waits for the fill
-// goroutine before it hands the work to a reaper, so a stalled network never
-// freezes the caller.
+// streamStopWait bounds how long a stop waits for the fill goroutine before
+// it gives up on it, so a stalled network never freezes the caller. A
+// reposition does not wait at all; see bufferedStream.Seek.
 //
-// streamStopWait 限制停止或重定位等待填充协程的时长，超时后把工作交给收割
-// 协程，使停顿的网络不会冻住调用方。
+// streamStopWait 限制停止时等待填充协程的时长，超时就不再等，
+// 使停顿的网络不会冻住调用方。重定位完全不等待，见 bufferedStream.Seek。
 const streamStopWait = 50 * time.Millisecond
 
 // httpRangeStream reads a remote file with parallel HTTP range requests and
@@ -152,6 +193,7 @@ type httpRangeStream struct {
 	closed       bool
 	cancels      map[int]context.CancelFunc
 	thinReported bool
+	waitSince    atomic.Int64
 }
 
 // newHTTPRangeStream opens a range stream over the given URL. total is the
@@ -492,30 +534,68 @@ func (s *httpRangeStream) fetchWorker(lane int) {
 	}
 }
 
-// streamRange streams into the chunk cache inside one segment and retries
-// transient failures from where they stopped. It reports the failure that
-// finally stopped it.
+// streamRange streams into the chunk cache inside one segment. A network
+// failure retries from where it stopped until the segment fills, so a
+// temporary outage only pauses the sound. A server failure retries only until
+// the wait budget runs out, then the song skips. A failure that is neither
+// stops the segment at once and reaches the caller.
 //
-// streamRange 在一个文件段内把数据流式写入块缓存，瞬时失败从停止处重试。
-// 返回最终终止它的失败。
+// streamRange 在一个文件段内把数据流式写入块缓存。网络失败从停止处重试，
+// 直到段填满，临时断网只会让声音暂停。服务端故障只重试到等待预算用尽，
+// 随后歌曲跳过。两者都不是的失败立即中止该段并返回给调用方。
 func (s *httpRangeStream) streamRange(ctx context.Context, from, to int64, epoch uint64) (int64, error) {
 	at := from
-	var lastErr error
-	for range streamFetchRetries {
+	backoff := streamRetryBackoff
+	for {
 		next, err := s.streamOnce(ctx, at, to, epoch)
 		at = next
 		if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 			return at, nil
 		}
-		lastErr = err
+		server := isServerError(err)
+		if !server && !isNetworkFailure(err) {
+			return at, err
+		}
 		s.mu.Lock()
 		stop := s.closed || s.epoch != epoch || at >= s.size
 		s.mu.Unlock()
 		if stop {
 			return at, nil
 		}
+		s.noteWait()
+		if server && s.waitExpired() {
+			return at, err
+		}
+		select {
+		case <-ctx.Done():
+			return at, nil
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, streamRetryBackoffCap)
 	}
-	return at, lastErr
+}
+
+// noteWait records that the fetcher began waiting for the network or the
+// server and reports the wait to the desktop once per episode. The episode
+// ends when the next byte reaches the cache.
+//
+// noteWait 记录抓取器开始等待网络或服务端，并在每个回合向桌面报告一次。
+// 下一个字节进入缓存时回合结束。
+func (s *httpRangeStream) noteWait() {
+	if s.waitSince.CompareAndSwap(0, time.Now().UnixNano()) {
+		notifyNetworkWait()
+	}
+}
+
+// waitExpired reports whether this wait episode has already run past the
+// budget a server failure gets, so a permanently broken source stops waiting
+// and the song skips instead.
+//
+// waitExpired 报告本等待回合是否已超出服务端故障的预算，
+// 永久损坏的来源不再等待，歌曲转为跳过。
+func (s *httpRangeStream) waitExpired() bool {
+	since := s.waitSince.Load()
+	return since != 0 && time.Since(time.Unix(0, since)) >= streamServerRetryBudget
 }
 
 // streamOnce runs one range request and stores its bytes into the chunk
@@ -537,7 +617,7 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent && !(resp.StatusCode == http.StatusOK && from == 0) {
-		return from, fmt.Errorf("stream failed: http %d\n\n流失败: http %d", resp.StatusCode, resp.StatusCode)
+		return from, &httpStatusError{code: resp.StatusCode}
 	}
 	at := from
 	buf := make([]byte, 32*1024)
@@ -558,6 +638,7 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch 
 				s.storeLocked(at, buf[:n])
 				s.refreshPriorityLocked()
 				s.cond.Broadcast()
+				s.waitSince.Store(0)
 			}
 			s.mu.Unlock()
 			at += int64(n)
@@ -570,37 +651,52 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch 
 
 // readStalled fills one buffer from the body and aborts when no byte arrives
 // within the stall timeout. Every byte received resets the timeout, so a slow
-// but progressing network is never cut off while a true stall fails fast. A
-// timed out read leaves its goroutine behind until the caller closes the
-// body, which releases it immediately.
+// but progressing network is never cut off while a true stall fails fast. One
+// goroutine runs the reads and reports each of them, so one call costs one
+// goroutine instead of one per read; a timed out call leaves that single
+// goroutine behind until the caller closes the body, which releases it at
+// once.
 //
 // readStalled 从响应体填充一个缓冲区，停顿时限内无字节到达时中止。每收到字节
-// 就重置时限，慢但有进展的网络不会被切断，真停顿则快速失败。超时的读取会留下
-// 一个协程，调用方关闭响应体后它立即退出。
+// 就重置时限，慢但有进展的网络不会被切断，真停顿则快速失败。读取由单个协程
+// 执行并逐次上报，一次调用只花一个协程，而不是每次读一个；超时的调用只留下
+// 这一个协程，调用方关闭响应体后它立即退出。
 func readStalled(body io.Reader, buf []byte) (int, error) {
 	type readResult struct {
 		n   int
 		err error
 	}
+	ch := make(chan readResult, 1)
+	abandoned := make(chan struct{})
+	defer close(abandoned)
+	go func() {
+		off := 0
+		for off < len(buf) {
+			n, err := body.Read(buf[off:])
+			if n == 0 && err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			select {
+			case ch <- readResult{n, err}:
+			case <-abandoned:
+				return
+			}
+			off += n
+			if err != nil {
+				return
+			}
+		}
+	}()
 	total := 0
 	for total < len(buf) {
-		ch := make(chan readResult, 1)
-		go func(off int) {
-			n, err := body.Read(buf[off:])
-			ch <- readResult{n, err}
-		}(total)
-		var res readResult
 		select {
-		case res = <-ch:
+		case res := <-ch:
+			total += res.n
+			if res.err != nil {
+				return total, res.err
+			}
 		case <-time.After(streamStallTimeout):
 			return total, errStreamStall
-		}
-		total += res.n
-		if res.err != nil {
-			return total, res.err
-		}
-		if res.n == 0 {
-			return total, io.ErrUnexpectedEOF
 		}
 	}
 	return total, nil
@@ -661,21 +757,15 @@ func newBufferedStream(src beep.StreamSeekCloser, rate beep.SampleRate) *buffere
 // prerollLocked 短暂等待第一个缓冲块，使开始播放或跳转后以数据开场而非静音。
 // 调用方必须持有 s.mu。
 func (s *bufferedStream) prerollLocked() {
-	deadline := time.Now().Add(streamPrerollTimeout)
-	for {
-		select {
-		case chunk, ok := <-s.ch:
-			if ok {
-				s.cur = chunk
-				s.curOff = 0
-			}
-			return
-		default:
+	timer := time.NewTimer(streamPrerollTimeout)
+	defer timer.Stop()
+	select {
+	case chunk, ok := <-s.ch:
+		if ok {
+			s.cur = chunk
+			s.curOff = 0
 		}
-		if time.Now().After(deadline) {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
+	case <-timer.C:
 	}
 }
 
@@ -791,13 +881,15 @@ func (s *bufferedStream) Position() int {
 	return s.passed
 }
 
-// Seek repositions the stream. The wait for the fill goroutine is bounded:
-// when a stalled network keeps it blocked, a reaper finishes the reposition
-// later and the stream plays silence until the new position is in place. The
-// last requested position wins.
+// Seek repositions the stream and never blocks the caller. A background hand
+// finishes the reposition once the fill goroutine let go of the source, and the
+// stream plays silence until the new position is in place, so a seek held
+// inside the speaker lock costs microseconds even on a dead network. The last
+// requested position wins.
 //
-// Seek 重定位流。等待填充协程的时长有限：网络停顿卡住它时，收割协程稍后完成
-// 重定位，落地之前流输出静音。最后一次请求的位置生效。
+// Seek 重定位流，绝不阻塞调用方。填充协程放开源之后，后台交接完成重定位，
+// 落地之前流输出静音。因此在 speaker 锁内跳转只花微秒，网络断开也一样。
+// 最后一次请求的位置生效。
 func (s *bufferedStream) Seek(p int) error {
 	s.mu.Lock()
 	if s.stopped {
@@ -818,7 +910,7 @@ func (s *bufferedStream) Seek(p int) error {
 	if quit != nil {
 		close(quit)
 	}
-	if done == nil || waitDone(done, streamStopWait) {
+	if done == nil {
 		s.finishSeek()
 		return nil
 	}
@@ -880,7 +972,9 @@ func (s *bufferedStream) Close() error {
 	s.mu.Unlock()
 
 	s.src.Close()
-	close(quit)
+	if quit != nil {
+		close(quit)
+	}
 	waitDone(done, streamStopWait)
 	return nil
 }

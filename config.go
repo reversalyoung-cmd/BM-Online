@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -56,18 +57,19 @@ type IconsConfig struct {
 	NotificationOn  string `toml:"notifications_on"`
 	NotificationOff string `toml:"notifications_off"`
 
-	MediaSong       string `toml:"media_song"`
-	MediaLocalRoot  string `toml:"media_local_root"`
-	MediaFolder     string `toml:"media_folder"`
-	MediaPlaylist   string `toml:"media_playlist"`
-	MediaLiked      string `toml:"media_liked"`
-	MediaDaily      string `toml:"media_daily"`
-	MediaRadar      string `toml:"media_radar"`
-	MediaAlbum      string `toml:"media_album"`
-	MediaAccountIn  string `toml:"media_account_in"`
-	MediaAccountOut string `toml:"media_account_out"`
-	MediaSearchCat  string `toml:"media_search_cat"`
-	MediaUnknown    string `toml:"media_unknown"`
+	MediaSong             string `toml:"media_song"`
+	MediaLocalRoot        string `toml:"media_local_root"`
+	MediaFolder           string `toml:"media_folder"`
+	MediaPlaylist         string `toml:"media_playlist"`
+	MediaPlaylistReadonly string `toml:"media_playlist_readonly"`
+	MediaLiked            string `toml:"media_liked"`
+	MediaDaily            string `toml:"media_daily"`
+	MediaRadar            string `toml:"media_radar"`
+	MediaAlbum            string `toml:"media_album"`
+	MediaAccountIn        string `toml:"media_account_in"`
+	MediaAccountOut       string `toml:"media_account_out"`
+	MediaSearchCat        string `toml:"media_search_cat"`
+	MediaUnknown          string `toml:"media_unknown"`
 }
 
 // Config holds the application's configuration, loaded from a TOML file.
@@ -189,10 +191,15 @@ type MediaKeymap struct {
 	Search          Key `toml:"Search"`
 	Sort            Key `toml:"Sort"`
 	NameDisplay     Key `toml:"NameDisplay"`
+	PlaylistEdit    Key `toml:"PlaylistEdit"`
 
 	// Search mode keybindings
 	// 搜索模式按键绑定
 	SearchMode SearchModeKeymap `toml:"SearchMode"`
+
+	// Playlist edit mode keybindings
+	// 歌单编辑模式按键绑定
+	Edit EditModeKeymap `toml:"EditMode"`
 }
 
 // SearchModeKeymap holds keybindings specific to search mode.
@@ -202,6 +209,19 @@ type SearchModeKeymap struct {
 	ConfirmSearch   Key `toml:"ConfirmSearch"`
 	EscapeSearch    Key `toml:"EscapeSearch"`
 	SearchBackspace Key `toml:"SearchBackspace"`
+}
+
+// EditModeKeymap holds keybindings specific to the playlist edit mode.
+//
+// EditModeKeymap 保存歌单编辑模式特有的按键绑定。
+type EditModeKeymap struct {
+	Exit      Key `toml:"Exit"`
+	Cut       Key `toml:"Cut"`
+	Copy      Key `toml:"Copy"`
+	Paste     Key `toml:"Paste"`
+	Select    Key `toml:"Select"`
+	SelectAll Key `toml:"SelectAll"`
+	Delete    Key `toml:"Delete"`
 }
 
 // PlaylistKeymap holds keybindings for the Playlist page.
@@ -247,11 +267,25 @@ var specialKeyMap = map[string]rune{
 }
 
 // stringToRune converts a key string from the config to its corresponding rune.
+// Modifiers live inside the string: "ctrl+x" is the control character, "alt+x"
+// sets the high bit like the input reader, and "shift+x" is the upper case
+// letter.
 //
 // stringToRune 将配置文件中的按键字符串转换为对应的符文。
+// 修饰符写在字符串里："ctrl+x" 是控制字符，"alt+x" 像输入读取器一样置高位，
+// "shift+x" 是大写字母。
 func stringToRune(s string) (rune, error) {
-	s = strings.ToLower(s)
-	if r, ok := specialKeyMap[s]; ok {
+	lower := strings.ToLower(s)
+	if base, ok := strings.CutPrefix(lower, "ctrl+"); ok && len(base) == 1 {
+		return rune(base[0]) & 0x1f, nil
+	}
+	if base, ok := strings.CutPrefix(lower, "alt+"); ok && len(base) == 1 {
+		return rune(base[0]) | 0x80, nil
+	}
+	if base, ok := strings.CutPrefix(lower, "shift+"); ok && len(base) == 1 {
+		return unicode.ToUpper(rune(base[0])), nil
+	}
+	if r, ok := specialKeyMap[lower]; ok {
 		return r, nil
 	}
 	if len(s) == 1 {
@@ -353,14 +387,20 @@ func applyMediaKeymapDefaults(keymap *Keymap) {
 		&target.NavUp, &target.NavDown, &target.NavEnterDir, &target.NavExitDir,
 		&target.PlaySong, &target.ToggleSelect, &target.ToggleSelectAll,
 		&target.Search, &target.Sort, &target.NameDisplay,
+		&target.PlaylistEdit,
 		&target.SearchMode.ConfirmSearch, &target.SearchMode.EscapeSearch,
 		&target.SearchMode.SearchBackspace,
+		&target.Edit.Exit, &target.Edit.Cut, &target.Edit.Copy, &target.Edit.Paste,
+		&target.Edit.Select, &target.Edit.SelectAll, &target.Edit.Delete,
 	}
 	source := []Key{
 		{"k", "w", "up"}, {"j", "s", "down"}, {"l", "d", "right"}, {"h", "a", "left"},
 		{"enter"}, {"space"}, {"e"},
 		{"/", "f"}, {","}, {"."},
+		{"ctrl+e", "shift+e", "alt+x", "ctrl+y"},
 		{"enter"}, {"esc"}, {"backspace"},
+		{"esc", "ctrl+c"}, {"x"}, {"y"}, {"p"},
+		{"space"}, {"ctrl+a"}, {"shift+d", "z"},
 	}
 	for i, field := range fields {
 		if len(*field) == 0 {
@@ -524,15 +564,71 @@ func insertSectionKey(lines []string, header string, comment []string, assignmen
 	return spliceLines(lines, s+1, s+1, block), true
 }
 
+// keymapEditSection is the playlist edit mode keymap block appended to config
+// files that predate the mode.
+//
+// keymapEditSection 是补写给早于该模式的配置文件的歌单编辑模式按键块。
+const keymapEditSection = `
+[keymap.media.EditMode]
+
+    # Playlist edit mode keybindings - the yazi style editor opened with
+    # PlaylistEdit. x cuts, y copies, p pastes, ctrl+a marks all rows and
+    # shift+d or z delete. Cut, delete and paste do nothing on Daily
+    # Recommendations and Personal Radar.
+    #
+    # 歌单编辑模式快捷键 - 用 PlaylistEdit 打开的 yazi 风格编辑器。
+    # x 剪切，y 复制，p 粘贴，ctrl+a 标记全部行，shift+d 与 z 删除。
+    # 剪切、删除与粘贴对每日推荐和私人雷达禁用。
+
+    # Leave the playlist edit mode.
+    #
+    # 退出歌单编辑模式。
+    Exit = ["esc", "ctrl+c"]
+
+    # Cut the marked rows.
+    #
+    # 剪切已标记的行。
+    Cut = ["x"]
+
+    # Copy the marked rows.
+    #
+    # 复制已标记的行。
+    Copy = ["y"]
+
+    # Paste into the current playlist.
+    #
+    # 粘贴到当前歌单。
+    Paste = ["p"]
+
+    # Mark or unmark the row under the cursor.
+    #
+    # 标记或取消标记光标处的行。
+    Select = ["space"]
+
+    # Mark or unmark every row of the current level.
+    #
+    # 标记或取消当前层的全部行。
+    SelectAll = ["ctrl+a"]
+
+    # Delete the marked rows.
+    #
+    # 删除已标记的行。
+    Delete = ["shift+d", "z"]
+`
+
 // migrateConfigContent upgrades a configuration file written before the media
 // page merge. The [keymap.library] and [keymap.online] sections become
 // [keymap.media], the page jump keys collapse into SwitchToMedia and the
 // options of the two retired pages take their merged names. Old values carry
-// over.
+// over. It also rewrites the retired media icon defaults in [icons.default] to
+// the current glyphs and the old default delete keys of the playlist edit
+// mode. Values that differ from the old defaults stay unchanged.
 //
 // migrateConfigContent 升级媒体库页面合并之前写入的配置文件。[keymap.library]
 // 与 [keymap.online] 变为 [keymap.media]，页面跳转键合并为 SwitchToMedia，
-// 两个下线页面的选项改为合并后的名字。旧取值全部沿用。
+// 两个下线页面的选项改为合并后的名字。旧取值全部沿用。它同时把
+// [icons.default] 里已换掉的媒体库图标默认值改写为当前字符。
+// 与旧默认值不同的图标取值保持不变。
 func migrateConfigContent(content string) (string, bool) {
 	lines := strings.Split(content, "\n")
 	updated := false
@@ -685,6 +781,47 @@ func migrateConfigContent(content string) (string, bool) {
 		}
 	}
 
+	oldIcons := map[string][2]string{
+		"media_local_root": {`"■"`, `"●"`},
+		"media_folder":     {`"▣"`, `"●"`},
+		"media_liked":      {`"♥"`, `"●"`},
+		"media_daily":      {`"★"`, `"●"`},
+		"media_radar":      {`"⚑"`, `"●"`},
+		"media_album":      {`"▤"`, `"☰"`},
+		"media_account_in": {`"✉"`, `"●"`},
+		"media_search_cat": {`"◆"`, `"●"`},
+		"media_unknown":    {`"▸"`, `"●"`},
+	}
+	if s, e := sectionRange(lines, "[icons.default]"); s >= 0 {
+		for i := s; i < e; i++ {
+			k, v, ok := splitKeyValue(lines[i])
+			if !ok {
+				continue
+			}
+			pair, hit := oldIcons[k]
+			if !hit || v != pair[0] {
+				continue
+			}
+			lines[i] = lineIndent(lines[i]) + k + " = " + pair[1]
+			updated = true
+		}
+	}
+
+	if s, e := sectionRange(lines, "[keymap.media.EditMode]"); s >= 0 {
+		for i := s; i < e; i++ {
+			k, v, ok := splitKeyValue(lines[i])
+			if !ok || k != "Delete" {
+				continue
+			}
+			normalized := strings.ReplaceAll(v, " ", "")
+			if normalized != `["d","z"]` {
+				continue
+			}
+			lines[i] = lineIndent(lines[i]) + `Delete = ["shift+d", "z"]`
+			updated = true
+		}
+	}
+
 	result := strings.Join(lines, "\n")
 	for _, retired := range []string{"SwitchToOnline", "SwitchToLibrary", "confirm_quit_online", "confirm_quit_library", "default_name_display_library", "cache_size"} {
 		var stripped bool
@@ -692,6 +829,10 @@ func migrateConfigContent(content string) (string, bool) {
 		if stripped {
 			updated = true
 		}
+	}
+	if strings.Contains(result, "[keymap.media]") && !strings.Contains(result, "[keymap.media.EditMode]") {
+		result += "\n\n" + keymapEditSection
+		updated = true
 	}
 	if !updated {
 		return content, false
@@ -737,24 +878,33 @@ func updateConfigFile(configPath string) error {
 		{"[keymap.media]", "PlaySong", "    PlaySong = [\"enter\"]", "    # Run the entry under the cursor: a song joins the playlist and plays, a\n    # playlist folder replaces the playlist and starts playing without opening\n    # the song list: the first song, or a random one in shuffle mode. The song\n    # list opens with the enter-directory key.\n    #\n    # 执行光标处的条目：歌曲加入播放列表并播放，歌单文件夹替换播放列表并开始\n    # 播放，不打开歌曲层：从第一首开始，随机模式下随机选一首。歌曲层用进入键打开。"},
 		{"[keymap.media]", "Sort", "    Sort = [\",\"]", "    # Sort key - local levels cycle the sort mode (default, modified time,\n    # selected) and remember it. Online levels switch between their own order\n    # and name order and fall back to their own order on the next entry. Only\n    # the current level re-sorts; search results never take part.\n    #\n    # 排序键 - 本地层循环排序方式（默认、按修改时间、按选中）并记忆。\n    # 在线层在自身顺序与名称序之间切换，下次进入恢复自身顺序。\n    # 只有当前层重排，搜索结果不参与。"},
 		{"[keymap.media]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
+		{"[keymap.media]", "PlaylistEdit", "    PlaylistEdit = [\"ctrl+e\", \"shift+e\", \"alt+x\", \"ctrl+y\"]", "    # Open the playlist edit mode - the yazi style editor for the account playlists.\n    #\n    # 打开歌单编辑模式 - 管理账号歌单的 yazi 风格编辑器。"},
 		{"[keymap.playlist]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
 		{"[keymap.player]", "ToggleLyrics", "    ToggleLyrics = [\"y\"]", "    # Toggle the lyric panel on the player page.\n    #\n    # 切换播放页的歌词面板。"},
 		{"[keymap.player]", "ToggleTranslation", "    ToggleTranslation = [\"t\"]", "    # Toggle the translation under each lyric line. Only works while the\n    # lyric panel is open.\n    #\n    # 切换歌词下方的翻译。仅在歌词面板打开时有效。"},
+		{"[icons.default]", "play", "play = \"▶\"", "# Play icon - shown when paused.\n#\n# 播放图标 - 暂停时显示。"},
+		{"[icons.default]", "pause", "pause = \"⏸\"", "# Pause icon - shown when playing.\n#\n# 暂停图标 - 播放时显示。"},
+		{"[icons.default]", "progress_filled", "progress_filled = \"█\"", "# Progress bar filled character.\n#\n# 进度条已播放部分字符。"},
+		{"[icons.default]", "progress_empty", "progress_empty = \"░\"", "# Progress bar empty character.\n#\n# 进度条未播放部分字符。"},
+		{"[icons.default]", "repeat_one", "repeat_one = \"🗘\"", "# Single song repeat mode icon.\n#\n# 单曲循环模式图标。"},
+		{"[icons.default]", "repeat_all", "repeat_all = \"⇆\"", "# List repeat mode icon.\n#\n# 列表循环模式图标。"},
+		{"[icons.default]", "shuffle", "shuffle = \"⤮\"", "# Shuffle/random mode icon.\n#\n# 随机播放模式图标。"},
 		{"[icons.default]", "notifications_on", "notifications_on = \"🕭\"", "# Song change notifications enabled icon.\n#\n# 歌曲变更通知开启图标。"},
 		{"[icons.default]", "notifications_off", "notifications_off = \"✗\"", "# Song change notifications disabled icon.\n#\n# 歌曲变更通知关闭图标。"},
 		{"[icons.default]", "media_song", "media_song = \"♪\"", "# Media page icons - song row.\n#\n# 媒体库页面图标 - 歌曲行。"},
-		{"[icons.default]", "media_local_root", "media_local_root = \"■\"", "# Local music root row.\n#\n# 本地音乐入口行。"},
-		{"[icons.default]", "media_folder", "media_folder = \"▣\"", "# Folder row: the my music folder, local directories and artists.\n#\n# 文件夹行：我的音乐、本地目录与歌手。"},
+		{"[icons.default]", "media_local_root", "media_local_root = \"●\"", "# Local music root row.\n#\n# 本地音乐入口行。"},
+		{"[icons.default]", "media_folder", "media_folder = \"●\"", "# Folder row: the my music folder, local directories and artists.\n#\n# 文件夹行：我的音乐、本地目录与歌手。"},
 		{"[icons.default]", "media_playlist", "media_playlist = \"☰\"", "# Account playlist row.\n#\n# 账号歌单行。"},
-		{"[icons.default]", "media_liked", "media_liked = \"♥\"", "# Liked music row.\n#\n# 我喜欢的音乐行。"},
-		{"[icons.default]", "media_daily", "media_daily = \"★\"", "# Daily recommendations row.\n#\n# 每日推荐行。"},
-		{"[icons.default]", "media_radar", "media_radar = \"⚑\"", "# Personal radar row.\n#\n# 私人雷达行。"},
-		{"[icons.default]", "media_album", "media_album = \"▤\"", "# Album row of the online search.\n#\n# 在线搜索的专辑行。"},
-		{"[icons.default]", "media_account_in", "media_account_in = \"✉\"", "# Login row while logged out.\n#\n# 未登录时的登录行。"},
+		{"[icons.default]", "media_playlist_readonly", "media_playlist_readonly = \"●\"", "# Playlist row the account cannot modify.\n#\n# 账号无法修改的歌单行。"},
+		{"[icons.default]", "media_liked", "media_liked = \"●\"", "# Liked music row.\n#\n# 我喜欢的音乐行。"},
+		{"[icons.default]", "media_daily", "media_daily = \"●\"", "# Daily recommendations row.\n#\n# 每日推荐行。"},
+		{"[icons.default]", "media_radar", "media_radar = \"●\"", "# Personal radar row.\n#\n# 私人雷达行。"},
+		{"[icons.default]", "media_album", "media_album = \"☰\"", "# Album row of the online search.\n#\n# 在线搜索的专辑行。"},
+		{"[icons.default]", "media_account_in", "media_account_in = \"●\"", "# Login row while logged out.\n#\n# 未登录时的登录行。"},
 		{"[icons.default]", "media_account_out", "media_account_out = \"✕\"", "# Logout row while logged in.\n#\n# 已登录时的退出登录行。"},
-		{"[icons.default]", "media_search_cat", "media_search_cat = \"◆\"", "# Search result category row.\n#\n# 搜索结果分类行。"},
-		{"[icons.default]", "media_unknown", "media_unknown = \"▸\"", "# Fallback row of the media tree.\n#\n# 媒体库树的回退图标。"},
+		{"[icons.default]", "media_search_cat", "media_search_cat = \"●\"", "# Search result category row.\n#\n# 搜索结果分类行。"},
+		{"[icons.default]", "media_unknown", "media_unknown = \"●\"", "# Fallback row of the media tree.\n#\n# 媒体库树的回退图标。"},
 		{"[icons.xterm-ghostty]", "notifications_on", "notifications_on = \"🕭\"", ""},
 		{"[icons.xterm-ghostty]", "notifications_off", "notifications_off = \"✗\"", ""},
 		{"[app]", "max_history_size", "max_history_size = 100", "# Maximum number of history entries - limits the maximum number of playback history records.\n#\n# 最大历史记录数量 - 限制播放历史记录的最大条数"},
@@ -848,6 +998,33 @@ func updateConfigFile(configPath string) error {
 // validateKeymap checks for duplicate or invalid keybindings.
 //
 // validateKeymap 检查重复或无效的按键绑定。
+// validateModeKeys checks one mode keymap table for unknown keys and for runes
+// bound twice inside the same mode.
+//
+// validateModeKeys 检查一个模式按键表的未知键与同一模式内的重复符文。
+func validateModeKeys(pool map[rune]string, mode reflect.Value, pageName, label string) error {
+	modeType := mode.Type()
+	for k := 0; k < mode.NumField(); k++ {
+		field := mode.Field(k)
+		fieldName := modeType.Field(k).Name
+		keys, ok := reflect.TypeAssert[Key](field)
+		if !ok {
+			continue
+		}
+		for _, keyStr := range keys {
+			r, err := stringToRune(keyStr)
+			if err != nil {
+				return fmt.Errorf("invalid key '%s' in [%s] %s.%s\n\n在 [%s] %s.%s 中的无效键 '%s'", keyStr, pageName, label, fieldName, pageName, label, fieldName, keyStr)
+			}
+			if existing, duplicated := pool[r]; duplicated {
+				return fmt.Errorf("key conflict in [%s] %s: key '%s' is assigned to both '%s' and '%s'\n\n在 [%s] %s 中存在按键冲突: '%s' 同时分配给了 '%s' 和 '%s'", pageName, label, keyStr, existing, fieldName, pageName, label, keyStr, existing, fieldName)
+			}
+			pool[r] = fieldName
+		}
+	}
+	return nil
+}
+
 func validateKeymap(keymap Keymap) error {
 	pages := []any{keymap.Global, keymap.Player, keymap.Playlist, keymap.Media}
 	pageNames := []string{"Global", "Player", "Playlist", "Media"}
@@ -855,6 +1032,7 @@ func validateKeymap(keymap Keymap) error {
 	for i, page := range pages {
 		normalModeKeys := make(map[rune]string)
 		searchModeKeys := make(map[rune]string)
+		editModeKeys := make(map[rune]string)
 
 		v := reflect.ValueOf(page)
 		t := v.Type()
@@ -863,7 +1041,7 @@ func validateKeymap(keymap Keymap) error {
 			field := v.Field(j)
 			fieldName := t.Field(j).Name
 
-			if keys, ok := field.Interface().(Key); ok {
+			if keys, ok := reflect.TypeAssert[Key](field); ok {
 				for _, keyStr := range keys {
 					r, err := stringToRune(keyStr)
 					if err != nil {
@@ -875,27 +1053,13 @@ func validateKeymap(keymap Keymap) error {
 					}
 					normalModeKeys[r] = fieldName
 				}
-			} else if searchMode, ok := field.Interface().(SearchModeKeymap); ok {
-				searchModeV := reflect.ValueOf(searchMode)
-				searchModeT := searchModeV.Type()
-
-				for k := 0; k < searchModeV.NumField(); k++ {
-					searchField := searchModeV.Field(k)
-					searchFieldName := searchModeT.Field(k).Name
-
-					if searchKeys, ok := searchField.Interface().(Key); ok {
-						for _, keyStr := range searchKeys {
-							r, err := stringToRune(keyStr)
-							if err != nil {
-								return fmt.Errorf("invalid key '%s' in [%s] SearchMode.%s\n\n在 [%s] SearchMode.%s 中的无效键 '%s'", keyStr, pageNames[i], searchFieldName, pageNames[i], searchFieldName, keyStr)
-							}
-
-							if existing, duplicated := searchModeKeys[r]; duplicated {
-								return fmt.Errorf("key conflict in [%s] SearchMode: key '%s' is assigned to both '%s' and '%s'\n\n在 [%s] SearchMode 中存在按键冲突: '%s' 同时分配给了 '%s' 和 '%s'", pageNames[i], keyStr, existing, searchFieldName, pageNames[i], keyStr, existing, searchFieldName)
-							}
-							searchModeKeys[r] = searchFieldName
-						}
-					}
+			} else if mode, ok := reflect.TypeAssert[SearchModeKeymap](field); ok {
+				if err := validateModeKeys(searchModeKeys, reflect.ValueOf(mode), pageNames[i], "SearchMode"); err != nil {
+					return err
+				}
+			} else if mode, ok := reflect.TypeAssert[EditModeKeymap](field); ok {
+				if err := validateModeKeys(editModeKeys, reflect.ValueOf(mode), pageNames[i], "EditMode"); err != nil {
+					return err
 				}
 			}
 		}
@@ -953,27 +1117,28 @@ func resolveIconSet(config *Config) {
 // 任何条目组合下列都对齐。
 func defaultIcons() IconsConfig {
 	return IconsConfig{
-		Play:            "▶",
-		Pause:           "⏸",
-		ProgressFilled:  "█",
-		ProgressEmpty:   "░",
-		RepeatOne:       "🗘",
-		RepeatAll:       "⇆",
-		Shuffle:         "⤮",
-		NotificationOn:  "🕭",
-		NotificationOff: "✗",
-		MediaSong:       "♪",
-		MediaLocalRoot:  "■",
-		MediaFolder:     "▣",
-		MediaPlaylist:   "☰",
-		MediaLiked:      "♥",
-		MediaDaily:      "★",
-		MediaRadar:      "⚑",
-		MediaAlbum:      "▤",
-		MediaAccountIn:  "✉",
-		MediaAccountOut: "✕",
-		MediaSearchCat:  "◆",
-		MediaUnknown:    "▸",
+		Play:                  "▶",
+		Pause:                 "⏸",
+		ProgressFilled:        "█",
+		ProgressEmpty:         "░",
+		RepeatOne:             "🗘",
+		RepeatAll:             "⇆",
+		Shuffle:               "⤮",
+		NotificationOn:        "🕭",
+		NotificationOff:       "✗",
+		MediaSong:             "♪",
+		MediaLocalRoot:        "●",
+		MediaFolder:           "●",
+		MediaPlaylist:         "☰",
+		MediaPlaylistReadonly: "●",
+		MediaLiked:            "●",
+		MediaDaily:            "●",
+		MediaRadar:            "●",
+		MediaAlbum:            "☰",
+		MediaAccountIn:        "●",
+		MediaAccountOut:       "✕",
+		MediaSearchCat:        "●",
+		MediaUnknown:          "●",
 	}
 }
 
@@ -1002,6 +1167,7 @@ func fillIconDefaults(set IconsConfig) IconsConfig {
 	fill(&set.MediaLocalRoot, defaults.MediaLocalRoot)
 	fill(&set.MediaFolder, defaults.MediaFolder)
 	fill(&set.MediaPlaylist, defaults.MediaPlaylist)
+	fill(&set.MediaPlaylistReadonly, defaults.MediaPlaylistReadonly)
 	fill(&set.MediaLiked, defaults.MediaLiked)
 	fill(&set.MediaDaily, defaults.MediaDaily)
 	fill(&set.MediaRadar, defaults.MediaRadar)

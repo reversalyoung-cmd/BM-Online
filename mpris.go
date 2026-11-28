@@ -27,6 +27,13 @@ import (
 // 一次携带最终位置的 Seeked 信号，对齐其他 MPRIS 实现的空闲合批做法。
 const seekCoalesceWindow = 50 * time.Millisecond
 
+// mprisStopWait is the longest a service stop waits for its update loop to
+// exit, so a stuck loop never freezes the song switch.
+//
+// mprisStopWait 是服务停止时等待更新循环退出的最长时间，
+// 卡住的循环不会冻住切歌。
+const mprisStopWait = 50 * time.Millisecond
+
 // seekJumpTolerance is how far the sampled position may deviate from the
 // linear progression implied by the playback rate before the jump counts as a
 // seek and is announced through the Seeked signal.
@@ -60,13 +67,19 @@ type MPRISServer struct {
 	lastSampleUs    int64       // Last position sample for jump detection. / 跳变检测的上次位置采样。
 	lastSampleAt    time.Time   // Time of the last position sample. / 上次位置采样的时间。
 
-	// Guards position, metadata, trackID, playMode, stopped and the seek
-	// bookkeeping, which are accessed from D-Bus handler goroutines and the
-	// update loop.
+	// Guards flacPath, position, duration, metadata, trackID, playMode,
+	// stopped and the seek bookkeeping, which are accessed from D-Bus handler
+	// goroutines and the update loop.
 	//
-	// 保护 position、metadata、trackID、playMode、stopped 与 seek 记账字段，
-	// 这些字段会被 D-Bus 处理 goroutine 和更新循环并发访问。
+	// 保护 flacPath、position、duration、metadata、trackID、playMode、stopped
+	// 与 seek 记账字段，这些字段会被 D-Bus 处理 goroutine 和更新循环并发访问。
 	mu sync.Mutex
+
+	// workers counts the goroutines the service owns, so a stop waits for
+	// them instead of sleeping.
+	//
+	// workers 计数服务持有的协程，停止时等它们而不是干等。
+	workers sync.WaitGroup
 }
 
 // NewMPRISServer creates a new MPRIS server instance.
@@ -136,9 +149,11 @@ func (m *MPRISServer) Start() error {
 	return nil
 }
 
-// StopService stops the MPRIS service.
+// StopService stops the MPRIS service: it asks the update loop to exit, waits
+// briefly for it, then releases the bus name and closes the connection.
 //
-// StopService 停止 MPRIS 服务。
+// StopService 停止 MPRIS 服务：让更新循环退出并短暂等待它，
+// 随后释放服务名并关闭连接。
 func (m *MPRISServer) StopService() {
 	m.mu.Lock()
 	if m.stopped {
@@ -152,11 +167,17 @@ func (m *MPRISServer) StopService() {
 	}
 	m.mu.Unlock()
 
-	// Signal goroutines to stop
 	close(m.stopChan)
 
-	// Give goroutines a moment to exit
-	time.Sleep(50 * time.Millisecond)
+	exited := make(chan struct{})
+	go func() {
+		m.workers.Wait()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(mprisStopWait):
+	}
 
 	if m.conn != nil {
 		m.conn.ReleaseName("org.mpris.MediaPlayer2.bm_online")
@@ -320,18 +341,12 @@ func (m *MPRISServer) updatePlayMode(mode int) {
 	})
 }
 
-// UpdateMetadata updates the metadata.
+// UpdateMetadata refreshes the metadata. The computation runs off this thread
+// and signals the change when it lands.
 //
-// UpdateMetadata 更新元数据。
+// UpdateMetadata 刷新元数据。计算不在本线程上运行，落地时补发变更信号。
 func (m *MPRISServer) UpdateMetadata() {
 	m.updateMetadata()
-	m.mu.Lock()
-	metadata := m.metadata
-	m.mu.Unlock()
-
-	m.sendPropertiesChanged("org.mpris.MediaPlayer2.Player", map[string]any{
-		"Metadata": metadata,
-	})
 }
 
 // UpdateProperties sends a PropertiesChanged signal for CanGoNext and CanGoPrevious.
@@ -600,16 +615,14 @@ func (m *MPRISServer) OpenUri(uri string) *dbus.Error {
 	if err != nil || !inside {
 		return dbus.MakeFailedError(fmt.Errorf("The song is not inside your music folder (%s):\n%s\n\n这首歌不在你的歌曲文件夹内（%s）:\n%s", m.app.LibraryPath, path, m.app.LibraryPath, path))
 	}
-	m.app.actionQueue <- func() {
+	m.app.enqueueAction(func() {
 		if !slices.Contains(m.app.Playlist, path) {
 			m.app.setPlaylist(append(m.app.Playlist, path))
 			SavePlaylist(m.app.Playlist, m.app.LibraryPath)
 		}
 		m.app.setPlayMode(0)
-		if err := m.app.PlaySongWithSwitchAndRender(path, true, true); err != nil {
-			m.app.handlePlayFailure(path, uiText("Playback failed: ", "播放失败：")+err.Error())
-		}
-	}
+		m.app.PlaySongWithSwitchAndRender(path, true, true)
+	})
 	return nil
 }
 
@@ -725,9 +738,12 @@ func (m *MPRISServer) GetAll(interfaceName string) (map[string]dbus.Variant, *db
 			}
 			props["Position"] = dbus.MakeVariant(m.getCurrentPosition())
 		} else {
+			m.mu.Lock()
+			pos := m.position
+			m.mu.Unlock()
 			props["Rate"] = dbus.MakeVariant(1.0)
 			props["Volume"] = dbus.MakeVariant(1.0)
-			props["Position"] = dbus.MakeVariant(m.position)
+			props["Position"] = dbus.MakeVariant(pos)
 		}
 
 		props["Shuffle"] = dbus.MakeVariant(m.getShuffle())
@@ -763,7 +779,7 @@ func (m *MPRISServer) Set(interfaceName, propertyName string, value dbus.Variant
 					return dbus.MakeFailedError(fmt.Errorf("invalid Volume value: %v", value.Value()))
 				}
 				linearVol := min(max(v, 0.0), 1.0)
-				m.app.actionQueue <- func() {
+				m.app.enqueueAction(func() {
 					if m.app.player == nil {
 						return
 					}
@@ -776,7 +792,7 @@ func (m *MPRISServer) Set(interfaceName, propertyName string, value dbus.Variant
 					}
 					m.app.player.volume.Volume = m.app.volume
 					speaker.Unlock()
-				}
+				})
 				m.sendPropertiesChanged("org.mpris.MediaPlayer2.Player", map[string]any{
 					"Volume": linearVol,
 				})
@@ -788,7 +804,7 @@ func (m *MPRISServer) Set(interfaceName, propertyName string, value dbus.Variant
 					return dbus.MakeFailedError(fmt.Errorf("invalid Rate value: %v", value.Value()))
 				}
 				rate := min(max(v, 0.1), 4.0)
-				m.app.actionQueue <- func() {
+				m.app.enqueueAction(func() {
 					if m.app.player == nil {
 						return
 					}
@@ -796,7 +812,7 @@ func (m *MPRISServer) Set(interfaceName, propertyName string, value dbus.Variant
 					m.app.playbackRate = rate
 					m.app.player.resampler.SetRatio(rate)
 					speaker.Unlock()
-				}
+				})
 				m.sendPropertiesChanged("org.mpris.MediaPlayer2.Player", map[string]any{
 					"Rate": rate,
 				})
@@ -815,19 +831,19 @@ func (m *MPRISServer) Set(interfaceName, propertyName string, value dbus.Variant
 			default:
 				return dbus.MakeFailedError(fmt.Errorf("Unknown loop status: %s\n\n未知循环状态: %s", status, status))
 			}
-			m.app.actionQueue <- func() { m.app.setPlayMode(mode) }
+			m.app.enqueueAction(func() { m.app.setPlayMode(mode) })
 		case "Shuffle":
 			enabled, ok := value.Value().(bool)
 			if !ok {
 				return dbus.MakeFailedError(fmt.Errorf("Shuffle must be a boolean\n\nShuffle 必须是布尔值"))
 			}
-			m.app.actionQueue <- func() {
+			m.app.enqueueAction(func() {
 				if enabled {
 					m.app.setPlayMode(2)
 				} else if m.app.playMode == 2 {
 					m.app.setPlayMode(1)
 				}
-			}
+			})
 		default:
 			return dbus.MakeFailedError(fmt.Errorf("Property %s is not writable\n\n属性 %s 不可写", propertyName, propertyName))
 		}
@@ -864,30 +880,50 @@ func (m *MPRISServer) getPlaybackStatus() string {
 // updateMetadata updates the track metadata.
 //
 // updateMetadata 更新曲目元数据。
+// updateMetadata recomputes the track metadata away from the calling thread
+// and publishes it when the song is still the current one. The tag reads and
+// the cover write are the slow part, so they run outside both the lock and the
+// main thread. The publish is followed by a PropertiesChanged signal.
+//
+// updateMetadata 在调用线程之外重算曲目元数据，歌曲仍是当前那首时发布它。
+// 标签读取与封面写入是慢的部分，它们既在锁外，也不在主线程上。
+// 发布后补一条 PropertiesChanged 信号。
 func (m *MPRISServer) updateMetadata() {
-	title, artist, album := getSongMetadata(m.flacPath)
-
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	h := fnv.New64a()
-	h.Write([]byte(filepath.Clean(m.flacPath)))
-	m.trackID = dbus.ObjectPath(fmt.Sprintf("/org/mpris/MediaPlayer2/TrackList/%016x", h.Sum64()))
-
-	m.metadata = map[string]dbus.Variant{
-		"mpris:trackid": dbus.MakeVariant(m.trackID),
-		"mpris:length":  dbus.MakeVariant(int64(m.duration)),
-		"xesam:title":   dbus.MakeVariant(title),
-		"xesam:artist":  dbus.MakeVariant([]string{artist}),
-		"xesam:album":   dbus.MakeVariant(album),
-		"xesam:url":     dbus.MakeVariant((&url.URL{Scheme: "file", Path: m.flacPath}).String()),
-	}
-
-	maps.Copy(m.metadata, readSongExtraTags(m.flacPath, m.duration))
-
-	if coverData := m.extractAlbumArt(); coverData != "" {
-		m.metadata["mpris:artUrl"] = dbus.MakeVariant(coverData)
-	}
+	path := m.flacPath
+	duration := m.duration
+	m.mu.Unlock()
+	go func() {
+		title, artist, album := getSongMetadata(path)
+		extra := readSongExtraTags(path, duration)
+		cover := m.extractAlbumArt(path)
+		h := fnv.New64a()
+		h.Write([]byte(filepath.Clean(path)))
+		trackID := dbus.ObjectPath(fmt.Sprintf("/org/mpris/MediaPlayer2/TrackList/%016x", h.Sum64()))
+		metadata := map[string]dbus.Variant{
+			"mpris:trackid": dbus.MakeVariant(trackID),
+			"mpris:length":  dbus.MakeVariant(int64(duration)),
+			"xesam:title":   dbus.MakeVariant(title),
+			"xesam:artist":  dbus.MakeVariant([]string{artist}),
+			"xesam:album":   dbus.MakeVariant(album),
+			"xesam:url":     dbus.MakeVariant((&url.URL{Scheme: "file", Path: path}).String()),
+		}
+		maps.Copy(metadata, extra)
+		if cover != "" {
+			metadata["mpris:artUrl"] = dbus.MakeVariant(cover)
+		}
+		m.mu.Lock()
+		if m.flacPath != path {
+			m.mu.Unlock()
+			return
+		}
+		m.trackID = trackID
+		m.metadata = metadata
+		m.mu.Unlock()
+		m.sendPropertiesChanged("org.mpris.MediaPlayer2.Player", map[string]any{
+			"Metadata": metadata,
+		})
+	}()
 }
 
 // readSongExtraTags reads the extended Xesam metadata fields of an audio file.
@@ -970,21 +1006,21 @@ func rememberAlbumArt(path, art string) {
 	albumArtCache[path] = art
 }
 
-// extractAlbumArt extracts the album art.
+// extractAlbumArt extracts the album art of one song path.
 // If the audio file has no cover, it uses the default cover image.
 //
-// extractAlbumArt 提取专辑封面。
+// extractAlbumArt 提取一个歌曲路径的专辑封面。
 // 如果音频文件没有封面，则使用默认封面图片。
-func (m *MPRISServer) extractAlbumArt() string {
+func (m *MPRISServer) extractAlbumArt(path string) string {
 	if onlineCoverFileFor != nil {
-		if coverPath := onlineCoverFileFor(m.flacPath); coverPath != "" {
+		if coverPath := onlineCoverFileFor(path); coverPath != "" {
 			return "file://" + coverPath
 		}
 	}
-	if art, ok := cachedAlbumArt(m.flacPath); ok {
+	if art, ok := cachedAlbumArt(path); ok {
 		return art
 	}
-	f, err := os.Open(m.flacPath)
+	f, err := os.Open(path)
 	if err != nil {
 		return m.getDefaultCoverArt()
 	}
@@ -998,7 +1034,7 @@ func (m *MPRISServer) extractAlbumArt() string {
 	if pic := metadata.Picture(); pic != nil {
 		art := m.encodePictureToBase64(pic)
 		if art != "" {
-			rememberAlbumArt(m.flacPath, art)
+			rememberAlbumArt(path, art)
 		}
 		return art
 	}
@@ -1091,10 +1127,14 @@ func (m *MPRISServer) sendPropertiesChanged(interfaceName string, changedPropert
 
 // calculateDuration calculates the audio duration in microseconds. Online
 // placeholder paths have no file on disk, so the running decoder reports the
-// length; local files fall back to a short decode probe.
+// length; local files fall back to a short decode probe. The probe runs off
+// the caller thread and lands later together with a metadata refresh; a probe
+// that outlived its song is dropped instead of overwriting the newer one.
 //
 // calculateDuration 计算音频时长（以微秒为单位）。在线占位路径没有磁盘文件，
-// 由运行中的解码器报告长度；本地文件回退到短解码探测。
+// 由运行中的解码器报告长度；本地文件回退到短解码探测。探测在调用方线程之外
+// 运行，结果连同元数据刷新稍后落地；活得比它的歌更久的探针直接丢弃，
+// 不覆盖更新的那一次。
 func (m *MPRISServer) calculateDuration() error {
 	if m.player != nil {
 		speaker.Lock()
@@ -1109,12 +1149,11 @@ func (m *MPRISServer) calculateDuration() error {
 			return nil
 		}
 	}
-	// The probe runs off the caller thread; the duration fills in later and a
-	// metadata refresh follows.
-	//
-	// 探测在调用方线程之外运行；时长稍后填充并刷新元数据。
+	m.mu.Lock()
+	path := m.flacPath
+	m.mu.Unlock()
 	go func() {
-		streamer, format, err := decodeAudioFile(m.flacPath)
+		streamer, format, err := decodeAudioFile(path)
 		if err != nil {
 			return
 		}
@@ -1125,15 +1164,13 @@ func (m *MPRISServer) calculateDuration() error {
 		}
 		duration := int64(float64(totalSamples) / float64(format.SampleRate) * 1e6)
 		m.mu.Lock()
+		if m.flacPath != path {
+			m.mu.Unlock()
+			return
+		}
 		m.duration = duration
 		m.mu.Unlock()
 		m.updateMetadata()
-		m.mu.Lock()
-		metadata := m.metadata
-		m.mu.Unlock()
-		m.sendPropertiesChanged("org.mpris.MediaPlayer2.Player", map[string]any{
-			"Metadata": metadata,
-		})
 	}()
 	return nil
 }
@@ -1159,13 +1196,6 @@ func (m *MPRISServer) UpdateSong(path string) {
 
 	m.calculateDuration()
 	m.updateMetadata()
-
-	m.mu.Lock()
-	metadata := m.metadata
-	m.mu.Unlock()
-	m.sendPropertiesChanged("org.mpris.MediaPlayer2.Player", map[string]any{
-		"Metadata": metadata,
-	})
 }
 
 // StartUpdateLoop keeps the cached position fresh for the rare callers that
@@ -1174,7 +1204,7 @@ func (m *MPRISServer) UpdateSong(path string) {
 // StartUpdateLoop 在无客户端轮询时保持缓存位置新鲜，
 // 供少数直接读取缓存的调用方使用。
 func (m *MPRISServer) StartUpdateLoop() {
-	go func() {
+	m.workers.Go(func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 
@@ -1202,5 +1232,5 @@ func (m *MPRISServer) StartUpdateLoop() {
 				}
 			}
 		}
-	}()
+	})
 }

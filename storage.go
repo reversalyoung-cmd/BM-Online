@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // StorageData holds the data stored in the storage.json file.
@@ -83,6 +84,16 @@ func loadStorageData() (*StorageData, error) {
 // 慢盘不阻塞界面。任务按入队顺序执行。
 var storageWriteQueue = make(chan func(), 64)
 
+// storageWriteMu guards the queue against a send after the writer stopped.
+//
+// storageWriteMu 保护队列，防止写入协程停止后继续发送。
+var storageWriteMu sync.Mutex
+
+// storageWriterStopped records that the writer is gone.
+//
+// storageWriterStopped 记录写入协程已退出。
+var storageWriterStopped bool
+
 func init() {
 	go func() {
 		for job := range storageWriteQueue {
@@ -91,11 +102,30 @@ func init() {
 	}()
 }
 
+// stopStorageWriter lets the storage writer exit and drops later jobs. It runs
+// when the process is on its way out, so nothing is left to read them.
+//
+// stopStorageWriter 让存储写入协程退出，并丢弃之后的任务。它在进程退出流程中
+// 调用，此时没有人在读它们。
+func stopStorageWriter() {
+	storageWriteMu.Lock()
+	storageWriterStopped = true
+	storageWriteMu.Unlock()
+	close(storageWriteQueue)
+}
+
 // queueStorageWrite schedules a storage read-modify-write on the writer
-// goroutine. Failures are reported to the log.
+// goroutine. Failures are reported to the log. Once the writer stopped the job
+// is dropped, so a late save never panics on a closed channel.
 //
 // queueStorageWrite 把一次存储读改写投给写入协程。失败写入日志。
+// 写入协程已停后任务直接丢弃，迟到的保存不会因已关闭的通道而 panic。
 func queueStorageWrite(job func() error) {
+	storageWriteMu.Lock()
+	defer storageWriteMu.Unlock()
+	if storageWriterStopped {
+		return
+	}
 	storageWriteQueue <- func() {
 		if err := job(); err != nil {
 			l.Warnf("storage write failed: %v\n\n存储写入失败: %v", err, err)

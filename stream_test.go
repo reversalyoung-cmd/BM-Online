@@ -333,3 +333,109 @@ func TestBufferedStreamSeek(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// stalledSource is a decoded stream whose Stream call blocks until Close
+// unblocks it, so a buffered stream can be held mid fill the way a dead
+// network holds it.
+//
+// stalledSource 是一个 Stream 调用阻塞到 Close 才返回的解码流，
+// 用于像断网那样把缓冲流卡在填充中。
+type stalledSource struct {
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *stalledSource) Stream(samples [][2]float64) (int, bool) {
+	<-s.release
+	return 0, false
+}
+
+func (s *stalledSource) Err() error {
+	return nil
+}
+
+func (s *stalledSource) Len() int {
+	return 1000
+}
+
+func (s *stalledSource) Position() int {
+	return 0
+}
+
+func (s *stalledSource) Seek(p int) error {
+	return nil
+}
+
+func (s *stalledSource) Close() error {
+	s.once.Do(func() { close(s.release) })
+	return nil
+}
+
+// chunkReader hands out fixed size chunks so read progress is predictable,
+// and fails after a chosen number of them.
+//
+// chunkReader 按固定大小发块，读取进度可预测，到选定的块数后失败。
+type chunkReader struct {
+	chunk     int
+	failAfter int
+	served    int
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if r.failAfter > 0 && r.served >= r.failAfter {
+		return 0, errors.New("source failed")
+	}
+	if r.chunk <= 0 {
+		return 0, nil
+	}
+	n := min(r.chunk, len(p))
+	for i := range n {
+		p[i] = byte(i)
+	}
+	r.served++
+	return n, nil
+}
+
+// TestReadStalledProgressAndErrors checks that the stall reader fills the
+// buffer, keeps the bytes it already read when the source fails, and reports
+// a read that returned nothing at all.
+//
+// TestReadStalledProgressAndErrors 检查停顿读取器会填满缓冲区，源失败时保留
+// 已读到的字节，并上报一次什么都没读到的读取。
+func TestReadStalledProgressAndErrors(t *testing.T) {
+	buf := make([]byte, 8)
+	n, err := readStalled(&chunkReader{chunk: 3}, buf)
+	if err != nil || n != len(buf) {
+		t.Fatalf("fill: got %d %v, want %d nil", n, err, len(buf))
+	}
+
+	buf = make([]byte, 8)
+	n, err = readStalled(&chunkReader{chunk: 3, failAfter: 2}, buf)
+	if err == nil || n != 6 {
+		t.Fatalf("partial: got %d %v, want 6 with an error", n, err)
+	}
+
+	buf = make([]byte, 8)
+	n, err = readStalled(&chunkReader{}, buf)
+	if err == nil || n != 0 {
+		t.Fatalf("empty read: got %d %v, want 0 with an error", n, err)
+	}
+}
+
+// TestBufferedStreamCloseAfterStalledSeek checks that stopping a stream whose
+// fill goroutine is stuck behind a seek survives: the seek times out and hands
+// the work to a reaper, and the close must not close the quit channel the seek
+// already took away.
+//
+// TestBufferedStreamCloseAfterStalledSeek 检查填充协程被跳转卡住时停止流能
+// 存活：跳转超时后交给收割协程，关闭不得关闭已被跳转拿走的 quit 通道。
+func TestBufferedStreamCloseAfterStalledSeek(t *testing.T) {
+	src := &stalledSource{release: make(chan struct{})}
+	s := newBufferedStream(src, beep.SampleRate(44100))
+	if err := s.Seek(10); err != nil {
+		t.Fatalf("seek: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}

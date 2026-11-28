@@ -72,20 +72,53 @@ const (
 	searchResultPages = 5
 )
 
-// searchScope collects every page of one result group.
+// collectPages drives the paged fetch of one result group. Page zero comes
+// first because its total decides how many more pages the query needs, and
+// those run in parallel. Each fetch stores its own batch and reports the
+// group total; a failed page contributes nothing.
 //
-// searchScope 收集一个结果组的全部分页。
+// collectPages 驱动一个结果组的分页抓取。先取首页，它的 total 决定还要几页，
+// 其余各页并行抓取。每次抓取自行存好批次并回报总数；某页失败则不贡献内容。
+func collectPages(fetch func(page int) (int, error)) {
+	total, err := fetch(0)
+	if err != nil {
+		return
+	}
+	needed := searchResultPages
+	if total > 0 {
+		needed = (total + searchResultLimit - 1) / searchResultLimit
+	}
+	needed = min(needed, searchResultPages)
+	if needed <= 1 {
+		return
+	}
+	var wg sync.WaitGroup
+	for page := 1; page < needed; page++ {
+		wg.Add(1)
+		go func(page int) {
+			defer wg.Done()
+			fetch(page)
+		}(page)
+	}
+	wg.Wait()
+}
+
+// searchScope collects every page of one song result group.
+//
+// searchScope 收集一个歌曲结果组的全部分页。
 func searchScope(fetch func(limit, offset int) ([]ncm.SongItem, int, error)) []ncm.SongItem {
-	var songs []ncm.SongItem
-	for page := range searchResultPages {
+	batches := make([][]ncm.SongItem, searchResultPages)
+	collectPages(func(page int) (int, error) {
 		batch, total, err := fetch(searchResultLimit, page*searchResultLimit)
 		if err != nil {
-			break
+			return 0, err
 		}
-		songs = append(songs, batch...)
-		if len(batch) < searchResultLimit || len(songs) >= total {
-			break
-		}
+		batches[page] = batch
+		return total, nil
+	})
+	var songs []ncm.SongItem
+	for page := range searchResultPages {
+		songs = append(songs, batches[page]...)
 	}
 	return songs
 }
@@ -109,9 +142,10 @@ func accountDisplayName(user string) string {
 // qrPollIntervalMs 是两次二维码登录状态轮询之间的间隔毫秒数。
 const qrPollIntervalMs = 1500
 
-// mediaEntry is one row of a tree level.
+// mediaEntry is one row of a tree level. readonly marks a playlist row the
+// account cannot modify.
 //
-// mediaEntry 是树中一层的一行。
+// mediaEntry 是树中一层的一行。readonly 标记账号无法修改的歌单行。
 type mediaEntry struct {
 	name       string
 	kind       int
@@ -120,6 +154,7 @@ type mediaEntry struct {
 	path       string
 	mtime      time.Time
 	searchType int
+	readonly   bool
 }
 
 // isDirEntry reports whether the entry opens another level instead of
@@ -131,12 +166,18 @@ func isDirEntry(kind int) bool {
 }
 
 // mediaLevel is one level of the tree browser: a column of entries with its
-// own cursor and scroll window.
+// own cursor and scroll window. playlistID marks the song level of one
+// playlist, zero when the level is not a playlist song list. readonly marks a
+// playlist level the account cannot modify.
 //
 // mediaLevel 是树浏览器的一层：一列条目，带自己的光标与滚动窗口。
+// playlistID 标记歌单的歌曲层，非歌单歌曲层时为 0。
+// readonly 标记账号无法修改的歌单层。
 type mediaLevel struct {
 	title        string
 	dirPath      string
+	playlistID   int64
+	readonly     bool
 	entries      []mediaEntry
 	base         []mediaEntry
 	filter       string
@@ -182,13 +223,44 @@ type Media struct {
 	qrPolled  time.Time
 	qrPolling bool
 
-	searchMode  int
+	searchMode     int
 	searchInputPos int
-	searchData  *onlineSearch
-	savedLevels []mediaLevel
-	searchQuery string
+	searchData     *onlineSearch
+	savedLevels    []mediaLevel
+	searchQuery    string
 
-	dirSelectionCache map[string]bool
+	// dirSelections holds the directories that contain a selected song, and
+	// dirSelectionGen is the playlist generation it was built for. It is derived
+	// from the playlist alone, so one build serves many redraws and no directory
+	// listing can make it stale.
+	//
+	// dirSelections 保存含选中歌曲的目录，dirSelectionGen 是建立它时的播放列表
+	// 世代。它只由播放列表推导，一次建立服务多次重绘，目录列表也不会让它过期。
+	dirSelections   map[string]bool
+	dirSelectionGen int64
+
+	// previewListings caches the file listing the preview column shows for a
+	// local directory. Every library scan drops it, so a burst of redraws reads
+	// the disk once per scan instead of once per redraw.
+	//
+	// previewListings 缓存预览列为本地目录显示的文件列表。每次媒体库扫描都丢弃
+	// 它，一连串重绘因此每次扫描读一次盘，而不是每次重绘读一次。
+	previewListings map[string][]mediaEntry
+
+	editMode bool
+	editSel  map[string]bool
+	editClip editClipboard
+
+	// pickMode marks that the media tree picker is open on the search screen,
+	// pickEntry is the search result it carries, and pickBaseLevels is how many
+	// levels the search screen held when the picker opened.
+	//
+	// pickMode 表示搜索屏上的媒体树选择器已打开，pickEntry 是它携带的搜索结果，
+	// pickBaseLevels 是选择器打开时搜索屏的层数。
+	pickMode       bool
+	pickEntry      mediaEntry
+	pickBaseLevels int
+	download       *mediaDownloader
 
 	sortMode         int
 	nameDisplayMode  int
@@ -200,7 +272,7 @@ type Media struct {
 //
 // NewMedia 创建绑定到应用程序的媒体库页面。
 func NewMedia(app *App) *Media {
-	return &Media{
+	media := &Media{
 		app:             app,
 		client:          app.ncmClient,
 		index:           app.onlineIndex,
@@ -208,6 +280,21 @@ func NewMedia(app *App) *Media {
 		sortMode:        initialSortMode(),
 		nameDisplayMode: initialNameDisplayMode(true),
 	}
+	media.download = newMediaDownloader(app, app.ncmClient)
+	media.download.onItem = func() {
+		app.enqueueAction(func() {
+			media.refreshLocalLevels()
+			media.redraw()
+		})
+	}
+	media.download.onDone = func(done, failed int) {
+		app.enqueueAction(func() {
+			media.refreshLocalLevels()
+			media.setStatus(downloadSummaryText(done, failed))
+			media.redraw()
+		})
+	}
+	return media
 }
 
 // rootEntries builds the first level of the tree.
@@ -246,6 +333,24 @@ func (o *Media) accountEntry() mediaEntry {
 	}
 }
 
+// buildRootLevel builds the media tree root: the online tree with network,
+// the music directory itself without it, so the page starts like the
+// offline-only player.
+//
+// buildRootLevel 构建媒体库树的根层：有网络时是在线树，无网络时直接是音乐目录，
+// 页面起步与纯离线播放器一致。
+func (o *Media) buildRootLevel() mediaLevel {
+	if o.app != nil && o.app.offlineMode {
+		level := mediaLevel{title: uiText("Local Music", "本地音乐"), dirPath: o.app.LibraryPath}
+		level.setLevelEntries(localEntries(o.app.LibraryPath))
+		o.rebuildLevelEntries(&level, false)
+		return level
+	}
+	root := mediaLevel{pinAccount: true}
+	root.setLevelEntries(o.rootEntries())
+	return root
+}
+
 // currentLevel returns the level the cursor is on. When no level exists yet,
 // which happens before the first Init on the session resume path, the root
 // level is built first.
@@ -254,9 +359,7 @@ func (o *Media) accountEntry() mediaEntry {
 // 先构建根层。
 func (o *Media) currentLevel() *mediaLevel {
 	if len(o.levels) == 0 {
-		root := mediaLevel{pinAccount: true}
-		root.setLevelEntries(o.rootEntries())
-		o.levels = []mediaLevel{root}
+		o.levels = []mediaLevel{o.buildRootLevel()}
 	}
 	return &o.levels[len(o.levels)-1]
 }
@@ -280,10 +383,12 @@ func entryAtCursor(level *mediaLevel) (mediaEntry, bool) {
 
 // Init rebuilds the root when the page has no state and refreshes the account
 // playlist list the first time it is missing. It leaves the search screen and
-// closes the search input, so typed keys reach the tree again.
+// closes the search input, so typed keys reach the tree again. Without
+// network the root is the music directory and no account refresh runs.
 //
 // Init 在页面没有状态时重建根层，账号歌单列表首次缺失时刷新。
-// 它离开搜索屏并关闭搜索输入，按键重新作用于树。
+// 它离开搜索屏并关闭搜索输入，按键重新作用于树。无网络时根层是音乐目录，
+// 且不刷新账号。
 func (o *Media) Init() {
 	if o.view == onlineViewSearch {
 		o.exitSearchView()
@@ -291,11 +396,9 @@ func (o *Media) Init() {
 	o.searchMode = searchNone
 	o.searchQuery = ""
 	if len(o.levels) == 0 && o.view == onlineViewTree {
-		root := mediaLevel{pinAccount: true}
-		root.setLevelEntries(o.rootEntries())
-		o.levels = []mediaLevel{root}
+		o.levels = []mediaLevel{o.buildRootLevel()}
 	}
-	if o.client.LoggedIn() && o.index.User() == "" {
+	if (o.app == nil || !o.app.offlineMode) && o.client.LoggedIn() && o.index.User() == "" {
 		o.refreshUser()
 	}
 }
@@ -310,7 +413,7 @@ func (o *Media) refreshUser() {
 	o.loading = true
 	go func() {
 		err := o.index.RefreshUser(o.client)
-		o.app.actionQueue <- func() {
+		o.app.enqueueAction(func() {
 			o.loading = false
 			if err != nil {
 				o.app.sendErrorNotification(uiText("Failed to refresh playlists: ", "刷新歌单失败：") + err.Error())
@@ -318,14 +421,26 @@ func (o *Media) refreshUser() {
 			}
 			o.rebuildRoot()
 			o.setStatus(uiText("Playlists updated", "歌单已更新"))
-		}
+		})
 	}()
 }
 
-// rebuildRoot refreshes the root level in place, keeping the cursor.
+// rebuildRoot refreshes the root level in place, keeping the cursor. Without
+// network it re-reads the music directory instead of the online tree.
 //
-// rebuildRoot 就地刷新根层，保留光标位置。
+// rebuildRoot 就地刷新根层，保留光标位置。无网络时改为重读音乐目录，
+// 不碰在线树。
 func (o *Media) rebuildRoot() {
+	if o.app != nil && o.app.offlineMode {
+		if len(o.levels) > 0 && o.levels[0].dirPath != "" {
+			root := &o.levels[0]
+			root.setLevelEntries(localEntries(root.dirPath))
+			if root.cursor >= len(root.entries) {
+				root.cursor = max(len(root.entries)-1, 0)
+			}
+		}
+		return
+	}
 	if len(o.levels) == 0 {
 		root := mediaLevel{pinAccount: true}
 		root.setLevelEntries(o.rootEntries())
@@ -368,6 +483,32 @@ func (o *Media) playlistSet() map[string]bool {
 	return set
 }
 
+// selectionCache returns the set of directories that hold a selected song,
+// built from the current playlist instead of from a directory listing: every
+// playlist entry marks its own directory and each ancestor of it. The answer
+// then needs no disk read and cannot go stale the way a listing can.
+//
+// selectionCache 返回含有选中歌曲的目录集合，按当前播放列表建立，而不是按
+// 目录列表建立：每个播放列表条目标记它自己的目录及其每个祖先。答案因此不需要
+// 读盘，也不会像目录列表那样过期。
+func (o *Media) selectionCache() map[string]bool {
+	gen := o.app.playlistGen.Load()
+	if o.dirSelections == nil || o.dirSelectionGen != gen {
+		set := make(map[string]bool, len(o.app.Playlist))
+		for _, songPath := range o.app.Playlist {
+			for dir := filepath.Dir(songPath); ; dir = filepath.Dir(dir) {
+				set[dir] = true
+				if parent := filepath.Dir(dir); parent == dir {
+					break
+				}
+			}
+		}
+		o.dirSelections = set
+		o.dirSelectionGen = gen
+	}
+	return o.dirSelections
+}
+
 // entrySelected reports whether one entry counts as selected: songs and local
 // files by their path, playlists when any of their songs sits in the playlist
 // and local directories when any song under them does.
@@ -386,21 +527,7 @@ func (o *Media) entrySelected(entry mediaEntry, set map[string]bool) bool {
 	case mediaEntryPlaylist:
 		return o.index.AnyTrackIn(entry.trackID, set)
 	case mediaEntryLocalDir, mediaEntryLocalRoot:
-		if cached, ok := o.dirSelectionCache[entry.path]; ok {
-			return cached
-		}
-		selected := false
-		for _, songPath := range collectLocalSongs(entry.path) {
-			if set[songPath] {
-				selected = true
-				break
-			}
-		}
-		if o.dirSelectionCache == nil {
-			o.dirSelectionCache = make(map[string]bool)
-		}
-		o.dirSelectionCache[entry.path] = selected
-		return selected
+		return o.selectionCache()[entry.path]
 	}
 	return false
 }
@@ -437,6 +564,26 @@ func (o *Media) HandleKey(key rune) (Page, bool, error) {
 		return nil, false, nil
 	}
 
+	if o.pickMode {
+		o.handlePickKey(key)
+		return nil, false, nil
+	}
+
+	if o.editMode {
+		o.handleEditKey(key)
+		return nil, false, nil
+	}
+
+	if IsKey(key, GlobalConfig.Keymap.Media.PlaylistEdit) {
+		if o.view == onlineViewSearch {
+			o.enterPickMode()
+		} else {
+			o.enterEditMode()
+		}
+		o.redraw()
+		return nil, false, nil
+	}
+
 	if IsKey(key, GlobalConfig.Keymap.Media.NavUp) {
 		o.moveCursor(-1)
 		o.redraw()
@@ -448,7 +595,7 @@ func (o *Media) HandleKey(key rune) (Page, bool, error) {
 		return nil, false, nil
 	}
 	if IsKey(key, GlobalConfig.Keymap.Media.NavExitDir) {
-		o.escapeBack()
+		o.navExitDir()
 		o.redraw()
 		return nil, false, nil
 	}
@@ -569,22 +716,31 @@ func (o *Media) handleSearchKey(key rune) {
 
 // startSearch opens the search input. On the root level it opens the online
 // search screen with an empty query; on every other level the input filters
-// that level in place and starts from the query of the last filter.
+// that level in place and starts from the query of the last filter. Without
+// network the key always filters in place and never opens the online screen.
+// On the search screen with results shown the key does nothing, so a search in
+// progress is never reset and the tree picker keeps its keys.
 //
-// startSearch 打开搜索输入。根层打开查询为空的在线搜索屏；
-// 其他层就地过滤该层，并从上次过滤的查询开始。
+// startSearch 打开搜索输入。根层打开查询为空的在线搜索屏；其他层就地过滤该层，
+// 并从上次过滤的查询开始。无网络时始终就地过滤，不打开在线搜索屏。
+// 搜索屏已有结果时该键不做任何事，进行中的搜索不会被重置，树选择器也保有它的按键。
 func (o *Media) startSearch() {
 	o.status = ""
-	if o.view != onlineViewSearch {
-		if len(o.levels) > 1 {
-			level := o.currentLevel()
-			o.searchMode = searchFilter
-			o.searchQuery = level.filter
-			o.searchInputPos = len([]rune(level.filter))
+	if o.view == onlineViewSearch {
+		if len(o.levels) > 0 {
 			return
 		}
-		o.currentLevel()
+		o.openOnlineSearch()
+		return
 	}
+	if len(o.levels) > 1 || (o.app != nil && o.app.offlineMode) {
+		level := o.currentLevel()
+		o.searchMode = searchFilter
+		o.searchQuery = level.filter
+		o.searchInputPos = len([]rune(level.filter))
+		return
+	}
+	o.currentLevel()
 	o.openOnlineSearch()
 }
 
@@ -752,41 +908,47 @@ func (o *Media) submitOnlineSearch(query string) {
 		}()
 		go func() {
 			defer wg.Done()
-			for page := range searchResultPages {
+			batches := make([][]ncm.ArtistItem, searchResultPages)
+			collectPages(func(page int) (int, error) {
 				batch, total, err := o.client.SearchArtists(query, searchResultLimit, page*searchResultLimit)
 				if err != nil {
-					break
+					return 0, err
 				}
-				data.artists = append(data.artists, batch...)
-				if len(batch) < searchResultLimit || len(data.artists) >= total {
-					break
-				}
+				batches[page] = batch
+				return total, nil
+			})
+			for page := range searchResultPages {
+				data.artists = append(data.artists, batches[page]...)
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			for page := range searchResultPages {
+			batches := make([][]ncm.AlbumItem, searchResultPages)
+			collectPages(func(page int) (int, error) {
 				batch, total, err := o.client.SearchAlbums(query, searchResultLimit, page*searchResultLimit)
 				if err != nil {
-					break
+					return 0, err
 				}
-				data.albums = append(data.albums, batch...)
-				if len(batch) < searchResultLimit || len(data.albums) >= total {
-					break
-				}
+				batches[page] = batch
+				return total, nil
+			})
+			for page := range searchResultPages {
+				data.albums = append(data.albums, batches[page]...)
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			for page := range searchResultPages {
+			batches := make([][]ncm.PlaylistItem, searchResultPages)
+			collectPages(func(page int) (int, error) {
 				batch, total, err := o.client.SearchPlaylists(query, searchResultLimit, page*searchResultLimit)
 				if err != nil {
-					break
+					return 0, err
 				}
-				data.playlists = append(data.playlists, batch...)
-				if len(batch) < searchResultLimit || len(data.playlists) >= total {
-					break
-				}
+				batches[page] = batch
+				return total, nil
+			})
+			for page := range searchResultPages {
+				data.playlists = append(data.playlists, batches[page]...)
 			}
 		}()
 		go func() {
@@ -796,10 +958,10 @@ func (o *Media) submitOnlineSearch(query string) {
 			})
 		}()
 		wg.Wait()
-		o.app.actionQueue <- func() {
+		o.app.enqueueAction(func() {
 			o.loading = false
 			o.pushSearchResults(data)
-		}
+		})
 	}()
 }
 
@@ -819,6 +981,15 @@ func (o *Media) pushSearchResults(data *onlineSearch) {
 		return
 	}
 	o.searchData = data
+	o.levels = []mediaLevel{searchScopeLevel(uiText("Search: ", "搜索: ") + data.query)}
+	o.setStatus("")
+}
+
+// searchScopeLevel builds the level that lists every result group of the
+// online search; it is the left column of the search screen.
+//
+// searchScopeLevel 构建列出在线搜索全部结果分组的层；它是搜索屏的左列。
+func searchScopeLevel(title string) mediaLevel {
 	entries := []mediaEntry{
 		{name: uiText("Songs", "歌曲"), kind: mediaEntrySearchCat, searchType: searchCatSongs},
 		{name: uiText("Artists", "歌手"), kind: mediaEntrySearchCat, searchType: searchCatArtists},
@@ -826,10 +997,9 @@ func (o *Media) pushSearchResults(data *onlineSearch) {
 		{name: uiText("Playlists", "歌单"), kind: mediaEntrySearchCat, searchType: searchCatPlaylists},
 		{name: uiText("Lyrics", "歌词"), kind: mediaEntrySearchCat, searchType: searchCatLyrics},
 	}
-	level := mediaLevel{title: uiText("Search: ", "搜索: ") + data.query, isSearch: true}
+	level := mediaLevel{title: title, isSearch: true}
 	level.setLevelEntries(entries)
-	o.levels = []mediaLevel{level}
-	o.setStatus("")
+	return level
 }
 
 // searchCategoryEntries builds the rows of one result group.
@@ -858,7 +1028,7 @@ func (o *Media) searchCategoryEntries(searchType int) (string, []mediaEntry) {
 	case searchCatPlaylists:
 		entries := make([]mediaEntry, 0, len(data.playlists))
 		for _, playlist := range data.playlists {
-			entries = append(entries, mediaEntry{name: playlist.Name, kind: mediaEntryPlaylist, trackID: playlist.ID})
+			entries = append(entries, mediaEntry{name: playlist.Name, kind: mediaEntryPlaylist, trackID: playlist.ID, readonly: !playlist.Owned})
 		}
 		return uiText("Playlists", "歌单"), entries
 	case searchCatLyrics:
@@ -935,7 +1105,7 @@ func (o *Media) openAlbum(entry mediaEntry, replace bool) {
 	o.setStatus(uiText("Loading: ", "加载：") + entry.name)
 	go func() {
 		_, songs, err := o.client.AlbumDetail(entry.trackID)
-		o.app.actionQueue <- func() {
+		o.app.enqueueAction(func() {
 			o.loading = false
 			if err != nil {
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + err.Error())
@@ -952,7 +1122,7 @@ func (o *Media) openAlbum(entry mediaEntry, replace bool) {
 			level.setLevelEntries(entries)
 			o.levels = append(o.levels, level)
 			o.warmCursorEntry()
-		}
+		})
 	}()
 }
 
@@ -967,7 +1137,7 @@ func (o *Media) openArtist(entry mediaEntry) {
 	o.setStatus(uiText("Loading: ", "加载：") + entry.name)
 	go func() {
 		songs, err := o.client.ArtistHotSongs(entry.trackID)
-		o.app.actionQueue <- func() {
+		o.app.enqueueAction(func() {
 			o.loading = false
 			if err != nil {
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + err.Error())
@@ -978,7 +1148,7 @@ func (o *Media) openArtist(entry mediaEntry) {
 			level.setLevelEntries(entries)
 			o.levels = append(o.levels, level)
 			o.warmCursorEntry()
-		}
+		})
 	}()
 }
 
@@ -1138,21 +1308,23 @@ func (o *Media) prefetchPreview() {
 		return
 	}
 	o.index.FetchTracks(o.client, entry.trackID, func(idxPlaylist, error) {
-		o.app.actionQueue <- func() { o.redraw() }
+		o.app.enqueueAction(func() { o.redraw() })
 	})
 }
 
 // escapeBack steps one level outward and reports whether a step happened.
+// In the playlist edit mode it leaves the mode first.
 //
-// escapeBack 向外退回一层，并报告是否发生了退回。
-// escapeBack steps one level outward and reports whether a step happened. It
-// closes the search input first, then clears the filter of the current level,
-// then pops the level. On the search screen it pops the result levels and
-// leaves the screen.
-//
-// escapeBack 向外退回一层，并报告是否发生了退回。先关闭搜索输入，
-// 再清除当前层的过滤，最后弹出该层。在搜索屏上先弹结果层，再离开搜索屏。
+// escapeBack 向外退回一层，并报告是否发生了退回。歌单编辑模式下先退出该模式。
 func (o *Media) escapeBack() bool {
+	if o.pickMode {
+		o.exitPickMode()
+		return true
+	}
+	if o.editMode {
+		o.exitEditMode()
+		return true
+	}
 	if o.searchMode == searchFilter {
 		o.closeFilterInput()
 		return true
@@ -1184,6 +1356,30 @@ func (o *Media) escapeBack() bool {
 			return true
 		}
 	}
+	return o.popLevel()
+}
+
+// navExitDir runs the back key one level outward. On the search screen it
+// only steps out of a result category and otherwise stays on the screen:
+// leaving the search screen is esc and tab.
+//
+// navExitDir 执行退回键向外一层。搜索屏上只退出结果分组，其他情况留在屏上：
+// 离开搜索屏只用 esc 与 tab。
+func (o *Media) navExitDir() {
+	if o.view == onlineViewSearch {
+		if len(o.levels) > 1 {
+			o.levels = o.levels[:len(o.levels)-1]
+		}
+		return
+	}
+	o.escapeBack()
+}
+
+// popLevel drops the current level when a deeper level exists and reports
+// whether it dropped one.
+//
+// popLevel 在还有更深的层时弹出当前层，并报告是否弹出了层。
+func (o *Media) popLevel() bool {
 	if len(o.levels) > 1 {
 		o.levels = o.levels[:len(o.levels)-1]
 		return true
@@ -1273,7 +1469,7 @@ func (o *Media) pushPlaylists(entry mediaEntry) {
 		if pl.id == likedID {
 			continue
 		}
-		entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id})
+		entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned})
 	}
 	level := mediaLevel{title: entry.name}
 	level.setLevelEntries(entries)
@@ -1281,10 +1477,13 @@ func (o *Media) pushPlaylists(entry mediaEntry) {
 	o.warmCursorEntry()
 }
 
-// localEntries builds the tree rows of one local directory.
+// localEntries builds the tree rows of one local directory. It is a free
+// function because the main thread and the scan workers both use it, and it
+// touches nothing but its argument and the disk.
 //
-// localEntries 构建一个本地目录的树行。
-func (o *Media) localEntries(dir string) []mediaEntry {
+// localEntries 构建一个本地目录的树行。它是自由函数，主线程与扫描 worker 都
+// 用，只碰它的参数和磁盘。
+func localEntries(dir string) []mediaEntry {
 	entries := make([]mediaEntry, 0)
 	for _, libEntry := range readLibraryEntries(dir) {
 		name := libEntry.entry.Name()
@@ -1298,6 +1497,78 @@ func (o *Media) localEntries(dir string) []mediaEntry {
 	return entries
 }
 
+// localLevelScan is the on-disk state of one local level slot, read away from
+// the main thread and folded back on it.
+//
+// localLevelScan 是一个本地层槽位的磁盘状态，在主线程之外读取，回到主线程折回。
+type localLevelScan struct {
+	index   int
+	dirPath string
+	exists  bool
+	entries []mediaEntry
+}
+
+// localLevelSlots snapshots the index and the directory of every local level
+// so a scan can run without touching the tree.
+//
+// localLevelSlots 快照每个本地层的下标与目录，使扫描不必碰树。
+func (o *Media) localLevelSlots() []localLevelScan {
+	slots := make([]localLevelScan, 0, len(o.levels))
+	for i := range o.levels {
+		if o.levels[i].dirPath != "" {
+			slots = append(slots, localLevelScan{index: i, dirPath: o.levels[i].dirPath})
+		}
+	}
+	return slots
+}
+
+// scanLocalLevels reads the on-disk state of the given level slots away from
+// the main thread. It only touches the snapshot it is handed, so interface
+// state is never read from a worker.
+//
+// scanLocalLevels 在主线程之外读取给定层槽位的磁盘状态。它只碰传入的快照，
+// worker 因此不读界面状态。
+func scanLocalLevels(slots []localLevelScan) {
+	for i := range slots {
+		slots[i].exists = dirExists(slots[i].dirPath)
+		if slots[i].exists {
+			slots[i].entries = localEntries(slots[i].dirPath)
+		}
+	}
+}
+
+// applyLocalLevelScans folds the scanned state of the local levels back into
+// the tree on the main thread and reports whether anything visible changed.
+// A slot whose level moved on is dropped instead of applied.
+//
+// applyLocalLevelScans 在主线程上把本地层的扫描结果折回树中，并报告可见内容
+// 是否有变化。层已移位的槽位直接丢弃，不应用。
+func (o *Media) applyLocalLevelScans(slots []localLevelScan) bool {
+	o.previewListings = nil
+	changed := false
+	for _, slot := range slots {
+		if slot.index >= len(o.levels) {
+			continue
+		}
+		level := &o.levels[slot.index]
+		if level.dirPath != slot.dirPath {
+			continue
+		}
+		if !slot.exists {
+			o.levels = o.levels[:slot.index]
+			changed = true
+			break
+		}
+		if mediaEntrySetEqual(levelSource(level), slot.entries) {
+			continue
+		}
+		level.setLevelEntries(slot.entries)
+		o.rebuildLevelEntries(level, true)
+		changed = true
+	}
+	return changed
+}
+
 // pushLocalLevel opens one local directory as the next level.
 //
 // pushLocalLevel 把一个本地目录作为下一层打开。
@@ -1307,39 +1578,26 @@ func (o *Media) pushLocalLevel(entry mediaEntry) {
 		return
 	}
 	level := mediaLevel{title: entry.name, dirPath: entry.path}
-	level.setLevelEntries(o.localEntries(entry.path))
+	level.setLevelEntries(localEntries(entry.path))
 	o.levels = append(o.levels, level)
 	o.rebuildLevelEntries(o.currentLevel(), false)
 }
 
-// refreshLocalLevels re-reads the visible local directory levels after files
-// changed on disk, keeps the cursors on the same entries and drops levels whose
+// refreshLocalLevels re-reads the visible local directory levels on the
+// calling thread, keeps the cursors on the same entries and drops levels whose
 // directory vanished. A level with an active filter keeps it. It reports
-// whether anything visible changed.
+// whether anything visible changed. The periodic scan runs off the main
+// thread through scanLocalLevels instead; this form serves the one-shot
+// callers such as the edit mode and the download queue.
 //
-// refreshLocalLevels 在磁盘文件变化后重读可见的本地目录层，光标保持在原条目上，
+// refreshLocalLevels 在调用线程上重读可见的本地目录层，光标保持在原条目上，
 // 目录消失的层会被丢弃。过滤生效中的层保留过滤。返回可见内容是否有变化。
+// 周期性扫描改走 scanLocalLevels，在主线程之外跑；本形式服务歌单编辑与下载队列
+// 这类一次性调用方。
 func (o *Media) refreshLocalLevels() bool {
-	changed := false
-	for i := 0; i < len(o.levels); i++ {
-		level := &o.levels[i]
-		if level.dirPath == "" {
-			continue
-		}
-		if !dirExists(level.dirPath) {
-			o.levels = o.levels[:i]
-			changed = true
-			break
-		}
-		entries := o.localEntries(level.dirPath)
-		if mediaEntrySetEqual(levelSource(level), entries) {
-			continue
-		}
-		level.setLevelEntries(entries)
-		o.rebuildLevelEntries(level, true)
-		changed = true
-	}
-	return changed
+	slots := o.localLevelSlots()
+	scanLocalLevels(slots)
+	return o.applyLocalLevelScans(slots)
 }
 
 // mediaEntrySetEqual reports whether two listings hold the same rows in any
@@ -1378,7 +1636,7 @@ func mediaEntrySetEqual(a, b []mediaEntry) bool {
 // 启动播放，不打开歌曲层。replace 为假时打开歌曲层，播放列表不动。
 func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 	if pl := o.index.Playlist(entry.trackID); pl != nil && pl.loaded && !pl.stale {
-		o.enterLoaded(entry.name, *pl, replace)
+		o.enterLoaded(entry.name, *pl, replace, entry.readonly)
 		return
 	}
 	if !o.requireLogin() {
@@ -1390,14 +1648,14 @@ func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 	o.loading = true
 	o.setStatus(uiText("Loading: ", "加载：") + entry.name)
 	o.index.FetchTracks(o.client, entry.trackID, func(pl idxPlaylist, err error) {
-		o.app.actionQueue <- func() {
+		o.app.enqueueAction(func() {
 			o.loading = false
 			if err != nil {
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + err.Error())
 				return
 			}
-			o.enterLoaded(entry.name, pl, replace)
-		}
+			o.enterLoaded(entry.name, pl, replace, entry.readonly)
+		})
 	})
 }
 
@@ -1407,10 +1665,10 @@ func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 //
 // enterLoaded 两种行为：不替换播放列表时打开歌曲层；
 // 替换时启动播放并切到播放器页，不进入歌曲层。
-func (o *Media) enterLoaded(title string, pl idxPlaylist, replace bool) {
+func (o *Media) enterLoaded(title string, pl idxPlaylist, replace bool, readonly bool) {
 	entries := songEntries(pl)
 	if !replace {
-		level := mediaLevel{title: title}
+		level := mediaLevel{title: title, playlistID: pl.id, readonly: readonly}
 		level.setLevelEntries(entries)
 		o.levels = append(o.levels, level)
 		o.warmCursorEntry()

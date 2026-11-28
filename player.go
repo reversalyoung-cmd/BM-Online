@@ -279,7 +279,7 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 			needsRedraw = false
 		}
 	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleNotifications) {
-		p.app.notificationsEnabled = !p.app.notificationsEnabled
+		p.app.notificationsEnabled.Store(!p.app.notificationsEnabled.Load())
 		p.notifDisplayTimer = 10
 	} else {
 		needsRedraw = false
@@ -538,44 +538,21 @@ func (p *PlayerPage) playNextSong() {
 		nextIndex = (currentIndex + 1) % len(p.app.Playlist)
 	}
 
-	p.tryPlayNextSong(currentIndex, nextIndex)
+	p.tryPlayNextSong(nextIndex)
 
 	p.lastSwitchTime = time.Now()
 }
 
-// tryPlayNextSong attempts to play the next song, skipping it if the file is corrupted.
+// tryPlayNextSong starts the playlist entry at nextIndex. The install runs
+// behind this call, so a failure is skipped by that path and not here.
 //
-// tryPlayNextSong 尝试播放下一首歌曲，如果文件损坏则跳过。
-func (p *PlayerPage) tryPlayNextSong(currentIndex, nextIndex int) {
-	triedIndices := make(map[int]bool)
-
-	for {
-		if triedIndices[nextIndex] {
-			p.app.stopPlaybackAndClear()
-			return
-		}
-
-		triedIndices[nextIndex] = true
-		nextSong := p.app.Playlist[nextIndex]
-
-		err := p.app.PlaySongWithSwitchAndRender(nextSong, true, true)
-		if err == nil {
-			if len(p.app.Playlist) > 1 {
-				title, artist, _ := getSongMetadata(nextSong)
-				coverPath := saveCoverArt(nextSong)
-				p.app.sendNotification(artist, title, coverPath)
-			}
-			return
-		}
-		p.app.MarkFileAsCorrupted(nextSong)
-		p.app.sendErrorNotification(uiText("Playback failed: ", "播放失败：") + err.Error())
-
-		nextIndex = (nextIndex + 1) % len(p.app.Playlist)
-
-		if nextIndex == currentIndex {
-			p.app.stopPlaybackAndClear()
-			return
-		}
+// tryPlayNextSong 从 nextIndex 处的播放列表条目开始播放。安装在调用之后
+// 异步进行，失败由那条路径跳过，不在这里处理。
+func (p *PlayerPage) tryPlayNextSong(nextIndex int) {
+	nextSong := p.app.Playlist[nextIndex]
+	p.app.PlaySongWithSwitchAndRender(nextSong, true, true)
+	if len(p.app.Playlist) > 1 {
+		p.app.notifySongChange(nextSong)
 	}
 }
 
@@ -621,47 +598,20 @@ func (p *PlayerPage) playPreviousSong() {
 		prevIndex = currentIndex - 1
 	}
 
-	p.tryPlayPreviousSong(currentIndex, prevIndex)
+	p.tryPlayPreviousSong(prevIndex)
 	p.lastSwitchTime = time.Now()
 }
 
-// tryPlayPreviousSong attempts to play the previous song, skipping it if the file is corrupted.
+// tryPlayPreviousSong starts the playlist entry at prevIndex. The install
+// runs behind this call, so a failure is skipped by that path and not here.
 //
-// tryPlayPreviousSong 尝试播放上一首歌曲，如果文件损坏则跳过。
-func (p *PlayerPage) tryPlayPreviousSong(currentIndex, prevIndex int) {
-	triedIndices := make(map[int]bool)
-
-	for {
-		if triedIndices[prevIndex] {
-			p.app.stopPlaybackAndClear()
-			return
-		}
-
-		triedIndices[prevIndex] = true
-		prevSong := p.app.Playlist[prevIndex]
-
-		err := p.app.PlaySongWithSwitchAndRender(prevSong, true, true)
-		if err == nil {
-			if len(p.app.Playlist) > 1 {
-				title, artist, _ := getSongMetadata(prevSong)
-				coverPath := saveCoverArt(prevSong)
-				p.app.sendNotification(artist, title, coverPath)
-			}
-			return
-		}
-		p.app.MarkFileAsCorrupted(prevSong)
-		p.app.sendErrorNotification(uiText("Playback failed: ", "播放失败：") + err.Error())
-
-		if prevIndex == 0 {
-			prevIndex = len(p.app.Playlist) - 1
-		} else {
-			prevIndex = prevIndex - 1
-		}
-
-		if prevIndex == currentIndex {
-			p.app.stopPlaybackAndClear()
-			return
-		}
+// tryPlayPreviousSong 从 prevIndex 处的播放列表条目开始播放。安装在调用之后
+// 异步进行，失败由那条路径跳过，不在这里处理。
+func (p *PlayerPage) tryPlayPreviousSong(prevIndex int) {
+	prevSong := p.app.Playlist[prevIndex]
+	p.app.PlaySongWithSwitchAndRender(prevSong, true, true)
+	if len(p.app.Playlist) > 1 {
+		p.app.notifySongChange(prevSong)
 	}
 }
 
@@ -786,9 +736,7 @@ func (p *PlayerPage) playRandomSong() {
 
 	randomIndex := p.app.pickRandomIndex(p.flacPath)
 
-	if err := p.app.PlaySongWithSwitchAndRender(p.app.Playlist[randomIndex], true, true); err != nil {
-		p.app.handlePlayFailure(p.app.Playlist[randomIndex], uiText("Playback failed: ", "播放失败：")+err.Error())
-	}
+	p.app.PlaySongWithSwitchAndRender(p.app.Playlist[randomIndex], true, true)
 
 	p.lastSwitchTime = time.Now()
 }
@@ -803,23 +751,22 @@ func (p *PlayerPage) isSongInPlaylist(songPath string) bool {
 // playSongFromHistory plays a song from history without adding a new history entry.
 //
 // playSongFromHistory 从历史记录中播放歌曲，而不添加新的历史记录条目。
-func (p *PlayerPage) playSongFromHistory(songPath string, switchToPlayer bool) error {
+func (p *PlayerPage) playSongFromHistory(songPath string, switchToPlayer bool) {
 	if p.app.currentSongPath == songPath && p.app.player != nil {
 		if switchToPlayer {
 			p.app.switchToPage(0)
 		}
-		return nil
+		return
 	}
 
 	if !fileExists(songPath) {
 		if song, ok := p.app.onlineSongFor(songPath); ok {
 			p.app.streamOnlineSong(songPath, song, switchToPlayer, true, false, true)
-			return nil
+			return
 		}
 	}
 
 	p.app.decodeLocalAsync(songPath, switchToPlayer, true, false, true)
-	return nil
 }
 
 // playNextInRandomMode handles the logic for "next" in random mode by using play history.
@@ -1247,7 +1194,7 @@ func (p *PlayerPage) drawProgressBar(row, startCol, width int, colorCode string)
 
 		if p.notifDisplayTimer > 0 {
 			notifIcon := GlobalConfig.ActiveIcons.NotificationOn
-			if !p.app.notificationsEnabled {
+			if !p.app.notificationsEnabled.Load() {
 				notifIcon = GlobalConfig.ActiveIcons.NotificationOff
 			}
 			notifWidth := runewidth.StringWidth(notifIcon)

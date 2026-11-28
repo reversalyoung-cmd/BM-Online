@@ -157,12 +157,14 @@ func (a *App) markOnlinePending(path string) bool {
 // 加载，不发通知也不跳歌。
 const networkRetryDelay = 3 * time.Second
 
-// networkFailureMarkers name the error texts that come from the network
-// instead of from the content of a song. A failure carrying one keeps loading
-// the same song; a missing url or a broken file still skips it.
+// networkFailureMarkers name the error texts that come from the transport
+// instead of from the server or from the content of a song. A failure carrying
+// one keeps loading the same song. A server answer such as a request timeout,
+// a rate limit or any 5xx is not here: it waits out the budget and then skips.
 //
-// networkFailureMarkers 列出网络来源的错误文案，与歌曲内容本身无关。带这些
-// 文案的失败继续加载同一首歌；缺地址、坏文件仍要跳歌。
+// networkFailureMarkers 列出传输层来源的错误文案，与服务端和歌曲内容无关。
+// 带这些文案的失败继续加载同一首歌。请求超时、限流或任意 5xx 这类服务端应答
+// 不在此列：它等到预算用尽再跳过。
 var networkFailureMarkers = []string{
 	"connection refused",
 	"connection reset",
@@ -173,9 +175,6 @@ var networkFailureMarkers = []string{
 	"dial tcp",
 	"timeout",
 	"unexpected eof",
-	"http 5",
-	"http 408",
-	"http 429",
 }
 
 // isNetworkFailure reports whether a play failure came from the network.
@@ -188,9 +187,10 @@ func isNetworkFailure(err error) bool {
 	if errors.Is(err, errStreamStall) {
 		return true
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if _, ok := e.(net.Error); ok {
+			return true
+		}
 	}
 	msg := strings.ToLower(err.Error())
 	for _, marker := range networkFailureMarkers {
@@ -207,62 +207,16 @@ func isNetworkFailure(err error) bool {
 //
 // retrySongNetwork 在网络失败后继续加载同一首歌：稍后重跑同一件事，更新的
 // 播放请求会作废它。不发通知也不跳歌。
-func (a *App) retrySongNetwork(songPath string, resumeAt int, again func()) {
+func (a *App) retrySongNetwork(again func()) {
 	gen := a.playGen
 	time.AfterFunc(networkRetryDelay, func() {
-		a.actionQueue <- func() {
+		a.enqueueAction(func() {
 			if !a.isCurrentPlayGen(gen) {
 				return
 			}
-			if resumeAt > 0 {
-				a.resumeMu.Lock()
-				a.resumePath = songPath
-				a.resumeAt = resumeAt
-				a.resumeMu.Unlock()
-			}
 			again()
-		}
+		})
 	})
-}
-
-// resumeSongAfterNetwork reloads the song a network failure interrupted. The
-// fresh chain continues at the stopped position; nothing is reported and no
-// song is skipped.
-//
-// resumeSongAfterNetwork 重新加载被网络故障打断的歌。新链从停止位置续播，
-// 不发通知也不跳歌。
-func (a *App) resumeSongAfterNetwork(songPath string) {
-	pos := 0
-	speaker.Lock()
-	if a.player != nil && a.player.streamer != nil {
-		pos = a.player.streamer.Position()
-	}
-	speaker.Unlock()
-	a.retrySongNetwork(songPath, pos, func() {
-		a.PlaySongWithSwitchAndRender(songPath, false, false)
-	})
-}
-
-// applyPendingResume seeks the fresh chain to the position a network failure
-// interrupted, so the song continues where it stopped.
-//
-// applyPendingResume 把新链跳到网络故障中断的位置，歌曲从断点续播。
-func (a *App) applyPendingResume(songPath string) {
-	a.resumeMu.Lock()
-	path, at := a.resumePath, a.resumeAt
-	a.resumePath, a.resumeAt = "", 0
-	a.resumeMu.Unlock()
-	if path != songPath || at <= 0 || a.player == nil {
-		return
-	}
-	speaker.Lock()
-	if at >= a.player.streamer.Len() {
-		at = max(a.player.streamer.Len()-1, 0)
-	}
-	if err := a.player.streamer.Seek(at); err == nil {
-		a.player.resampler.Reset()
-	}
-	speaker.Unlock()
 }
 
 // handlePlayFailure hides a song that cannot play: the failure goes out as a
@@ -297,10 +251,7 @@ func (a *App) skipFailedSong(failedPath string) {
 		if cand == failedPath || cand == a.currentSongPath || a.IsFileCorrupted(cand) {
 			continue
 		}
-		if err := a.PlaySongWithSwitchAndRender(cand, false, false); err != nil {
-			a.handlePlayFailure(cand, uiText("Playback failed: ", "播放失败：")+err.Error())
-			return
-		}
+		a.PlaySongWithSwitchAndRender(cand, false, false)
 		return
 	}
 	a.stopPlaybackAndClear()
@@ -334,27 +285,27 @@ func (a *App) isCurrentPlayGen(gen int) bool {
 // 不卡界面。与在线路径一样切歌瞬间先静音；被更新请求作废的安装丢弃。
 func (a *App) decodeLocalAsync(songPath string, switchToPlayer, forceRender, recordHistory, notify bool) {
 	gen := a.nextPlayGen()
-	a.pauseForSwitch()
+	token := a.pauseForSwitch()
 	go func() {
 		streamer, format, err := decodeAudioFile(songPath)
-		a.actionQueue <- func() {
+		a.enqueueAction(func() {
 			if !a.isCurrentPlayGen(gen) {
 				if streamer != nil {
 					streamer.Close()
 				}
-				a.settleSwitch(true)
+				a.settleSwitch(token, true)
 				return
 			}
 			if err != nil {
-				a.settleSwitch(true)
+				a.settleSwitch(token, true)
 				a.handlePlayFailure(songPath, uiText("Playback failed: ", "播放失败：")+err.Error())
 				return
 			}
-			a.settleSwitch(false)
+			a.settleSwitch(token, false)
 			if playErr := a.playDecodedSong(songPath, streamer, format, switchToPlayer, forceRender, recordHistory, notify); playErr != nil {
 				a.handlePlayFailure(songPath, uiText("Playback failed: ", "播放失败：")+playErr.Error())
 			}
-		}
+		})
 	}()
 }
 
@@ -376,12 +327,12 @@ func (a *App) markOnlineFailure(path string) {
 // refreshDailyFeeds re-fetches the daily recommendations and the personal
 // radar at program start so their content matches NetEase for the current
 // day. It runs off the main thread and does nothing when the account is not
-// logged in.
+// logged in, and nothing without network.
 //
 // refreshDailyFeeds 在启动时重新取每日推荐与私人雷达，使内容与网易云当天一致。
-// 在主线程之外运行，未登录时不做任何事。
+// 在主线程之外运行，未登录时不做任何事。无网络时不做任何事。
 func (a *App) refreshDailyFeeds() {
-	if !a.ncmClient.LoggedIn() || a.onlineIndex == nil {
+	if a.offlineMode || !a.ncmClient.LoggedIn() || a.onlineIndex == nil {
 		return
 	}
 	ids := []int64{dailyPlaylistID}
@@ -406,12 +357,14 @@ func (a *App) refreshDailyFeeds() {
 // 字节，下一次播放几乎立即开始。只保留最新请求和一条预热流，被顶替的流关闭。
 type streamWarmer struct {
 	requests chan string
+	quit     chan struct{}
 	app      *App
 	client   *ncm.Client
 	index    *onlineIndex
 
-	mu     sync.Mutex
-	warmed *warmedStream
+	mu      sync.Mutex
+	warmed  *warmedStream
+	stopped bool
 }
 
 // warmedStream is a resolved and opened stream waiting for its play.
@@ -437,9 +390,23 @@ const (
 //
 // newStreamWarmer 启动预热工作协程。
 func newStreamWarmer(a *App) *streamWarmer {
-	w := &streamWarmer{requests: make(chan string, 1), app: a, client: a.ncmClient, index: a.onlineIndex}
+	w := &streamWarmer{requests: make(chan string, 1), quit: make(chan struct{}), app: a, client: a.ncmClient, index: a.onlineIndex}
 	go w.loop()
 	return w
+}
+
+// stop asks the warm worker to exit and releases the stream it kept warm.
+//
+// stop 让预热 worker 退出，并释放它留着的预热流。
+func (w *streamWarmer) stop() {
+	close(w.quit)
+	w.mu.Lock()
+	w.stopped = true
+	if w.warmed != nil {
+		w.warmed.streamer.Close()
+		w.warmed = nil
+	}
+	w.mu.Unlock()
 }
 
 // request asks for the stream of a path to be warmed. Rapid requests settle
@@ -482,17 +449,26 @@ func (w *streamWarmer) take(path string) (beep.StreamSeekCloser, beep.Format, bo
 	return warmed.streamer, warmed.format, true
 }
 
-// loop waits for requests and warms the path the cursor settled on.
+// loop waits for requests and warms the path the cursor settled on, and exits
+// when the worker is stopped.
 //
-// loop 等待请求，并预热光标停留的路径。
+// loop 等待请求并预热光标停留的路径，worker 被停止时退出。
 func (w *streamWarmer) loop() {
-	for path := range w.requests {
+	for {
+		var path string
+		select {
+		case path = <-w.requests:
+		case <-w.quit:
+			return
+		}
 		latest := path
 	settle:
 		for {
 			select {
 			case next := <-w.requests:
 				latest = next
+			case <-w.quit:
+				return
 			case <-time.After(warmSettleDelay):
 				break settle
 			}
@@ -523,6 +499,10 @@ func (w *streamWarmer) warm(path string) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.stopped {
+		streamer.Close()
+		return
+	}
 	if w.warmed != nil {
 		if w.warmed.path == path {
 			streamer.Close()
@@ -591,18 +571,18 @@ func (o *Media) playEntry(entry mediaEntry) {
 		updated := append(append([]string(nil), o.app.Playlist...), path)
 		o.commitPlaylist(updated)
 	}
-	if err := o.app.PlaySongWithSwitchAndRender(path, true, true); err != nil {
-		o.app.handlePlayFailure(path, uiText("Playback failed: ", "播放失败：")+err.Error())
-	}
+	o.app.PlaySongWithSwitchAndRender(path, true, true)
 }
 
 // pauseForSwitch silences the current playback the moment a switch is
 // requested, so every press answers at once even while the next stream is
-// still opening. Repeat presses stay allowed.
+// still opening. Repeat presses stay allowed, and the token it returns must be
+// handed to the matching settleSwitch.
 //
 // pauseForSwitch 在请求切歌的瞬间让当前播放静音，即使下一条流还在打开，
-// 每次按键都立即得到回应。重复按键照常生效。
-func (a *App) pauseForSwitch() {
+// 每次按键都立即得到回应。重复按键照常生效，返回的令牌必须交给配套的
+// settleSwitch。
+func (a *App) pauseForSwitch() int {
 	a.cancelPlaylistRecovery()
 	speaker.Lock()
 	wasPaused := true
@@ -612,24 +592,28 @@ func (a *App) pauseForSwitch() {
 	}
 	speaker.Unlock()
 	a.switchMu.Lock()
-	a.switchesInFlight++
+	a.switchSeq++
+	token := a.switchSeq
 	if !wasPaused {
 		a.switchPaused = true
 	}
 	a.switchMu.Unlock()
+	return token
 }
 
-// settleSwitch records that one switch finished. When the last in-flight
-// switch failed it undoes the pause, so the current song keeps playing.
+// settleSwitch records that one switch finished. Only the newest switch owns
+// the pause: when that one failed the pause is undone, so the current song
+// keeps playing. A switch a newer request superseded is ignored, so a request
+// stuck behind a dead network never blocks the decision.
 //
-// settleSwitch 记录一次切歌落定。最后一条在途切歌失败时撤销暂停，
-// 当前歌曲继续播放。
-func (a *App) settleSwitch(failed bool) {
+// settleSwitch 记录一次切歌落定。只有最新的切歌拥有这次暂停：它失败时撤销
+// 暂停，当前歌曲继续播放。被更新请求顶替的切歌不参与判定，卡在断网上的请求
+// 不会阻塞这个决定。
+func (a *App) settleSwitch(token int, failed bool) {
 	a.switchMu.Lock()
-	a.switchesInFlight--
-	last := a.switchesInFlight <= 0
-	resume := failed && last && a.switchPaused
-	if last || !failed {
+	newest := token == a.switchSeq
+	resume := failed && newest && a.switchPaused
+	if newest {
 		a.switchPaused = false
 	}
 	a.switchMu.Unlock()
@@ -642,16 +626,20 @@ func (a *App) settleSwitch(failed bool) {
 
 // streamOnlineSong starts streaming playback of an online playlist path: the
 // URL resolves and the decoder opens in the background, then the decoded
-// stream plays on the main thread. Nothing is written to disk.
+// stream plays on the main thread. Nothing is written to disk, and a session
+// without network does nothing.
 //
 // streamOnlineSong 开始串流播放在线播放列表条目：在后台解析地址并打开解码器，
-// 就绪后在主线程播放已解码的流。全程不写盘。
+// 就绪后在主线程播放已解码的流。全程不写盘。无网络时不做任何事。
 func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPlayer, forceRender, recordHistory, notify bool) {
+	if a.offlineMode {
+		return
+	}
 	if !a.markOnlinePending(placeholder) {
 		return
 	}
 	gen := a.nextPlayGen()
-	a.pauseForSwitch()
+	token := a.pauseForSwitch()
 	a.onlineStatus(uiText("Connecting: ", "连接中：") + song.Artists + " - " + song.Name)
 	go func() {
 		a.covers.request(song, placeholder, coverPriPlaying)
@@ -660,19 +648,19 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 		if !ok {
 			dec, format, err = openSongStream(song, a.ncmClient, false)
 		}
-		a.actionQueue <- func() {
+		a.enqueueAction(func() {
 			delete(a.onlinePending, placeholder)
 			if !a.isCurrentPlayGen(gen) {
 				if dec != nil {
 					dec.Close()
 				}
-				a.settleSwitch(true)
+				a.settleSwitch(token, true)
 				return
 			}
 			if err != nil {
-				a.settleSwitch(true)
+				a.settleSwitch(token, true)
 				if isNetworkFailure(err) {
-					a.retrySongNetwork(placeholder, 0, func() {
+					a.retrySongNetwork(func() {
 						a.streamOnlineSong(placeholder, song, switchToPlayer, forceRender, recordHistory, notify)
 					})
 					return
@@ -681,21 +669,25 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 				a.handlePlayFailure(placeholder, uiText("Connection failed: ", "连接失败：")+err.Error())
 				return
 			}
-			a.settleSwitch(false)
+			a.settleSwitch(token, false)
 			if playErr := a.playDecodedSong(placeholder, dec, format, switchToPlayer, forceRender, recordHistory, notify); playErr != nil {
 				dec.Close()
 				a.handlePlayFailure(placeholder, uiText("Playback failed: ", "播放失败：")+playErr.Error())
 			}
-		}
+		})
 	}()
 }
 
 // startOnlineAdvance streams the next playlist entry when the queue already
 // ran dry, then hands the ready decoder to the queue or to the advance path.
+// A session without network does nothing.
 //
 // startOnlineAdvance 在队列已耗尽时串流播放列表的下一条，就绪后把解码器交给
-// 无缝队列或推进路径。
+// 无缝队列或推进路径。无网络时不做任何事。
 func (a *App) startOnlineAdvance(path string) {
+	if a.offlineMode {
+		return
+	}
 	if !a.markOnlinePending(path) {
 		return
 	}
@@ -716,7 +708,7 @@ func (a *App) startOnlineAdvance(path string) {
 		if !ok {
 			dec, format, err = openSongStream(song, a.ncmClient, true)
 		}
-		a.actionQueue <- func() {
+		a.enqueueAction(func() {
 			delete(a.onlinePending, path)
 			a.pendingMu.Lock()
 			listChanged := token != a.pendingToken
@@ -729,7 +721,7 @@ func (a *App) startOnlineAdvance(path string) {
 			}
 			if err != nil {
 				if isNetworkFailure(err) {
-					a.retrySongNetwork(path, 0, func() { a.startOnlineAdvance(path) })
+					a.retrySongNetwork(func() { a.startOnlineAdvance(path) })
 					return
 				}
 				a.markOnlineFailure(path)
@@ -741,6 +733,6 @@ func (a *App) startOnlineAdvance(path string) {
 				return
 			}
 			a.player.queue.armNext(a.wrapDeviceRate(dec, format), path)
-		}
+		})
 	}()
 }

@@ -123,11 +123,15 @@ func (a *App) dailyCoversComplete() bool {
 
 // cacheDailyCovers stores every daily recommend cover in the index cover
 // directory. It runs on the first program start after a boot and retries on the
-// next start until all covers sit on disk.
+// next start until all covers sit on disk. A session without network does
+// nothing.
 //
 // cacheDailyCovers 把每日推荐的全部封面存进索引封面目录。它在开机后第一次
-// 启动程序时运行，直到全部封面落盘前，下次启动会重试。
+// 启动程序时运行，直到全部封面落盘前，下次启动会重试。无网络时不做任何事。
 func (a *App) cacheDailyCovers() {
+	if a.offlineMode {
+		return
+	}
 	ix := a.onlineIndex
 	if ix == nil || a.ncmClient == nil {
 		return
@@ -227,6 +231,7 @@ type coverScheduler struct {
 	failed   map[int64]time.Time
 	seq      uint64
 	busy     int
+	stopped  bool
 }
 
 // newCoverScheduler starts the cover download workers.
@@ -363,16 +368,24 @@ func (s *coverScheduler) popLocked() (coverJob, bool) {
 	return coverJob{}, false
 }
 
-// loop runs one download worker.
+// loop runs one download worker and exits when the scheduler stops.
 //
-// loop 运行一个下载工作协程。
+// loop 运行一个下载工作协程，调度器停止时退出。
 func (s *coverScheduler) loop() {
 	for {
 		s.mu.Lock()
-		job, ok := s.popLocked()
-		for !ok {
-			s.cond.Wait()
+		var job coverJob
+		var ok bool
+		for !s.stopped {
 			job, ok = s.popLocked()
+			if ok {
+				break
+			}
+			s.cond.Wait()
+		}
+		if s.stopped {
+			s.mu.Unlock()
+			return
 		}
 		if s.inflight == nil {
 			s.inflight = make(map[int64]bool)
@@ -387,6 +400,17 @@ func (s *coverScheduler) loop() {
 		s.mu.Unlock()
 		s.cond.Broadcast()
 	}
+}
+
+// stop asks the download workers to exit and wakes them. A download already in
+// flight finishes first.
+//
+// stop 让下载 worker 退出并唤醒它们。已在途的下载先跑完。
+func (s *coverScheduler) stop() {
+	s.mu.Lock()
+	s.stopped = true
+	s.cond.Broadcast()
+	s.mu.Unlock()
 }
 
 // download fetches one cover into the index cover directory and repaints the
@@ -426,9 +450,9 @@ func (s *coverScheduler) download(job coverJob) {
 	}
 	s.app.trimCovers()
 	if job.path != "" {
-		s.app.actionQueue <- func() {
+		s.app.enqueueAction(func() {
 			s.app.updateCover(job.path)
-		}
+		})
 	}
 }
 
@@ -511,9 +535,9 @@ func (a *App) coverWanted(path string) bool {
 //
 // prefetchPlaylistCovers 按播放列表档排队当前播放列表中前若干首未缓存的在线
 // 歌曲的封面。跳过本地路径与已缓存的封面，扫描与排队都有上限，
-// 大播放列表不会撑满队列。
+// 大播放列表不会撑满队列。无网络时不做任何事。
 func (a *App) prefetchPlaylistCovers() {
-	if a.onlineIndex == nil || a.covers == nil {
+	if a.offlineMode || a.onlineIndex == nil || a.covers == nil {
 		return
 	}
 	queued := 0

@@ -69,7 +69,10 @@ func consumeCSISequence(keys chan rune, keyCh chan<- rune) {
 	var param strings.Builder
 	for {
 		select {
-		case b := <-keys:
+		case b, ok := <-keys:
+			if !ok {
+				return
+			}
 			if b >= '0' && b <= '9' {
 				param.WriteString(string(b))
 				continue
@@ -120,7 +123,7 @@ type App struct {
 	warmer           *streamWarmer
 	switchMu         sync.Mutex
 	switchPaused     bool
-	switchesInFlight int
+	switchSeq        int
 	playGen          int
 	logRedrawPending atomic.Bool
 	recoveryMu       sync.Mutex
@@ -132,9 +135,6 @@ type App struct {
 	errNotifyTimer   *time.Timer
 	errNotifyPending string
 	errNotifyCount   int
-	resumeMu         sync.Mutex
-	resumePath       string
-	resumeAt         int
 	covers           *coverScheduler
 
 	// helpOpen marks that the full-screen keyboard shortcuts help is shown.
@@ -145,6 +145,19 @@ type App struct {
 	//
 	// confirmQuitOpen 表示退出确认提示正在显示。
 	confirmQuitOpen bool
+	// confirmOpen marks that the generic confirmation box is shown. It carries
+	// one question and runs confirmAction when the user presses enter.
+	//
+	// confirmOpen 表示通用确认框正在显示。它带一个问题，
+	// 用户按 enter 时执行 confirmAction。
+	confirmOpen   bool
+	confirmText   string
+	confirmAction func()
+	// offlineMode marks that the startup connectivity check found no network,
+	// so the session runs as the offline-only player.
+	//
+	// offlineMode 表示启动连通性检查发现无网络，会话按纯离线播放器运行。
+	offlineMode bool
 	// frameDepth tracks nested atomic screen updates.
 	//
 	// frameDepth 跟踪原子屏幕更新的嵌套深度。
@@ -162,8 +175,19 @@ type App struct {
 	// Playlist 由主线程独占；唯一写入方是 setPlaylist，它同时为跨 goroutine
 	// 读取方（MPRIS）重新发布派生元数据。其他 goroutine 必须使用 PlaylistLen，
 	// 不得直接读取本字段。
-	Playlist        []string
-	playlistLen     atomic.Int64
+	Playlist    []string
+	playlistLen atomic.Int64
+
+	// playlistGen counts playlist mutations so a cache that depends on the
+	// playlist knows when to rebuild.
+	//
+	// playlistGen 计数播放列表变更，依赖播放列表的缓存据此决定何时重建。
+	playlistGen atomic.Int64
+
+	// pollScanning keeps one library scan in flight at a time.
+	//
+	// pollScanning 保证同一时刻只有一个媒体库扫描在跑。
+	pollScanning    atomic.Bool
 	coverTrimAt     atomic.Int64               // Nanotime of the last cover cache trim. / 上次封面缓存清理的纳秒时间。
 	coverState      atomic.Pointer[coverState] // Playback snapshot cover workers read. / 封面工作协程读取的播放快照。
 	LibraryPath     string                     // Root path of the music library. / 音乐库的根路径。
@@ -209,11 +233,13 @@ type App struct {
 
 	// notificationsEnabled mirrors enable_notifications at startup and can be
 	// toggled at runtime with the player key; it is never written back to
-	// the config.
+	// the config. The notification timer goroutine reads it, so the flag is
+	// atomic.
 	//
 	// notificationsEnabled 启动时镜像 enable_notifications，可在运行时用
-	// 播放器按键切换；不会写回配置文件。
-	notificationsEnabled bool
+	// 播放器按键切换；不会写回配置文件。通知定时器协程会读它，
+	// 因此该标志为原子量。
+	notificationsEnabled atomic.Bool
 
 	// forcedTextMode is set at startup when running inside a terminal
 	// multiplexer (tmux, zellij, GNU screen, byobu), where image protocols
@@ -371,7 +397,7 @@ func (a *App) finishPlaylistRecovery() {
 	a.recoveryMu.Lock()
 	a.recoveryTimer = nil
 	a.recoveryMu.Unlock()
-	a.actionQueue <- func() {
+	a.enqueueAction(func() {
 		if playing := a.playingSongPath(); playing != "" && slices.Contains(a.Playlist, playing) {
 			return
 		}
@@ -384,13 +410,14 @@ func (a *App) finishPlaylistRecovery() {
 			return
 		}
 		a.PlaySongWithSwitchAndRender(a.Playlist[0], false, false)
-	}
+	})
 }
 
 func (a *App) setPlaylist(pl []string) {
 	old := a.playlistLen.Load()
 	a.Playlist = pl
 	a.playlistLen.Store(int64(len(pl)))
+	a.playlistGen.Add(1)
 	a.invalidatePendingNext()
 	if a.player != nil {
 		if playing := a.playingSongPath(); playing != "" && !slices.Contains(pl, playing) {
@@ -461,34 +488,66 @@ func (a *App) resetPollTimer() {
 
 // pollMedia runs one auto-refresh pass: it drops playlist and history entries
 // whose files vanished and re-reads the visible local listings of the media
-// tree.
+// tree. Both halves walk the disk, so both run off the main thread and their
+// findings are applied on it.
 //
 // pollMedia 执行一次自动刷新：清除文件已消失的播放列表和播放历史条目，
-// 并重读媒体库树中可见的本地列表。
+// 并重读媒体库树中可见的本地列表。两半都要摸盘，因此都不在主线程上跑，
+// 结论回到主线程应用。
 func (a *App) pollMedia() {
-	changed := a.cleanupMissingPlaylistEntries()
-	if a.mediaPage != nil && a.mediaPage.refreshLocalLevels() {
-		changed = true
+	if !a.pollScanning.CompareAndSwap(false, true) {
+		return
 	}
-	if changed {
-		a.refreshCurrentView()
+	paths := append([]string(nil), a.Playlist...)
+	var slots []localLevelScan
+	if a.mediaPage != nil {
+		slots = a.mediaPage.localLevelSlots()
 	}
+	go func() {
+		defer a.pollScanning.Store(false)
+		missing := a.scanMissingPlaylistEntries(paths)
+		scanLocalLevels(slots)
+		a.enqueueAction(func() {
+			changed := a.applyMissingPlaylistEntries(missing)
+			if a.mediaPage != nil && a.mediaPage.applyLocalLevelScans(slots) {
+				changed = true
+			}
+			if changed {
+				a.refreshCurrentView()
+			}
+		})
+	}()
 }
 
-// cleanupMissingPlaylistEntries removes playlist and history entries whose
-// files no longer exist on disk. When the playing song vanished, playback
-// switches to the next surviving song.
+// scanMissingPlaylistEntries reports which of the given playlist paths no
+// longer exist on disk. It runs away from the main thread and only touches
+// state that is safe from any goroutine.
 //
-// cleanupMissingPlaylistEntries 清除播放列表和播放历史中文件已不存在的条目。
-// 正在播放的歌曲消失时，播放切换到下一首仍存在的歌曲。
-func (a *App) cleanupMissingPlaylistEntries() bool {
+// scanMissingPlaylistEntries 报告给定播放列表路径中哪些已不在磁盘上。
+// 它在主线程之外运行，只触碰任意协程都可安全访问的状态。
+func (a *App) scanMissingPlaylistEntries(paths []string) map[string]bool {
 	missing := make(map[string]bool)
-	for _, songPath := range a.Playlist {
+	for _, songPath := range paths {
 		if _, online := a.onlineSongFor(songPath); online {
 			continue
 		}
 		if _, err := os.Stat(songPath); err != nil && os.IsNotExist(err) {
 			missing[songPath] = true
+		}
+	}
+	return missing
+}
+
+// applyMissingPlaylistEntries removes the reported paths from the playlist
+// and the history on the main thread. When the playing song vanished,
+// playback switches to the next surviving song. It runs on the main thread.
+//
+// applyMissingPlaylistEntries 在主线程上把上报的路径从播放列表与播放历史中
+// 移除。正在播放的歌曲消失时，播放切换到下一首仍存在的歌曲。在主线程运行。
+func (a *App) applyMissingPlaylistEntries(missing map[string]bool) bool {
+	for songPath := range missing {
+		if !songExistsInPlaylist(songPath, a.Playlist) {
+			delete(missing, songPath)
 		}
 	}
 	if len(missing) == 0 {
@@ -534,9 +593,7 @@ func (a *App) cleanupMissingPlaylistEntries() bool {
 	if nextIndex >= len(a.Playlist) {
 		nextIndex = len(a.Playlist) - 1
 	}
-	if err := a.PlaySongWithSwitchAndRender(a.Playlist[nextIndex], false, false); err != nil {
-		a.handlePlayFailure(a.Playlist[nextIndex], uiText("Playback failed: ", "播放失败：")+err.Error())
-	}
+	a.PlaySongWithSwitchAndRender(a.Playlist[nextIndex], false, false)
 	return true
 }
 
@@ -545,12 +602,42 @@ func (a *App) cleanupMissingPlaylistEntries() bool {
 //
 // Quit 请求 Run 循环优雅退出。可从任意 goroutine 调用（例如 D-Bus MPRIS 处理器）。
 func (a *App) Quit() {
-	a.actionQueue <- func() {
+	a.enqueueAction(func() {
 		select {
 		case <-a.quitChan:
 		default:
 			close(a.quitChan)
 		}
+	})
+}
+
+// enqueueAction hands one action to the main loop and returns once the loop
+// took it or the application is quitting. Every goroutine that repaints or
+// mutates interface state reaches the main loop this way, so a goroutine
+// never blocks forever on a loop that already exited.
+//
+// enqueueAction 把一个动作交给主循环，主循环取走或程序退出时返回。
+// 需要重绘或改动界面状态的协程都用这条路径回到主循环，
+// 协程不会在已退出的循环上永久阻塞。
+func (a *App) enqueueAction(fn func()) {
+	select {
+	case a.actionQueue <- fn:
+	case <-a.quitChan:
+	}
+}
+
+// stopWorkers asks the background workers to exit and releases what they held.
+// It runs when the main loop ends, so no worker outlives the interface it
+// served.
+//
+// stopWorkers 让后台 worker 退出并释放它们持有的资源。主循环结束时调用，
+// 不会有 worker 活过它服务的界面。
+func (a *App) stopWorkers() {
+	if a.warmer != nil {
+		a.warmer.stop()
+	}
+	if a.covers != nil {
+		a.covers.stop()
 	}
 }
 
@@ -571,39 +658,45 @@ func inTerminalMultiplexer() bool {
 // PlaySong plays the specified song file.
 //
 // PlaySong 播放指定的歌曲文件。
-func (a *App) PlaySong(songPath string) error {
-	return a.PlaySongWithSwitch(songPath, true)
+func (a *App) PlaySong(songPath string) {
+	a.PlaySongWithSwitch(songPath, true)
 }
 
 // PlaySongWithSwitch plays the specified song file, with an option to switch to the player page.
 //
 // PlaySongWithSwitch 播放指定的歌曲文件，并可选择是否跳转到播放页面。
-func (a *App) PlaySongWithSwitch(songPath string, switchToPlayer bool) error {
-	return a.PlaySongWithSwitchAndRender(songPath, switchToPlayer, true)
+func (a *App) PlaySongWithSwitch(songPath string, switchToPlayer bool) {
+	a.PlaySongWithSwitchAndRender(songPath, switchToPlayer, true)
 }
 
-// PlaySongWithSwitchAndRender plays the specified song file, with options to switch to the player page and force a re-render.
+// PlaySongWithSwitchAndRender starts playing the specified song file in the
+// background, with options to switch to the player page and to force a
+// re-render. An online path is ignored while the session runs without network.
+// The decode runs off this thread, so a failure is reported later through the
+// notification and the skip path instead of a return value.
 //
-// PlaySongWithSwitchAndRender 播放指定的歌曲文件，并可选择是否跳转到播放页面和是否强制重新渲染。
-func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, forceRender bool) error {
-	// Do nothing if it's the same song.
-	// 如果是同一首歌，则不执行任何操作。
+// PlaySongWithSwitchAndRender 在后台开始播放指定的歌曲文件，可选择是否跳转到
+// 播放页面和是否强制重新渲染。会话无网络时忽略在线路径。解码不在本线程上
+// 运行，因此失败稍后经通知与跳歌路径上报，而不是通过返回值。
+func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, forceRender bool) {
+	if a.offlineHides(songPath) {
+		return
+	}
 	if a.currentSongPath == songPath && a.player != nil {
 		if switchToPlayer {
-			a.switchToPage(0) // PlayerPage
+			a.switchToPage(0)
 		}
-		return nil
+		return
 	}
 
 	if !fileExists(songPath) {
 		if song, ok := a.onlineSongFor(songPath); ok {
 			a.streamOnlineSong(songPath, song, switchToPlayer, forceRender, true, false)
-			return nil
+			return
 		}
 	}
 
 	a.decodeLocalAsync(songPath, switchToPlayer, forceRender, true, false)
-	return nil
 }
 
 // playDecodedSong installs an already decoded song as the current playback: it
@@ -653,7 +746,6 @@ func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, f
 	speaker.Play(a.player.volume)
 
 	a.setCurrentSong(songPath)
-	a.applyPendingResume(songPath)
 	if recordHistory {
 		a.addToPlayHistory(songPath)
 	}
@@ -703,9 +795,7 @@ func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, f
 	}
 
 	if notify && len(a.Playlist) > 1 {
-		title, artist, _ := getSongMetadata(songPath)
-		coverPath := saveCoverArt(songPath)
-		a.sendNotification(artist, title, coverPath)
+		a.notifySongChange(songPath)
 	}
 	return nil
 }
@@ -912,22 +1002,22 @@ func sanitizePlayHistory(history []string, playlist []string) []string {
 //
 // NextSong 切换到下一首歌曲。
 func (a *App) NextSong() {
-	a.actionQueue <- func() {
+	a.enqueueAction(func() {
 		if playerPage, ok := a.pages[0].(*PlayerPage); ok {
 			playerPage.playNextSong()
 		}
-	}
+	})
 }
 
 // PreviousSong switches to the previous song.
 //
 // PreviousSong 切换到上一首歌曲。
 func (a *App) PreviousSong() {
-	a.actionQueue <- func() {
+	a.enqueueAction(func() {
 		if playerPage, ok := a.pages[0].(*PlayerPage); ok {
 			playerPage.playPreviousSong()
 		}
-	}
+	})
 }
 
 // setPlayMode switches to the given playback mode, persisting the choice,
@@ -957,25 +1047,25 @@ func (a *App) SaveSettings() {
 	if !GlobalConfig.App.RememberVolume && !GlobalConfig.App.RememberPlaybackRate {
 		return
 	}
-
-	storageData, err := loadStorageData()
-	if err != nil {
-		l.Warnf("could not load storage data to save settings: %v\n\n无法加载存储数据以保存设置: %v", err, err)
-		return
-	}
-
-	if GlobalConfig.App.RememberVolume {
-		roundedVolume := math.Round(a.linearVolume*100) / 100
-		storageData.Volume = &roundedVolume
-	}
-	if GlobalConfig.App.RememberPlaybackRate {
-		roundedPlaybackRate := math.Round(a.playbackRate*100) / 100
-		storageData.PlaybackRate = &roundedPlaybackRate
-	}
-
-	if err := saveStorageData(storageData); err != nil {
-		l.Warnf("could not save settings to storage: %v\n\n无法保存设置到存储: %v", err, err)
-	}
+	rememberVolume := GlobalConfig.App.RememberVolume
+	rememberRate := GlobalConfig.App.RememberPlaybackRate
+	linearVolume := a.linearVolume
+	playbackRate := a.playbackRate
+	queueStorageWrite(func() error {
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data to save settings: %v\n\n无法加载存储数据以保存设置: %v", err, err)
+		}
+		if rememberVolume {
+			roundedVolume := math.Round(linearVolume*100) / 100
+			storageData.Volume = &roundedVolume
+		}
+		if rememberRate {
+			roundedPlaybackRate := math.Round(playbackRate*100) / 100
+			storageData.PlaybackRate = &roundedPlaybackRate
+		}
+		return saveStorageData(storageData)
+	})
 }
 
 // Run starts the application's main event loop.
@@ -1032,7 +1122,11 @@ func (a *App) Run() error {
 			// It's an escape character. Use a timeout to check for more characters.
 			// 是一个转义字符。使用超时来检查是否还有更多字符。
 			select {
-			case nextRune := <-keys:
+			case nextRune, ok := <-keys:
+				if !ok {
+					keyCh <- r
+					return
+				}
 				if nextRune == '[' {
 					consumeCSISequence(keys, keyCh)
 				} else {
@@ -1107,6 +1201,18 @@ func (a *App) Run() error {
 			} else if IsKey(key, GlobalConfig.Keymap.Global.ShowHelp) {
 				a.helpOpen = true
 				a.drawHelpPage()
+			} else if isEditModeActive(currentPage) {
+				// In the playlist edit mode the mode consumes every key, so the
+				// page switch keys never leave the editor.
+				//
+				// 歌单编辑模式消费所有按键，切页键不会离开编辑器。
+				_, needsRedraw, err := currentPage.HandleKey(key)
+				if err != nil {
+					return nil
+				}
+				if needsRedraw {
+					currentPage.View()
+				}
 			} else if IsKey(key, GlobalConfig.Keymap.Global.CyclePages) {
 				a.switchToPage((a.currentPageIndex + 1) % len(a.pages))
 			} else if target := pageIndexForKey(key); target >= 0 {
@@ -1179,6 +1285,17 @@ func isActivelySearching(page Page) bool {
 	return false
 }
 
+// isEditModeActive reports whether the media page is inside the playlist edit
+// mode or the tree picker, where the mode consumes the page keys and the page
+// switch keys.
+//
+// isEditModeActive 报告媒体库页是否在歌单编辑模式或树选择器内，
+// 这两种状态消费页面按键与切页按键。
+func isEditModeActive(page Page) bool {
+	media, ok := page.(*Media)
+	return ok && (media.editMode || media.pickMode)
+}
+
 // allowsSearchPageCycle reports whether the page-cycle key may pass through
 // while a page's search input is active. The media search input lets tab
 // switch pages; other inputs keep the key away from the query text.
@@ -1215,6 +1332,7 @@ func tryPageBack(page Page) bool {
 const version = "v0.1.0"
 
 func main() {
+	defer stopStorageWriter()
 	defer cleanupTempCoverFiles()
 	defer flushStorageWrites()
 
@@ -1518,6 +1636,11 @@ func runApplication(dirPath string, songPath string) error {
 		return fmt.Errorf("Error loading storage data: %v\n\n加载存储数据时出错: %v", err, err)
 	}
 
+	offlineCh := make(chan bool, 1)
+	go func() {
+		offlineCh <- detectOffline(offlineProbeAddress, offlineProbeTimeout)
+	}()
+
 	cellW, cellH, _ := getCellSize()
 	if cellW <= 0 || cellH <= 0 {
 		cellW, cellH = 10, 20
@@ -1547,26 +1670,30 @@ func runApplication(dirPath string, songPath string) error {
 	SavePlayHistory(playHistory, dirPath)
 
 	app := &App{
-		player:               nil,
-		mprisServer:          nil,
-		currentPageIndex:     0,
-		Playlist:             playlist,
-		LibraryPath:          dirPath,
-		playMode:             resolvePlayMode(GlobalConfig.App.DefaultPlayMode),
-		volume:               0,
-		linearVolume:         1.0,
-		playbackRate:         1.0,
-		actionQueue:          make(chan func(), 10),
-		sampleRate:           sampleRate,
-		playHistory:          playHistory,
-		historyIndex:         len(playHistory) - 1,
-		isNavigatingHistory:  false,
-		corruptedFiles:       make(map[string]bool),
-		switchedToRandom:     false,
-		quitChan:             make(chan struct{}),
-		notificationsEnabled: GlobalConfig.App.EnableNotifications,
+		player:              nil,
+		mprisServer:         nil,
+		currentPageIndex:    0,
+		Playlist:            playlist,
+		LibraryPath:         dirPath,
+		playMode:            resolvePlayMode(GlobalConfig.App.DefaultPlayMode),
+		volume:              0,
+		linearVolume:        1.0,
+		playbackRate:        1.0,
+		actionQueue:         make(chan func(), 10),
+		sampleRate:          sampleRate,
+		playHistory:         playHistory,
+		historyIndex:        len(playHistory) - 1,
+		isNavigatingHistory: false,
+		corruptedFiles:      make(map[string]bool),
+		switchedToRandom:    false,
+		quitChan:            make(chan struct{}),
 	}
+	app.notificationsEnabled.Store(GlobalConfig.App.EnableNotifications)
 	app.setPlaylist(playlist)
+	app.offlineMode = <-offlineCh
+	if app.offlineMode {
+		l.Warn("No network at startup, running as the offline-only player\n\n启动时无网络，按纯离线播放器运行")
+	}
 
 	// Repaint the current page after every log write so wrapped log text never
 	// lingers over the interface.
@@ -1651,9 +1778,7 @@ func runApplication(dirPath string, songPath string) error {
 	}
 
 	if songPath != "" {
-		if err := app.PlaySongWithSwitchAndRender(songPath, true, false); err != nil {
-			return fmt.Errorf("Failed to play song: %v\n\n播放歌曲失败: %v", err, err)
-		}
+		app.PlaySongWithSwitchAndRender(songPath, true, false)
 	} else if GlobalConfig.App.SessionMemory >= 3 {
 		currentSong, err := LoadCurrentSong(dirPath)
 		if err != nil {
@@ -1669,6 +1794,10 @@ func runApplication(dirPath string, songPath string) error {
 			songToPlay = app.playHistory[len(app.playHistory)-1]
 		}
 
+		if app.offlineHides(songToPlay) {
+			songToPlay = ""
+		}
+
 		if songToPlay != "" {
 			if !songExistsInPlaylist(songToPlay, app.Playlist) {
 				l.Warnf("Last played song not found in playlist: %s\n\n上次播放的歌曲未在播放列表中找到: %s", songToPlay, songToPlay)
@@ -1678,15 +1807,14 @@ func runApplication(dirPath string, songPath string) error {
 				}
 			} else {
 				switchToPlayer := app.currentPageIndex == 0
-				err := app.PlaySongWithSwitchAndRender(songToPlay, switchToPlayer, false)
-				if err != nil {
-					l.Warnf("Could not autostart last played song: %v\n\n无法自动启动上次播放的歌曲: %v", err, err)
-				}
+				app.PlaySongWithSwitchAndRender(songToPlay, switchToPlayer, false)
 			}
 		}
 	}
 
-	return app.Run()
+	runErr := app.Run()
+	app.stopWorkers()
+	return runErr
 }
 
 // MarkFileAsCorrupted marks a file as corrupted. Online placeholder paths

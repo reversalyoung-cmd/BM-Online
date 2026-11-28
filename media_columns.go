@@ -50,7 +50,7 @@ func levelFileNames(entries []mediaEntry) []string {
 func (o *Media) columnContentWidth(col mediaLevel, pad int) int {
 	width := 1
 	for _, entry := range col.entries {
-		line, _ := o.entryLine(entry, false, nil, pad)
+		line, _ := o.entryLine(col, entry, false, nil, pad)
 		width = max(width, runewidth.StringWidth(line))
 	}
 	return width
@@ -60,7 +60,7 @@ func (o *Media) columnContentWidth(col mediaLevel, pad int) int {
 // fixed, so the column width never depends on the selection state.
 //
 // entryLine 生成一个条目的行文本与样式。标记宽度固定，列宽与选中状态无关。
-func (o *Media) entryLine(entry mediaEntry, isCursor bool, set map[string]bool, pad int) (string, string) {
+func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set map[string]bool, pad int) (string, string) {
 	icon := o.iconFor(entry)
 	name := entry.name
 	if entry.kind == mediaEntrySong || entry.kind == mediaEntryLocalFile {
@@ -71,7 +71,7 @@ func (o *Media) entryLine(entry mediaEntry, isCursor bool, set map[string]bool, 
 	if isDirEntry(entry.kind) && entry.kind != mediaEntryAccount {
 		line += " ›"
 	}
-	if o.entrySelected(entry, set) {
+	if o.rowMarked(col, entry, set) {
 		style += "\x1b[32m"
 	}
 	if entry.kind == mediaEntryLoading {
@@ -104,6 +104,8 @@ func (o *Media) iconFor(entry mediaEntry) string {
 			return icons.MediaDaily
 		case GlobalConfig != nil && GlobalConfig.Online.RadarPlaylistID != 0 && entry.trackID == GlobalConfig.Online.RadarPlaylistID:
 			return icons.MediaRadar
+		case entry.readonly:
+			return icons.MediaPlaylistReadonly
 		default:
 			return icons.MediaPlaylist
 		}
@@ -144,7 +146,7 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 			if pl.id == likedID {
 				continue
 			}
-			entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id})
+			entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned})
 		}
 		return entries, true
 	case mediaEntryPlaylist:
@@ -157,7 +159,14 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 		}
 		return songEntries(*pl), true
 	case mediaEntryLocalRoot, mediaEntryLocalDir:
-		entries := o.localEntries(entry.path)
+		if o.previewListings == nil {
+			o.previewListings = make(map[string][]mediaEntry)
+		}
+		entries, ok := o.previewListings[entry.path]
+		if !ok {
+			entries = localEntries(entry.path)
+			o.previewListings[entry.path] = entries
+		}
 		if len(entries) == 0 {
 			return nil, false
 		}
@@ -201,20 +210,58 @@ func ancestorMediaOffset(col mediaLevel, listHeight int) int {
 	return min(max(col.cursor-listHeight/2, 0), count-listHeight)
 }
 
+// leftColumnExtraWidth is the width the column owning the cursor box gains
+// past its content: two columns of left gutter plus two columns past the name,
+// so the cursor box has room on both sides. The normal tree gives it to the
+// leftmost column, the edit mode to the cursor column in the middle.
+//
+// leftColumnExtraWidth 是拥有光标框的列在内容之外多出的宽度：左侧留白两列，
+// 名字右侧再延伸两列，白色框两侧都有余量。普通树给最左列，编辑模式给中栏的
+// 光标列。
+const leftColumnExtraWidth = 4
+
+// leftColumnGutter is the blank space the cursor box column keeps before every
+// row, so the cursor box starts at the column edge and reaches left of the
+// icon.
+//
+// leftColumnGutter 是光标框列每行左侧留出的空白，使白色框从列首开始，
+// 向左盖过图标。
+const leftColumnGutter = 2
+
+// searchScopeMinWidth is the minimum width of the search scope column.
+//
+// searchScopeMinWidth 是搜索范围列的最小宽度。
+const searchScopeMinWidth = 10
+
 // planColumns computes the geometry of the visible tree columns and of the
 // preview column. Columns are drawn from the left edge with a fixed gap and
 // grow to the right only until the current column reaches the middle of the
 // screen. From then on the current column stays put and opening a deeper
 // level collapses the leftmost column instead. The preview takes the slot the
-// next navigation column would occupy.
+// next navigation column would occupy. On the search screen the scope column
+// is reserved first: it keeps its padded width on the left edge, never
+// collapses, and while the query is being typed the screen shows it alone.
+// The column left on screen keeps a little width past its content for the
+// cursor box.
 //
 // planColumns 计算可见树列与预览列的几何位置。列以固定间隔从左边缘向右画出，
 // 仅生长到当前列抵达屏幕中部为止。此后当前列位置固定，进入更深层时折叠最左列。
-// 预览列占据下一个导航列本应出现的位置。
+// 预览列占据下一个导航列本应出现的位置。搜索屏先预留范围列：它以加宽后的宽度
+// 固定在左边缘且从不折叠，输入查询期间该列单独显示。留在屏幕上的最左侧列
+// 在内容之外加宽一小段，给光标框留位置。
 func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	cols := o.levels
+	if o.editMode {
+		cols = o.editDisplayLevels()
+	}
+	searchScreen := o.view == onlineViewSearch
 	if len(cols) == 0 {
-		return nil, nil
+		if !searchScreen {
+			return nil, nil
+		}
+		scope := searchScopeLevel(uiText("Search", "搜索"))
+		scope.cursor = -1
+		cols = []mediaLevel{scope}
 	}
 	minWidth := GlobalConfig.App.MinColumnWidth
 	pads := make([]int, len(cols))
@@ -223,7 +270,10 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 		pads[i] = nameDisplayPad(o.nameDisplayMode, levelFileNames(col.entries))
 		full[i] = o.columnContentWidth(col, pads[i])
 	}
-	pcol := o.previewColumn()
+	var pcol *mediaLevel
+	if len(o.levels) > 0 {
+		pcol = o.previewColumn()
+	}
 	var pfull, ppad int
 	if pcol != nil {
 		ppad = nameDisplayPad(o.nameDisplayMode, levelFileNames(pcol.entries))
@@ -234,16 +284,56 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	mid := w / 2
 	last := len(cols) - 1
 
-	parentBudget := 0
-	if last > 0 {
-		parentBudget = full[last-1] + 1
+	searchScope := searchScreen && cols[0].isSearch
+	catWidth := 0
+	if searchScope {
+		catWidth = min(max(full[0]+leftColumnExtraWidth, searchScopeMinWidth), avail)
 	}
-	curWidth := min(full[last], avail-parentBudget)
+	room := avail
+	roomMid := mid
+	if searchScope && last > 0 {
+		room = avail - catWidth - 1
+		roomMid = mid - catWidth - 1
+	}
+
+	leftExtra := 0
+	if !searchScope {
+		leftExtra = leftColumnExtraWidth
+	}
 	floor := min(full[last], minWidth)
 	onlyCurrent := false
-	if curWidth < floor {
-		onlyCurrent = true
-		curWidth = min(full[last], avail)
+	curWidth := min(full[last], avail)
+	sharedParent := last > 0 && !(searchScope && last == 1)
+	switch {
+	case searchScope && last == 0:
+		curWidth = min(catWidth, avail)
+	case searchScope:
+		parentBudget := 0
+		if sharedParent {
+			parentBudget = full[last-1] + leftExtra + 1
+		}
+		curWidth = min(full[last], room-parentBudget)
+		if curWidth < floor {
+			curWidth = max(curWidth, 1)
+		}
+	case sharedParent:
+		// The cursor column is the working column: it keeps its content width
+		// and the parent column takes what is left, so a narrow screen shrinks
+		// the parent and never the cursor column.
+		//
+		// 光标列是工作列：保持内容宽度，父列取余下部分，
+		// 窄屏时收缩的是父列，不是光标列。
+		parentFloor := min(full[last-1], minWidth)
+		curWidth = min(full[last], max(room-parentFloor-1, floor))
+		if room-curWidth-1 < parentFloor {
+			onlyCurrent = true
+			curWidth = min(full[last], avail)
+		}
+	default:
+		if curWidth < floor {
+			onlyCurrent = true
+			curWidth = min(full[last], avail)
+		}
 	}
 
 	placed := make([]int, 0, len(cols))
@@ -251,21 +341,36 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	widths[last] = max(curWidth, 1)
 	placed = append(placed, last)
 
-	midRemain := mid - widths[last]
-	if !onlyCurrent && last > 0 {
+	midRemain := roomMid - widths[last]
+	if !onlyCurrent && last > 0 && !(searchScope && last == 1) {
 		i := last - 1
-		widths[i] = full[i]
+		widths[i] = min(full[i], room-widths[last]-1)
 		placed = append(placed, i)
-		midRemain -= full[i] + 1
+		midRemain -= widths[i] + 1
 	}
-	for i := last - 2; i >= 0 && !onlyCurrent; i-- {
-		if full[i] <= midRemain {
+	lowest := 0
+	if searchScope {
+		lowest = 1
+	}
+	for i := last - 2; i >= lowest && !onlyCurrent; i-- {
+		if full[i]+leftExtra <= midRemain {
 			widths[i] = full[i]
 			placed = append(placed, i)
-			midRemain -= full[i] + 1
+			midRemain -= full[i] + leftExtra + 1
 		} else {
 			break
 		}
+	}
+	if searchScope && last > 0 {
+		widths[0] = catWidth
+		placed = append(placed, 0)
+	}
+	if !searchScope {
+		extra := placed[len(placed)-1]
+		if o.editMode {
+			extra = placed[0]
+		}
+		widths[extra] = min(widths[extra]+leftColumnExtraWidth, avail)
 	}
 
 	folded := len(placed) < len(cols)
@@ -275,7 +380,7 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	}
 	total--
 	x := 1
-	if folded {
+	if folded && !searchScope {
 		x = max(mid-total+1, 1)
 	}
 	geoms := make([]mediaGeometry, 0, len(placed))
@@ -344,10 +449,10 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 		y := row + mediaListTop
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
 		for i := range geoms {
-			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, set, listHeight))
+			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, i == 0 || (o.editMode && i == last), set, listHeight))
 		}
 		if preview != nil {
-			buf.WriteString(o.drawMediaRow(*preview, row, true, set, listHeight))
+			buf.WriteString(o.drawMediaRow(*preview, row, true, false, set, listHeight))
 		}
 		for _, x := range gaps {
 			fmt.Fprintf(&buf, "\x1b[%d;%dH%s│\x1b[0m", y, x, mediaBorderColor)
@@ -392,15 +497,21 @@ func mediaEntryRow(col mediaLevel, row, listHeight int) int {
 	return -1
 }
 
-// drawMediaRow draws one visible row of a column.
+// drawMediaRow draws one visible row of a column. Rows of the column that owns
+// the cursor box keep a blank gutter on their left, so the cursor box reaches
+// left of the icon.
 //
-// drawMediaRow 绘制列中的一个可见行。
-func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim bool, set map[string]bool, listHeight int) string {
+// drawMediaRow 绘制列中的一个可见行。拥有光标框的列在左侧留出空白，
+// 使白色框向左盖过图标。
+func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim, gutter bool, set map[string]bool, listHeight int) string {
 	col := geom.col
 	idx := mediaEntryRow(col, row, listHeight)
 	if idx < 0 || idx >= len(col.entries) {
 		return ""
 	}
-	line, style := o.entryLine(col.entries[idx], idx == col.cursor, set, geom.namePad)
+	line, style := o.entryLine(col, col.entries[idx], idx == col.cursor, set, geom.namePad)
+	if gutter {
+		line = strings.Repeat(" ", leftColumnGutter) + line
+	}
 	return drawColumnCell(geom.x, geom.width, row+mediaListTop, line, style, idx == col.cursor, dim)
 }

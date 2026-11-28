@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -60,13 +61,36 @@ func readLibraryEntries(path string) []LibraryEntry {
 	return entries
 }
 
-// collectLocalSongs recursively lists every audio file under a directory.
+// realDirPath returns the symlink resolved path of a directory, falling back
+// to the cleaned path when resolution fails. Two paths that reach one
+// directory through symlinks resolve to the same value, so a cycle shows up.
 //
-// collectLocalSongs 递归列出一个目录下的全部音频文件。
+// realDirPath 返回目录解析符号链接后的路径，解析失败时回退为清理后的路径。
+// 两个路径经符号链接抵达同一目录时解析结果相同，因此环会显形。
+func realDirPath(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return filepath.Clean(path)
+}
+
+// collectLocalSongs recursively lists every audio file under a directory. A
+// directory already on the walk path is skipped, so a symlink cycle never
+// recurses forever.
+//
+// collectLocalSongs 递归列出一个目录下的全部音频文件。已在遍历路径上的目录
+// 会被跳过，符号链接成环时不会无限递归。
 func collectLocalSongs(dir string) []string {
 	songs := make([]string, 0)
+	onPath := make(map[string]bool)
 	var walk func(string)
 	walk = func(dirPath string) {
+		real := realDirPath(dirPath)
+		if onPath[real] {
+			return
+		}
+		onPath[real] = true
+		defer delete(onPath, real)
 		files, err := os.ReadDir(dirPath)
 		if err != nil {
 			return
@@ -204,4 +228,96 @@ func sortModeName(mode int) string {
 		return "selected"
 	}
 	return "default"
+}
+
+// removePath deletes one file or directory tree.
+//
+// removePath 删除一个文件或目录树。
+func removePath(path string) error {
+	return os.RemoveAll(path)
+}
+
+// copyPath copies one file or directory tree to the destination path. The
+// destination must not exist yet. A directory already on the copy path is
+// skipped, so a symlink cycle never recurses forever.
+//
+// copyPath 把一个文件或目录树复制到目标路径。目标必须尚不存在。已在复制
+// 路径上的目录会被跳过，符号链接成环时不会无限递归。
+func copyPath(src, dst string) error {
+	return copyTree(src, dst, make(map[string]bool))
+}
+
+// copyTree copies one file or directory tree while keeping the directories
+// currently being copied on record, so a symlink cycle stops at the second
+// visit.
+//
+// copyTree 复制一个文件或目录树，同时记录正在复制的目录，
+// 符号链接成环时第二次抵达即停止。
+func copyTree(src, dst string, onPath map[string]bool) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return copyFile(src, dst)
+	}
+	real := realDirPath(src)
+	if onPath[real] {
+		return nil
+	}
+	onPath[real] = true
+	defer delete(onPath, real)
+	if err := os.MkdirAll(dst, info.Mode().Perm()); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := copyTree(filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name()), onPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// copyFile streams one file to the destination path. The destination is
+// removed again when the copy fails halfway.
+//
+// copyFile 把一个文件流式复制到目标路径。复制中途失败时删除目标。
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+// movePath moves one file or directory tree. When the destination sits on
+// another filesystem it falls back to copy and delete.
+//
+// movePath 移动一个文件或目录树。目标在别的文件系统上时回退为复制加删除。
+func movePath(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	if err := copyPath(src, dst); err != nil {
+		return err
+	}
+	return os.RemoveAll(src)
 }

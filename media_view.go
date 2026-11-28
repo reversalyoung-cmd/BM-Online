@@ -41,6 +41,12 @@ func (o *Media) pathTitle() string {
 // footerText 在没有状态消息时统计当前层中已进播放列表的歌曲，
 // 并在切换后短时显示排序方式或歌曲名显示模式。
 func (o *Media) footerText(set map[string]bool) string {
+	if o.editMode || o.pickMode {
+		if o.status != "" {
+			return o.status + " | " + o.editFooterText()
+		}
+		return o.editFooterText()
+	}
 	if o.status != "" {
 		return o.status
 	}
@@ -129,7 +135,6 @@ func (o *Media) View() {
 	}
 
 	set := o.playlistSet()
-	o.dirSelectionCache = nil
 	buf.WriteString(o.renderColumns(w, listHeight, set))
 
 	total, offset := 0, 0
@@ -140,10 +145,20 @@ func (o *Media) View() {
 	}
 	buf.WriteString(drawListScrollbar(w, mediaListTop, listHeight, total, offset))
 
-	footer := truncateToWidth(o.footerText(set), w)
+	progress := ""
+	if o.download != nil {
+		if done, total := o.download.progress(); total > 0 {
+			progress = fmt.Sprintf(uiText("Downloading %d/%d", "下载中 %d/%d"), done, total)
+		}
+	}
+	footerWidth := w
+	if progress != "" {
+		footerWidth = max(w-runewidth.StringWidth(progress)-2, 1)
+	}
+	footer := truncateToWidth(o.footerText(set), footerWidth)
 	searchPrefix := uiText("Search: ", "搜索: ")
 	if o.searchMode != searchNone || o.searchQuery != "" {
-		footer = truncateToWidth(searchPrefix+o.searchQuery, w)
+		footer = truncateToWidth(searchPrefix+o.searchQuery, footerWidth)
 	}
 	if o.searchMode != searchNone && o.status != "" {
 		status := truncateToWidthFromStart(o.status, w-2)
@@ -152,6 +167,11 @@ func (o *Media) View() {
 	}
 	footerX := max((w-runewidth.StringWidth(footer))/2, 1)
 	fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K\x1b[%d;%dH\x1b[37m%s\x1b[0m", h, h, footerX, footer)
+	if progress != "" {
+		progress = truncateToWidth(progress, max(w-1, 1))
+		progressX := max(w-runewidth.StringWidth(progress), 0) + 1
+		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[90m%s\x1b[0m", h, progressX, progress)
+	}
 	if o.searchMode != searchNone {
 		runes := []rune(o.searchQuery)
 		pos := min(o.searchInputPos, len(runes))

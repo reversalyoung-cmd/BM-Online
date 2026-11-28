@@ -25,9 +25,9 @@ func BestLevel(c *Client, id int64) string {
 // BuildOutputName formats the output file name using the configured naming scheme
 func BuildOutputName(format string, song SongItem) string {
 	if strings.HasPrefix(format, "title") {
-		return sanitizeFileName(song.Name + " - " + song.Artists)
+		return SanitizeFileName(song.Name + " - " + song.Artists)
 	}
-	return sanitizeFileName(song.Artists + " - " + song.Name)
+	return SanitizeFileName(song.Artists + " - " + song.Name)
 }
 
 // DownloadTrack downloads one track and embeds metadata and cover art
@@ -40,7 +40,7 @@ func DownloadTrack(client *Client, song SongItem, level, folder, nameFormat stri
 func DownloadTrackNamed(client *Client, song SongItem, level, folder, nameFormat, nameSuffix string) (string, error) {
 	baseName := BuildOutputName(nameFormat, song)
 	if baseName == "" {
-		baseName = sanitizeFileName(song.Name)
+		baseName = SanitizeFileName(song.Name)
 	}
 	full, err := DownloadTrackBase(client, song, level, filepath.Join(folder, baseName+nameSuffix))
 	if err != nil {
@@ -140,8 +140,11 @@ func FetchBytes(rawURL string) []byte {
 	return data
 }
 
-// sanitizeFileName removes characters that are invalid in file names
-func sanitizeFileName(name string) string {
+// SanitizeFileName removes characters that are invalid in file and folder
+// names.
+//
+// SanitizeFileName 删除文件与目录名里的非法字符。
+func SanitizeFileName(name string) string {
 	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
 	return strings.TrimSpace(replacer.Replace(name))
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,6 +23,20 @@ func init() {
 // notifyDebounce 是新歌曲变更替换待发通知前的静默窗口。
 // 连续变更只有最后那首发出通知。
 const notifyDebounce = 600 * time.Millisecond
+
+// notifySongChange sends the song change notification for one path. The
+// metadata read and the cover build run off the calling thread, so the
+// interface never waits on the disk.
+//
+// notifySongChange 为一个路径发送歌曲变更通知。元数据读取与封面生成在调用
+// 线程之外运行，界面不等磁盘。
+func (a *App) notifySongChange(songPath string) {
+	go func() {
+		title, artist, _ := getSongMetadata(songPath)
+		coverPath := saveCoverArt(songPath)
+		a.sendNotification(artist, title, coverPath)
+	}()
+}
 
 // sendNotification queues a desktop notification for a song change. Rapid
 // changes collapse into one notification for the last song, so holding the
@@ -50,7 +65,7 @@ func (a *App) flushNotification() {
 	a.notifyMu.Lock()
 	pending := a.notifyPending
 	a.notifyMu.Unlock()
-	if !notifySendAvailable || !a.notificationsEnabled {
+	if !notifySendAvailable || !a.notificationsEnabled.Load() {
 		return
 	}
 	if pending[0] == "" && pending[1] == "" {
@@ -133,6 +148,53 @@ func (a *App) flushErrorNotification() {
 			"-u", "critical",
 			sanitizeString(uiText("BM-online error", "BM-online 错误")),
 			sanitizeString(text),
+		)
+		cmd.Run()
+	}()
+}
+
+// networkWaitDebounce is the quiet window a repeated network wait collapses
+// into, so a flapping link or several fetchers at once never stack
+// notifications.
+//
+// networkWaitDebounce 是重复的网络等待合并进的静默窗口，
+// 链路抖动或多抓取器同时等待时通知不会堆叠。
+const networkWaitDebounce = time.Minute
+
+// networkWaitLast records the nano time of the last network wait
+// notification, so the debounce window can compare against it.
+//
+// networkWaitLast 记录上一次网络等待通知的纳秒时刻，供合并窗口比对。
+var networkWaitLast atomic.Int64
+
+// notifyNetworkWait tells the desktop once that playback is waiting for the
+// network, so a silent player never looks like a hang. Waits that follow
+// inside the debounce window stay silent. The notice ignores the notifications
+// toggle on purpose, the way error notifications do, so the answer to the one
+// case that looks like a hang always gets through; the toggle is documented as
+// the song change notice.
+//
+// notifyNetworkWait 向桌面报告一次播放正在等待网络，让无声的播放器不像卡死。
+// 合并窗口内的后续等待不再发声。这条通知有意不受通知开关控制，与错误通知
+// 一致，保证看起来卡死的那种情况总能告知；该开关的定义是歌曲变更通知。
+func notifyNetworkWait() {
+	if !notifySendAvailable {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := networkWaitLast.Load()
+	if now-last < int64(networkWaitDebounce) {
+		return
+	}
+	if !networkWaitLast.CompareAndSwap(last, now) {
+		return
+	}
+	go func() {
+		cmd := exec.Command(
+			"notify-send",
+			"-a", "BM-online",
+			sanitizeString(uiText("Network problem", "网络不佳")),
+			sanitizeString(uiText("Waiting for the network. Playback resumes automatically.", "正在等待网络，播放会自动继续。")),
 		)
 		cmd.Run()
 	}()

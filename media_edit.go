@@ -1,0 +1,894 @@
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"bm-online/ncm"
+)
+
+// editClipboard holds the rows marked by cut or by copy. A cut clipboard
+// remembers the source playlist and its level key so a paste can remove the
+// songs there and drop their marks.
+//
+// editClipboard 保存剪切或复制标记的行。剪切剪贴板记住源歌单与它的层键，
+// 粘贴时才能从那里移除歌曲并删除它们的标记。
+type editClipboard struct {
+	entries  []mediaEntry
+	cut      bool
+	sourceID int64
+	levelKey string
+}
+
+// editLevelKey builds the identity key of one level for the edit marks. The
+// playlist id, the directory path and the title keep two levels apart that
+// hold the same songs, so a mark never shows up in another level.
+//
+// editLevelKey 为编辑标记构造层的身份键。歌单 ID、目录路径与标题
+// 把两个含相同歌曲的层区分开，标记不会露到另一个层里。
+func editLevelKey(level mediaLevel) string {
+	return strings.Join([]string{
+		strconv.FormatInt(level.playlistID, 10),
+		level.dirPath,
+		level.title,
+		strconv.FormatBool(level.isSearch),
+	}, "\x00")
+}
+
+// editEntryPart builds the row half of a mark key.
+//
+// editEntryPart 构造标记键的行部分。
+func editEntryPart(entry mediaEntry) string {
+	return strings.Join([]string{
+		strconv.Itoa(entry.kind),
+		strconv.FormatInt(entry.trackID, 10),
+		entry.path,
+		entry.name,
+	}, "\x00")
+}
+
+// editMarkKey builds the mark key of one row inside its level.
+//
+// editMarkKey 构造一行在其所在层里的标记键。
+func editMarkKey(level mediaLevel, entry mediaEntry) string {
+	return editLevelKey(level) + "\x00" + editEntryPart(entry)
+}
+
+// isDailyRadarID reports whether one playlist id is the daily recommendations
+// or the personal radar entry.
+//
+// isDailyRadarID 报告歌单 ID 是否是每日推荐或私人雷达入口。
+func isDailyRadarID(id int64) bool {
+	if id == dailyPlaylistID {
+		return true
+	}
+	return GlobalConfig != nil && GlobalConfig.Online.RadarPlaylistID != 0 && id == GlobalConfig.Online.RadarPlaylistID
+}
+
+// editRowBlocked reports whether cut and delete are disabled for one row: the
+// daily and radar rows and every row of their song levels.
+//
+// editRowBlocked 报告一行的剪切与删除是否禁用：每日推荐与私人雷达行，
+// 以及它们歌曲层里的所有行。
+func (o *Media) editRowBlocked(entry mediaEntry, level *mediaLevel) bool {
+	if entry.kind == mediaEntryPlaylist && isDailyRadarID(entry.trackID) {
+		return true
+	}
+	return level != nil && isDailyRadarID(level.playlistID)
+}
+
+// editRowReadonly reports whether the account lacks the permission to modify
+// one row: a playlist row of another user and every row of a playlist level
+// the account cannot modify. Copying such rows stays possible.
+//
+// editRowReadonly 报告账号是否无权修改一行：别人的歌单行，
+// 以及账号无法修改的歌单层里的所有行。复制这些行仍可以。
+func (o *Media) editRowReadonly(entry mediaEntry, level *mediaLevel) bool {
+	if entry.kind == mediaEntryPlaylist && entry.readonly {
+		return true
+	}
+	return level != nil && level.readonly
+}
+
+// editReadonlyText is the message of an operation on a playlist the account
+// cannot modify.
+//
+// editReadonlyText 是对账号无法修改的歌单执行操作时的提示。
+func editReadonlyText() string {
+	return uiText("Not available for a playlist without permission", "无修改权限的歌单不支持该操作")
+}
+
+// rowMarked reports whether one row wears the selection mark: the playlist
+// membership outside the edit mode and the edit marks inside it.
+//
+// rowMarked 报告一行是否带选中标记：编辑模式外看播放列表归属，
+// 编辑模式内看编辑标记。
+func (o *Media) rowMarked(level mediaLevel, entry mediaEntry, set map[string]bool) bool {
+	if o.editMode || o.pickMode {
+		return o.editSel[editMarkKey(level, entry)]
+	}
+	return o.entrySelected(entry, set)
+}
+
+// enterEditMode opens the yazi style playlist edit mode on the tree view. On
+// every other screen it tells the user where the mode opens.
+//
+// enterEditMode 在树视图上打开 yazi 风格的歌单编辑模式。
+// 其他界面上提示该模式在哪里打开。
+func (o *Media) enterEditMode() {
+	if o.view != onlineViewTree || o.searchMode != searchNone {
+		o.setStatus(uiText("The playlist edit mode opens on the tree view only", "歌单编辑模式只在树视图打开"))
+		return
+	}
+	o.currentLevel()
+	o.editMode = true
+	o.editSel = make(map[string]bool)
+	o.redraw()
+}
+
+// exitEditMode leaves the playlist edit mode and drops the clipboard, so the
+// next entry starts empty.
+//
+// exitEditMode 退出歌单编辑模式并丢弃剪贴板，下次进入从空开始。
+func (o *Media) exitEditMode() {
+	o.editMode = false
+	o.editSel = nil
+	o.editClip = editClipboard{}
+	o.setStatus("")
+}
+
+// handleEditKey processes one key press in the playlist edit mode.
+//
+// handleEditKey 处理歌单编辑模式的一次按键。
+func (o *Media) handleEditKey(key rune) {
+	edit := GlobalConfig.Keymap.Media.Edit
+	switch {
+	case IsKey(key, edit.Exit):
+		o.exitEditMode()
+	case IsKey(key, edit.Cut):
+		o.editMark(true)
+	case IsKey(key, edit.Copy):
+		o.editMark(false)
+	case IsKey(key, edit.Paste):
+		o.editPaste()
+	case IsKey(key, edit.Select):
+		o.editToggleSelect()
+	case IsKey(key, edit.SelectAll):
+		o.editToggleSelectAll()
+	case IsKey(key, edit.Delete):
+		o.editDelete()
+	case IsKey(key, GlobalConfig.Keymap.Media.NavUp):
+		o.moveCursor(-1)
+	case IsKey(key, GlobalConfig.Keymap.Media.NavDown):
+		o.moveCursor(1)
+	case IsKey(key, GlobalConfig.Keymap.Media.NavEnterDir), IsKey(key, GlobalConfig.Keymap.Media.PlaySong):
+		o.enterLayer()
+	case IsKey(key, GlobalConfig.Keymap.Media.NavExitDir):
+		o.editBack()
+	}
+	o.redraw()
+}
+
+// editBack steps one level outward inside the playlist edit mode.
+//
+// editBack 在歌单编辑模式内向外退回一层。
+func (o *Media) editBack() {
+	if o.popLevel() {
+		return
+	}
+	o.setStatus(uiText("Already at the top level", "已在最外层"))
+}
+
+// editTargets returns the rows the clipboard and the delete key act on: the
+// marked rows of the current level, or the cursor row when nothing is marked.
+//
+// editTargets 返回剪贴板与删除键作用的行：当前层已标记的行，
+// 没有标记时是光标行。
+func (o *Media) editTargets() []mediaEntry {
+	level := o.currentLevel()
+	rows := make([]mediaEntry, 0, len(o.editSel))
+	for _, entry := range level.entries {
+		if o.editSel[editMarkKey(*level, entry)] {
+			rows = append(rows, entry)
+		}
+	}
+	if len(rows) == 0 {
+		if entry, ok := entryAtCursor(level); ok {
+			rows = append(rows, entry)
+		}
+	}
+	return rows
+}
+
+// editToggleSelect flips the edit mark of the cursor row and moves the cursor
+// one row down.
+//
+// editToggleSelect 切换光标行的编辑标记，并把光标下移一行。
+func (o *Media) editToggleSelect() {
+	level := o.currentLevel()
+	entry, ok := entryAtCursor(level)
+	if !ok {
+		return
+	}
+	key := editMarkKey(*level, entry)
+	if o.editSel[key] {
+		delete(o.editSel, key)
+	} else {
+		o.editSel[key] = true
+	}
+	o.selectAdvance()
+}
+
+// editToggleSelectAll flips the edit marks of the whole current level: when
+// every row is marked all marks drop, otherwise every row gets a mark.
+//
+// editToggleSelectAll 切换当前层的全部编辑标记：全部已标记时清空，
+// 否则标记每一行。
+func (o *Media) editToggleSelectAll() {
+	level := o.currentLevel()
+	all := len(o.editSel) > 0
+	for _, entry := range level.entries {
+		if !o.editSel[editMarkKey(*level, entry)] {
+			all = false
+			break
+		}
+	}
+	if all {
+		for _, entry := range level.entries {
+			delete(o.editSel, editMarkKey(*level, entry))
+		}
+		return
+	}
+	for _, entry := range level.entries {
+		if entry.kind == mediaEntryLoading {
+			continue
+		}
+		o.editSel[editMarkKey(*level, entry)] = true
+	}
+}
+
+// editMark fills the clipboard with the target rows. A cut takes song rows of
+// a playlist level only, because only there a later paste has a source to
+// remove them from. Local rows always qualify, a cut moves them on disk. Rows
+// of the daily and radar levels stay out of a cut.
+//
+// editMark 把目标行填入剪贴板。剪切只收歌单层的歌曲行，因为只有那里
+// 后续粘贴才有可移除的源。本地行始终可选，剪切在磁盘上移动它们。
+// 每日推荐与私人雷达层的行不进剪切。
+func (o *Media) editMark(cut bool) {
+	level := o.currentLevel()
+	rows := o.editTargets()
+	clip := make([]mediaEntry, 0, len(rows))
+	readonlyBlocked := false
+	for _, entry := range rows {
+		if cut && o.editRowBlocked(entry, level) {
+			continue
+		}
+		if cut && o.editRowReadonly(entry, level) {
+			readonlyBlocked = true
+			continue
+		}
+		switch {
+		case entry.kind == mediaEntrySong && (!cut || level.playlistID != 0):
+			clip = append(clip, entry)
+		case entry.kind == mediaEntryPlaylist:
+			clip = append(clip, entry)
+		case entry.kind == mediaEntryLocalFile, entry.kind == mediaEntryLocalDir:
+			clip = append(clip, entry)
+		}
+	}
+	if len(clip) == 0 {
+		if readonlyBlocked {
+			o.setStatus(editReadonlyText())
+			return
+		}
+		o.setStatus(uiText("No usable rows", "没有可操作的行"))
+		return
+	}
+	o.editClip = editClipboard{entries: clip, cut: cut, sourceID: level.playlistID, levelKey: editLevelKey(*level)}
+	if cut {
+		o.setStatus(fmt.Sprintf(uiText("Cut %d items", "剪切 %d 项"), len(clip)))
+		return
+	}
+	o.setStatus(fmt.Sprintf(uiText("Copy %d items", "复制 %d 项"), len(clip)))
+}
+
+// editPaste writes the clipboard into the current level. Songs join the
+// playlist of the level and a cut also removes them from the source playlist.
+// Playlists only paste into Local Music, which is the download module, and no
+// level outside a playlist accepts a paste.
+//
+// editPaste 把剪贴板写入当前层。歌曲加入该层的歌单，剪切同时从源歌单移除。
+// 歌单只粘贴进「本地音乐」，那是下载模块。歌单以外的层不接受粘贴。
+func (o *Media) editPaste() {
+	if len(o.editClip.entries) == 0 {
+		o.setStatus(uiText("Clipboard is empty", "剪贴板为空"))
+		return
+	}
+	level := o.currentLevel()
+	if isDailyRadarID(level.playlistID) {
+		o.setStatus(uiText("Not available for Daily Recommendations and Personal Radar", "每日推荐与私人雷达不支持该操作"))
+		return
+	}
+	if level.readonly {
+		o.setStatus(editReadonlyText())
+		return
+	}
+	if level.dirPath != "" {
+		o.editPasteLocal()
+		return
+	}
+	clip := o.editClip
+	songs := make([]mediaEntry, 0, len(clip.entries))
+	playlists := 0
+	localRows := 0
+	for _, entry := range clip.entries {
+		switch entry.kind {
+		case mediaEntrySong:
+			songs = append(songs, entry)
+		case mediaEntryPlaylist:
+			playlists++
+		case mediaEntryLocalFile, mediaEntryLocalDir:
+			localRows++
+		}
+	}
+	if level.playlistID == 0 {
+		if playlists > 0 {
+			o.setStatus(uiText("A playlist can only paste into Local Music", "歌单只能粘贴进「本地音乐」"))
+			return
+		}
+		if localRows > 0 {
+			o.setStatus(uiText("Local rows only paste into Local Music", "本地行只能粘贴进「本地音乐」"))
+			return
+		}
+		o.setStatus(uiText("Paste only works inside a playlist", "只能粘贴到歌单内"))
+		return
+	}
+	if len(songs) == 0 {
+		if localRows > 0 {
+			o.setStatus(uiText("Local rows cannot paste into a playlist", "本地行不能粘贴进歌单"))
+			return
+		}
+		if playlists > 0 {
+			o.setStatus(uiText("A playlist cannot paste into a playlist", "歌单不能粘贴进歌单"))
+		}
+		return
+	}
+	if clip.cut && clip.sourceID == level.playlistID {
+		o.editClip = editClipboard{}
+		o.setStatus(uiText("Already in this playlist", "已在该歌单"))
+		return
+	}
+	ids := make([]int64, 0, len(songs))
+	for _, entry := range songs {
+		ids = append(ids, entry.trackID)
+	}
+	target := level.playlistID
+	moving := clip.cut && clip.sourceID != 0
+	o.setStatus(uiText("Pasting…", "粘贴中…"))
+	go func() {
+		addErr := o.client.PlaylistTracksAdd(target, ids)
+		var removeErr error
+		if addErr == nil && moving {
+			removeErr = o.client.PlaylistTracksRemove(clip.sourceID, ids)
+		}
+		o.app.enqueueAction(func() {
+			if addErr != nil {
+				o.app.sendErrorNotification(uiText("Failed to paste: ", "粘贴失败：") + addErr.Error())
+				return
+			}
+			o.editAddSongRows(target, songs)
+			o.editRefreshPlaylist(target)
+			if clip.cut {
+				o.editClip = editClipboard{}
+				o.editDropMarks(clip.levelKey, songs)
+			}
+			if !moving {
+				o.setStatus(fmt.Sprintf(uiText("Pasted %d songs", "已粘贴 %d 首"), len(songs)))
+				return
+			}
+			if removeErr == nil {
+				o.editDropSongRows(clip.sourceID, ids)
+				o.editRefreshPlaylist(clip.sourceID)
+				o.setStatus(fmt.Sprintf(uiText("Moved %d songs", "已移动 %d 首"), len(songs)))
+				return
+			}
+			o.app.sendErrorNotification(uiText("Pasted, but the source playlist kept the songs: ", "已粘贴，但源歌单未移除：") + removeErr.Error())
+			o.setStatus(fmt.Sprintf(uiText("Pasted %d songs, the source removal failed", "已粘贴 %d 首，源歌单移除失败"), len(songs)))
+		})
+	}()
+}
+
+// editPasteLocal handles a paste on a local level. Local rows move or copy on
+// disk and online songs and playlists download into the level: a song joins
+// the directory and a playlist gets a folder of its own name. A cut paste of
+// online rows asks whether to copy instead, because a cut move into Local
+// Music never exists.
+//
+// editPasteLocal 处理本地层上的粘贴。本地行在磁盘上移动或复制，在线歌曲与
+// 歌单下载进该层：歌曲进目录，歌单进同名文件夹。在线行的剪切粘贴询问是否
+// 改为复制，因为剪切挪进「本地音乐」不存在。
+func (o *Media) editPasteLocal() {
+	clip := o.editClip
+	level := o.currentLevel()
+	localRows := make([]mediaEntry, 0, len(clip.entries))
+	songs := make([]mediaEntry, 0, len(clip.entries))
+	playlists := make([]mediaEntry, 0, len(clip.entries))
+	for _, entry := range clip.entries {
+		switch entry.kind {
+		case mediaEntryLocalFile, mediaEntryLocalDir:
+			localRows = append(localRows, entry)
+		case mediaEntrySong:
+			songs = append(songs, entry)
+		case mediaEntryPlaylist:
+			playlists = append(playlists, entry)
+		}
+	}
+	if len(localRows) > 0 {
+		o.editPasteLocalRows(localRows)
+	}
+	if len(songs) == 0 && len(playlists) == 0 {
+		return
+	}
+	download := func() {
+		o.editDownloadRows(level.dirPath, songs, playlists)
+		if clip.cut {
+			o.editClip = editClipboard{}
+			o.editSel = make(map[string]bool)
+		}
+	}
+	if clip.cut {
+		o.app.openConfirm(uiText("Cut into Local Music is not allowed. Copy instead?", "不允许剪切进本地音乐。改为复制吗？"), download)
+		return
+	}
+	download()
+}
+
+// editDownloadRows queues online songs and playlists for download into one
+// local directory. A playlist downloads into a folder of its own name and
+// loads its songs first when they are not in the index yet.
+//
+// editDownloadRows 把在线歌曲与歌单排进一个本地目录的下载队列。
+// 歌单下载进同名文件夹，歌曲不在索引里时先加载。
+func (o *Media) editDownloadRows(dstDir string, songs []mediaEntry, playlists []mediaEntry) {
+	tasks := make([]downloadTask, 0, len(songs))
+	for _, entry := range songs {
+		tasks = append(tasks, downloadTask{track: entry.track, folder: dstDir})
+	}
+	for _, entry := range playlists {
+		folder := filepath.Join(dstDir, ncm.SanitizeFileName(entry.name))
+		if filepath.Base(folder) == "." || filepath.Base(folder) == "" {
+			folder = filepath.Join(dstDir, fmt.Sprintf("playlist-%d", entry.trackID))
+		}
+		pl := o.index.Playlist(entry.trackID)
+		if pl != nil && pl.loaded {
+			for _, track := range pl.tracks {
+				tasks = append(tasks, downloadTask{track: track, folder: folder})
+			}
+			continue
+		}
+		playlistID := entry.trackID
+		o.index.FetchTracks(o.client, playlistID, func(pl idxPlaylist, err error) {
+			o.app.enqueueAction(func() {
+				if err != nil {
+					o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
+					return
+				}
+				queued := make([]downloadTask, 0, len(pl.tracks))
+				for _, track := range pl.tracks {
+					queued = append(queued, downloadTask{track: track, folder: folder})
+				}
+				o.download.start(queued)
+			})
+		})
+	}
+	o.download.start(tasks)
+	o.setStatus(fmt.Sprintf(uiText("Downloading %d songs to %s", "开始下载 %d 首到 %s"), len(tasks), dstDir))
+}
+
+// editPasteLocalRows copies or moves local rows into the current local
+// directory in the background. A cut moves the rows and drops their marks, a
+// copy leaves everything in place. A name that already exists keeps its row.
+//
+// editPasteLocalRows 在后台把本地行复制或移动进当前本地目录。
+// 剪切是移动并删除它们的标记，复制保持原样。目标已存在的行跳过。
+func (o *Media) editPasteLocalRows(rows []mediaEntry) {
+	level := o.currentLevel()
+	clip := o.editClip
+	dstDir := level.dirPath
+	moving := clip.cut
+	o.setStatus(uiText("Pasting…", "粘贴中…"))
+	go func() {
+		doneRows := make([]mediaEntry, 0, len(rows))
+		var firstErr error
+		for _, row := range rows {
+			dst := filepath.Join(dstDir, filepath.Base(row.path))
+			if dst == row.path {
+				continue
+			}
+			if fileExists(dst) {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %s", uiText("the name is already there", "目标已存在"), filepath.Base(row.path))
+				}
+				continue
+			}
+			var err error
+			if moving {
+				err = movePath(row.path, dst)
+			} else {
+				err = copyPath(row.path, dst)
+			}
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			doneRows = append(doneRows, row)
+		}
+		o.app.enqueueAction(func() {
+			o.refreshLocalLevels()
+			if moving {
+				o.editClip = editClipboard{}
+				o.editDropMarks(clip.levelKey, doneRows)
+			}
+			switch {
+			case len(doneRows) == 0 && firstErr != nil:
+				o.app.sendErrorNotification(uiText("Failed to paste: ", "粘贴失败：") + firstErr.Error())
+			case firstErr != nil:
+				o.app.sendErrorNotification(uiText("Part of the rows was not pasted: ", "部分行未粘贴：") + firstErr.Error())
+				o.setStatus(fmt.Sprintf(uiText("Pasted %d rows, %d failed", "已粘贴 %d 行，%d 行失败"), len(doneRows), len(rows)-len(doneRows)))
+			default:
+				o.setStatus(fmt.Sprintf(uiText("Pasted %d rows", "已粘贴 %d 行"), len(doneRows)))
+			}
+			o.redraw()
+		})
+	}()
+}
+
+// editDelete removes song rows from their playlist, deletes playlist rows and
+// removes local rows from the disk after a confirmation prompt. Playlists of
+// the root level never delete. The rows that succeed take their marks with
+// them, marks of other rows stay.
+//
+// editDelete 从歌单移除歌曲行、删除歌单行，并在确认提示后从磁盘删除本地行。
+// 根层的歌单不删除。成功的行连同它们的标记一起消失，其他行的标记保留。
+func (o *Media) editDelete() {
+	level := o.currentLevel()
+	rows := o.editTargets()
+	songRows := make([]mediaEntry, 0, len(rows))
+	playlistRows := make([]mediaEntry, 0, len(rows))
+	localRows := make([]mediaEntry, 0, len(rows))
+	rootBlocked := false
+	readonlyBlocked := false
+	for _, entry := range rows {
+		if o.editRowBlocked(entry, level) {
+			continue
+		}
+		if o.editRowReadonly(entry, level) {
+			readonlyBlocked = true
+			continue
+		}
+		switch {
+		case entry.kind == mediaEntrySong && level.playlistID != 0:
+			songRows = append(songRows, entry)
+		case entry.kind == mediaEntryPlaylist:
+			if level.pinAccount {
+				rootBlocked = true
+				continue
+			}
+			playlistRows = append(playlistRows, entry)
+		case entry.kind == mediaEntryLocalFile, entry.kind == mediaEntryLocalDir:
+			localRows = append(localRows, entry)
+		}
+	}
+	if len(songRows) == 0 && len(playlistRows) == 0 && len(localRows) == 0 {
+		switch {
+		case rootBlocked:
+			o.setStatus(uiText("Playlists of the root level cannot be deleted", "根层的歌单不能删除"))
+		case readonlyBlocked:
+			o.setStatus(editReadonlyText())
+		default:
+			o.setStatus(uiText("No usable rows", "没有可操作的行"))
+		}
+		return
+	}
+	parts := make([]string, 0, 3)
+	if len(songRows) > 0 {
+		parts = append(parts, fmt.Sprintf(uiText("%d songs", "%d 首歌曲"), len(songRows)))
+	}
+	if len(playlistRows) > 0 {
+		parts = append(parts, fmt.Sprintf(uiText("%d playlists", "%d 个歌单"), len(playlistRows)))
+	}
+	if len(localRows) > 0 {
+		parts = append(parts, fmt.Sprintf(uiText("%d local items", "%d 个本地条目"), len(localRows)))
+	}
+	question := fmt.Sprintf(uiText("Delete %s?", "删除 %s？"), strings.Join(parts, uiText(", ", "、")))
+	sourceID := level.playlistID
+	levelKey := editLevelKey(*level)
+	o.app.openConfirm(question, func() {
+		o.editDeleteRun(sourceID, levelKey, songRows, playlistRows, localRows)
+	})
+}
+
+// editDeleteRun removes songs from one playlist, deletes playlists and removes
+// local rows from the disk in the background, then applies whatever part
+// succeeded and reports the rest.
+//
+// editDeleteRun 在后台从一个歌单移除歌曲、删除歌单并从磁盘删除本地行，
+// 随后应用成功的部分并上报其余失败。
+func (o *Media) editDeleteRun(sourceID int64, levelKey string, songRows, playlistRows, localRows []mediaEntry) {
+	songIDs := make([]int64, 0, len(songRows))
+	for _, entry := range songRows {
+		songIDs = append(songIDs, entry.trackID)
+	}
+	o.setStatus(uiText("Deleting…", "删除中…"))
+	go func() {
+		var songErr error
+		if len(songIDs) > 0 {
+			songErr = o.client.PlaylistTracksRemove(sourceID, songIDs)
+		}
+		deleted := make(map[int64]bool, len(playlistRows))
+		var playlistErr error
+		for _, entry := range playlistRows {
+			if err := o.client.PlaylistDelete(entry.trackID); err != nil {
+				playlistErr = err
+				continue
+			}
+			deleted[entry.trackID] = true
+		}
+		deletedLocal := make([]mediaEntry, 0, len(localRows))
+		var localErr error
+		for _, row := range localRows {
+			if err := removePath(row.path); err != nil {
+				localErr = err
+				continue
+			}
+			deletedLocal = append(deletedLocal, row)
+		}
+		o.app.enqueueAction(func() {
+			if songErr == nil && len(songIDs) > 0 {
+				o.editDropSongRows(sourceID, songIDs)
+				o.editRefreshPlaylist(sourceID)
+				o.editDropMarks(levelKey, songRows)
+			}
+			if len(deleted) > 0 {
+				deletedIDs := make([]int64, 0, len(deleted))
+				deletedRows := make([]mediaEntry, 0, len(deleted))
+				for _, entry := range playlistRows {
+					if !deleted[entry.trackID] {
+						continue
+					}
+					deletedIDs = append(deletedIDs, entry.trackID)
+					deletedRows = append(deletedRows, entry)
+				}
+				o.editDropPlaylistRows(deletedIDs)
+				for _, id := range deletedIDs {
+					o.index.RemovePlaylist(id)
+				}
+				o.rebuildRoot()
+				o.editDropMarksEverywhere(deletedRows)
+			}
+			if len(deletedLocal) > 0 {
+				o.editDropMarks(levelKey, deletedLocal)
+				o.refreshLocalLevels()
+			}
+			switch {
+			case songErr != nil:
+				o.app.sendErrorNotification(uiText("Failed to delete: ", "删除失败：") + songErr.Error())
+			case playlistErr != nil:
+				o.app.sendErrorNotification(uiText("Part of the playlists was not deleted: ", "部分歌单未删除：") + playlistErr.Error())
+				o.setStatus(uiText("Deleted part of the selection", "已删除其中一部分"))
+			case localErr != nil:
+				o.app.sendErrorNotification(uiText("Part of the local items was not deleted: ", "部分本地条目未删除：") + localErr.Error())
+				o.setStatus(uiText("Deleted part of the selection", "已删除其中一部分"))
+			default:
+				o.setStatus(uiText("Deleted", "已删除"))
+			}
+			o.redraw()
+		})
+	}()
+}
+
+// editDropMarks removes the marks of the given rows inside one level.
+//
+// editDropMarks 删除一个层里给定行的标记。
+func (o *Media) editDropMarks(levelKey string, entries []mediaEntry) {
+	for _, entry := range entries {
+		delete(o.editSel, levelKey+"\x00"+editEntryPart(entry))
+	}
+}
+
+// editDropMarksEverywhere removes every mark of the given rows whatever level
+// holds them, so a deleted playlist leaves no mark behind.
+//
+// editDropMarksEverywhere 删除给定行在任意层里的标记，
+// 使删除的歌单不留残留标记。
+func (o *Media) editDropMarksEverywhere(entries []mediaEntry) {
+	suffixes := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		suffixes = append(suffixes, "\x00"+editEntryPart(entry))
+	}
+	for key := range o.editSel {
+		for _, suffix := range suffixes {
+			if strings.HasSuffix(key, suffix) {
+				delete(o.editSel, key)
+				break
+			}
+		}
+	}
+}
+
+// editAddSongRows appends song rows to every level of one playlist, skipping
+// the songs the level already lists.
+//
+// editAddSongRows 给一个歌单的各层追加歌曲行，跳过该层已有的歌。
+func (o *Media) editAddSongRows(id int64, songs []mediaEntry) {
+	o.editUpdatePlaylistRows(id, func(rows []mediaEntry) []mediaEntry {
+		seen := make(map[int64]bool, len(rows))
+		for _, row := range rows {
+			if row.kind == mediaEntrySong {
+				seen[row.trackID] = true
+			}
+		}
+		out := append([]mediaEntry(nil), rows...)
+		for _, song := range songs {
+			if seen[song.trackID] {
+				continue
+			}
+			seen[song.trackID] = true
+			out = append(out, song)
+		}
+		return out
+	})
+}
+
+// editDropSongRows removes song rows from every level of one playlist.
+//
+// editDropSongRows 从一个歌单的各层移除歌曲行。
+func (o *Media) editDropSongRows(id int64, trackIDs []int64) {
+	drop := make(map[int64]bool, len(trackIDs))
+	for _, trackID := range trackIDs {
+		drop[trackID] = true
+	}
+	o.editUpdatePlaylistRows(id, func(rows []mediaEntry) []mediaEntry {
+		out := make([]mediaEntry, 0, len(rows))
+		for _, row := range rows {
+			if row.kind == mediaEntrySong && drop[row.trackID] {
+				continue
+			}
+			out = append(out, row)
+		}
+		return out
+	})
+}
+
+// editDropPlaylistRows removes playlist rows from every level.
+//
+// editDropPlaylistRows 从各层移除歌单行。
+func (o *Media) editDropPlaylistRows(playlistIDs []int64) {
+	drop := make(map[int64]bool, len(playlistIDs))
+	for _, id := range playlistIDs {
+		drop[id] = true
+	}
+	for i := range o.levels {
+		level := &o.levels[i]
+		rows := levelSource(level)
+		out := make([]mediaEntry, 0, len(rows))
+		changed := false
+		for _, row := range rows {
+			if row.kind == mediaEntryPlaylist && drop[row.trackID] {
+				changed = true
+				continue
+			}
+			out = append(out, row)
+		}
+		if !changed {
+			continue
+		}
+		level.setLevelEntries(out)
+		o.rebuildLevelEntries(level, true)
+	}
+}
+
+// editUpdatePlaylistRows rewrites the rows of every level of one playlist.
+//
+// editUpdatePlaylistRows 重写一个歌单各层的行。
+func (o *Media) editUpdatePlaylistRows(id int64, update func([]mediaEntry) []mediaEntry) {
+	for i := range o.levels {
+		level := &o.levels[i]
+		if level.playlistID != id {
+			continue
+		}
+		level.setLevelEntries(update(levelSource(level)))
+		o.rebuildLevelEntries(level, true)
+	}
+}
+
+// editRefreshPlaylist re-fetches one playlist and repaints its levels with the
+// server state.
+//
+// editRefreshPlaylist 重新取一个歌单，用服务端状态重画其各层。
+func (o *Media) editRefreshPlaylist(id int64) {
+	o.index.RefreshTracks(o.client, id, func(pl idxPlaylist, err error) {
+		if err != nil {
+			return
+		}
+		o.app.enqueueAction(func() {
+			entries := songEntries(pl)
+			o.editUpdatePlaylistRows(id, func([]mediaEntry) []mediaEntry { return entries })
+			o.redraw()
+		})
+	})
+}
+
+// editFooterText builds the footer line of the playlist edit mode: the mode
+// name, the marked row count of the current level and the clipboard state.
+//
+// editFooterText 生成歌单编辑模式的页脚行：模式名、当前层的已标记行数与
+// 剪贴板状态。
+func (o *Media) editFooterText() string {
+	parts := make([]string, 0, 3)
+	if o.pickMode {
+		parts = append(parts, uiText("Add to", "收藏到"))
+	} else {
+		parts = append(parts, uiText("Playlist edit mode", "歌单编辑模式"))
+	}
+	prefix := editLevelKey(*o.currentLevel()) + "\x00"
+	marked := 0
+	for key := range o.editSel {
+		if strings.HasPrefix(key, prefix) {
+			marked++
+		}
+	}
+	if marked > 0 {
+		parts = append(parts, fmt.Sprintf(uiText("Marked %d", "已标记 %d"), marked))
+	}
+	if len(o.editClip.entries) > 0 {
+		mode := uiText("copy", "复制")
+		if o.editClip.cut {
+			mode = uiText("cut", "剪切")
+		}
+		parts = append(parts, fmt.Sprintf(uiText("Clipboard %d (%s)", "剪贴板 %d（%s）"), len(o.editClip.entries), mode))
+	}
+	return strings.Join(parts, " | ")
+}
+
+// editSourceRow finds the row the current level came from: the playlist row of
+// its playlist or the local row of its directory. It reports -1 when the
+// parent level holds no such row.
+//
+// editSourceRow 找到当前层来源的行：它歌单的歌单行或它目录的本地行。
+// 上级层没有这样的行时返回 -1。
+func editSourceRow(parent, current mediaLevel) int {
+	for i, entry := range parent.entries {
+		if current.playlistID != 0 && entry.kind == mediaEntryPlaylist && entry.trackID == current.playlistID {
+			return i
+		}
+		if current.dirPath != "" && entry.path == current.dirPath {
+			return i
+		}
+	}
+	return -1
+}
+
+// editDisplayLevels returns the navigation columns of the edit mode: the
+// parent level on the left and the current level in the middle. The root has
+// no parent level and draws the current level alone at the left edge, with no
+// blank column and no divider on its left. The parent column keeps its cursor
+// on the row the current level came from, the same highlight yazi shows.
+//
+// editDisplayLevels 返回编辑模式的导航列：左侧的上级层与中间的当前层。
+// 根层没有上级层，当前层单独靠左显示，不画空列与左侧分隔线。
+// 上级列的光标停在当前层来源的那一行，与 yazi 的高亮一致。
+func (o *Media) editDisplayLevels() []mediaLevel {
+	current := *o.currentLevel()
+	if len(o.levels) < 2 {
+		return []mediaLevel{current}
+	}
+	parent := o.levels[len(o.levels)-2]
+	parent.cursor = editSourceRow(parent, current)
+	return []mediaLevel{parent, current}
+}

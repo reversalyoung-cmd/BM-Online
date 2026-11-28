@@ -644,7 +644,7 @@ func (p *PlayerPage) startCoverPrepare() {
 	app := p.app
 	go func() {
 		result := prepareCover(path)
-		app.actionQueue <- func() {
+		app.enqueueAction(func() {
 			p.coverPrepRunning = false
 			if p.flacPath != path {
 				return
@@ -658,7 +658,7 @@ func (p *PlayerPage) startCoverPrepare() {
 			if len(app.pages) > 0 && app.currentPageIndex == 0 {
 				app.refreshCurrentView()
 			}
-		}
+		})
 	}()
 }
 

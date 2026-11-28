@@ -97,16 +97,22 @@ func (p *PlayList) Init() {
 	p.filterPlaylist()
 }
 
-// filterPlaylist updates the viewPlaylist based on the searchQuery.
+// filterPlaylist updates the viewPlaylist based on the searchQuery. Without
+// network the view drops the online songs, so the list matches the
+// offline-only player.
 //
-// filterPlaylist 根据 searchQuery 更新 viewPlaylist。
+// filterPlaylist 根据 searchQuery 更新 viewPlaylist。无网络时视图隐去在线歌曲，
+// 列表与纯离线播放器一致。
 func (p *PlayList) filterPlaylist() {
 	p.viewPlaylist = make([]string, 0)
 	p.originalIndices = make([]int, 0)
 
 	if p.searchQuery == "" {
-		p.viewPlaylist = p.app.Playlist
-		for i := range p.app.Playlist {
+		for i, songPath := range p.app.Playlist {
+			if p.app.offlineHides(songPath) {
+				continue
+			}
+			p.viewPlaylist = append(p.viewPlaylist, songPath)
 			p.originalIndices = append(p.originalIndices, i)
 		}
 	} else {
@@ -121,6 +127,9 @@ func (p *PlayList) filterPlaylist() {
 
 		query := p.searchEngine.Prepare(p.searchQuery)
 		for i, songPath := range p.app.Playlist {
+			if p.app.offlineHides(songPath) {
+				continue
+			}
 			songName := filepath.Base(songPath)
 			score := p.searchEngine.ScorePrepared(query, songName)
 			if score > 0 {
@@ -257,9 +266,7 @@ func (p *PlayList) HandleKey(key rune) (Page, bool, error) {
 	} else if IsKey(key, GlobalConfig.Keymap.Playlist.PlaySong) {
 		if len(p.viewPlaylist) > 0 && p.cursor >= 0 && p.cursor < len(p.viewPlaylist) {
 			songPath := p.viewPlaylist[p.cursor]
-			if err := p.app.PlaySong(songPath); err != nil {
-				// Handle error
-			}
+			p.app.PlaySong(songPath)
 		}
 		needRedraw = false
 	} else if IsKey(key, GlobalConfig.Keymap.Playlist.NavUp) {
@@ -334,13 +341,6 @@ func (p *PlayList) removeCurrentSong() {
 
 	p.app.removeFromPlayHistory(songPath)
 
-	for _, page := range p.app.pages {
-		if mediaPage, ok := page.(*Media); ok {
-			mediaPage.dirSelectionCache = nil
-			break
-		}
-	}
-
 	p.filterPlaylist()
 
 	if len(p.app.Playlist) == 0 {
@@ -401,7 +401,7 @@ func (p *PlayList) View() {
 	if len(footer) > w {
 		footer = "..." + footer[len(footer)-w+3:]
 	}
-	footerX := max((w-len(footer))/2, 1)
+	footerX := max((w-runewidth.StringWidth(footer))/2, 1)
 	fmt.Printf("\x1b[%d;1H\x1b[K", h)
 	fmt.Printf("\x1b[%d;%dH\x1b[37m%s\x1b[0m", h, footerX, footer)
 	if p.isSearching {
@@ -480,9 +480,11 @@ func (p *PlayList) drawTrackListRow(w, screenRow, trackIndex int) {
 	}
 	line := fmt.Sprintf("%s %s", prefix, trackName)
 	if runewidth.StringWidth(line) > w-2 {
-		for runewidth.StringWidth(line) > w-2 && len(line) > 0 {
-			line = line[:len(line)-1]
+		runes := []rune(line)
+		for len(runes) > 0 && runewidth.StringWidth(string(runes)) > w-2 {
+			runes = runes[:len(runes)-1]
 		}
+		line = string(runes)
 	}
 	fmt.Printf("\x1b[%d;1H%s%s\x1b[0m%s", y, style, line,
 		strings.Repeat(" ", max(w-1-runewidth.StringWidth(line), 0)))
