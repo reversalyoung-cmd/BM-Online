@@ -217,12 +217,21 @@ shuffle_history_window = -1
 # 其余目录仍可通过滚动访问。分割线下的文件不受此限制。
 max_search_dirs = 15
 
-# Minimum column width in the Library multi-column view - a column narrower than this
-# would cut too many file names short, so the view falls back to fewer columns instead.
+# Minimum width of the preview column - the preview only shows when its share of the row reaches this width.
 #
-# 媒体库多列视图的单列最小宽度 - 列宽低于该值时会截断过多文件名，
-# 此时改为显示更少的列。
+# 预览列的最小宽度 - 预览列分到的宽度达到该值才显示。
 min_column_width = 15
+
+# Width of the tree root column - the first column of the Media tree keeps this width everywhere.
+#
+# 媒体库树根列宽度 - 媒体库树第一列在任何场景下都保持该宽度。
+root_column_width = 20
+
+# Width of the other navigation columns - every category column and every song list under a playlist
+# shares this one width, so nothing resizes while switching.
+#
+# 其余导航列宽度 - 每个分类列与每个歌单下的歌曲列共用该宽度，切换时不会变形。
+nav_column_width = 36
 
 # Library auto-refresh interval (milliseconds) - how often the music folder is checked for added or removed songs while the Media page is shown.
 # 0 disables the check. Values between 1 and 49 are raised to the 50 millisecond floor.

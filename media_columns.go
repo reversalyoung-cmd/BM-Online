@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 )
 
@@ -78,6 +77,9 @@ func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set m
 		style = "\x1b[0m\x1b[90m"
 	}
 	if isCursor {
+		if accent := o.themeColor(); accent != "" {
+			style += accent
+		}
 		style += "\x1b[7m"
 	}
 	return row, style
@@ -126,9 +128,12 @@ func (o *Media) iconFor(entry mediaEntry) string {
 }
 
 // previewChildren lists the rows a preview column shows for an entry. The
-// second result reports whether the entry previews anything.
+// second result reports whether the entry previews anything. Albums and
+// artists show the songs their preview cache holds; before the songs land the
+// column shows the loading placeholder.
 //
-// previewChildren 列出预览列为一个条目显示的行。第二个结果报告该条目是否有预览。
+// previewChildren 列出预览列为一个条目显示的行。第二个结果报告该条目是否有
+// 预览。专辑与歌手显示预览缓存里的曲目；曲目到达前列出加载占位。
 func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 	switch entry.kind {
 	case mediaEntryFolder:
@@ -158,18 +163,12 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 		}
 		return songEntries(*pl), true
 	case mediaEntryLocalRoot, mediaEntryLocalDir:
-		if o.previewListings == nil {
-			o.previewListings = make(map[string][]mediaEntry)
+		return o.previewListing(entry.path)
+	case mediaEntryAlbum, mediaEntryArtist:
+		if load := o.previewLoads[previewKey{kind: entry.kind, trackID: entry.trackID}]; load != nil && load.loaded {
+			return load.rows, len(load.rows) > 0
 		}
-		entries, ok := o.previewListings[entry.path]
-		if !ok {
-			entries = localEntries(entry.path)
-			o.previewListings[entry.path] = entries
-		}
-		if len(entries) == 0 {
-			return nil, false
-		}
-		return entries, true
+		return []mediaEntry{{name: uiText("Loading...", "加载中..."), kind: mediaEntryLoading}}, true
 	case mediaEntrySearchCat:
 		_, entries := o.searchCategoryEntries(entry.searchType)
 		if len(entries) == 0 {
@@ -209,14 +208,11 @@ func ancestorMediaOffset(col mediaLevel, listHeight int) int {
 	return min(max(col.cursor-listHeight/2, 0), count-listHeight)
 }
 
-// leftColumnExtraWidth is the width the column owning the cursor box gains
-// past its content: two columns of left gutter plus two columns past the name,
-// so the cursor box has room on both sides. The normal tree gives it to the
-// leftmost column, the edit mode to the cursor column in the middle.
+// leftColumnExtraWidth is the width the search scope column keeps past its
+// content, so the cursor box has room on both sides of the names.
 //
-// leftColumnExtraWidth 是拥有光标框的列在内容之外多出的宽度：左侧留白两列，
-// 名字右侧再延伸两列，白色框两侧都有余量。普通树给最左列，编辑模式给中栏的
-// 光标列。
+// leftColumnExtraWidth 是搜索范围列在内容之外多出的宽度，
+// 使光标框在名字两侧都有余量。
 const leftColumnExtraWidth = 4
 
 // leftColumnGutter is the blank space the cursor box column keeps before every
@@ -232,22 +228,47 @@ const leftColumnGutter = 2
 // searchScopeMinWidth 是搜索范围列的最小宽度。
 const searchScopeMinWidth = 10
 
-// planColumns computes the geometry of the visible tree columns and of the
-// preview column. Columns are drawn from the left edge with a fixed gap and
-// grow to the right only until the current column reaches the middle of the
-// screen. From then on the current column stays put and opening a deeper
-// level collapses the leftmost column instead. The preview takes the slot the
-// next navigation column would occupy. On the search screen the scope column
-// is reserved first: it keeps its padded width on the left edge, never
-// collapses, and while the query is being typed the screen shows it alone.
-// The column left on screen keeps a little width past its content for the
-// cursor box.
+// columnWidths returns the configured fixed widths of the media tree: the
+// narrow tree root column, the one width shared by every other navigation
+// column and the smallest width the preview column may take. An invalid
+// configuration falls back to 20, 36 and 15.
 //
-// planColumns 计算可见树列与预览列的几何位置。列以固定间隔从左边缘向右画出，
-// 仅生长到当前列抵达屏幕中部为止。此后当前列位置固定，进入更深层时折叠最左列。
-// 预览列占据下一个导航列本应出现的位置。搜索屏先预留范围列：它以加宽后的宽度
-// 固定在左边缘且从不折叠，输入查询期间该列单独显示。留在屏幕上的最左侧列
-// 在内容之外加宽一小段，给光标框留位置。
+// columnWidths 返回媒体库树的固定列宽：根列的窄宽度、其余导航列共用的宽度，
+// 以及预览列允许出现的最小宽度。配置取值非法时回退到 20、36 与 15。
+func columnWidths() (root, nav, previewMin int) {
+	root = GlobalConfig.App.RootColumnWidth
+	if root < 3 {
+		root = 20
+	}
+	nav = GlobalConfig.App.NavColumnWidth
+	if nav < 3 {
+		nav = 36
+	}
+	previewMin = GlobalConfig.App.MinColumnWidth
+	if previewMin < 3 {
+		previewMin = 15
+	}
+	return root, nav, previewMin
+}
+
+// planColumns computes the geometry of the visible tree columns and of the
+// preview column. The tree root column keeps its narrow configured width and
+// every other navigation column keeps the one shared configured width, so no
+// column resizes while the cursor moves or while the user switches between
+// categories and playlists. The preview column takes the rest of the row and
+// exists only when the folder under the cursor previews something into at
+// least min_column_width columns. The leftmost columns give up their slot
+// first when the fixed widths do not all fit. On the search screen the scope
+// column keeps its padded content width on the left edge and the tree columns
+// beside it take the same fixed widths; while the query is being typed the
+// screen shows the scope column alone.
+//
+// planColumns 计算可见树列与预览列的几何位置。树根列保持配置的窄宽度，
+// 其余导航列共用同一个配置宽度，因此光标移动或在分类与歌单间切换时
+// 任何列都不变形。预览列占剩余空间，且只有光标处文件夹有预览内容、
+// 分到的宽度不小于 min_column_width 时才存在。固定宽度放不下时
+// 最左的列先让出位置。搜索屏的范围列保持加宽后的内容宽度固定在左边缘，
+// 旁边树列取同样的固定宽度；输入查询期间该列单独显示。
 func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	cols := o.levels
 	if o.editMode {
@@ -262,151 +283,107 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 		scope.cursor = -1
 		cols = []mediaLevel{scope}
 	}
-	minWidth := GlobalConfig.App.MinColumnWidth
+	rootW, navW, previewMin := columnWidths()
 	pads := make([]nameWidths, len(cols))
-	full := make([]int, len(cols))
 	for i, col := range cols {
 		pads[i] = nameDisplayWidths(o.nameDisplayMode, levelFileNames(col.entries))
-		full[i] = o.columnContentWidth(col, pads[i])
 	}
 	var pcol *mediaLevel
-	if len(o.levels) > 0 {
-		pcol = o.previewColumn()
-	}
-	var pfull int
 	var ppad nameWidths
-	if pcol != nil {
-		ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
-		pfull = o.columnContentWidth(*pcol, ppad)
+	if len(o.levels) > 0 {
+		if preview := o.previewColumn(); preview != nil {
+			pcol = preview
+			ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
+		}
 	}
 
 	avail := w - 1
-	mid := w / 2
 	last := len(cols) - 1
-
 	searchScope := searchScreen && cols[0].isSearch
+
+	// The scope column keeps its padded content width on the left edge; the
+	// tree columns take their fixed widths and the preview column takes the
+	// rest of the row.
+	//
+	// 范围列保持加宽后的内容宽度固定在左边缘，树列取固定宽度，
+	// 预览列占剩余空间。
 	catWidth := 0
 	if searchScope {
-		catWidth = min(max(full[0]+leftColumnExtraWidth, searchScopeMinWidth), avail)
+		catWidth = min(max(o.columnContentWidth(cols[0], pads[0])+leftColumnExtraWidth, searchScopeMinWidth), avail)
+	}
+	firstNav := 0
+	if searchScope {
+		firstNav = 1
 	}
 	room := avail
-	roomMid := mid
-	if searchScope && last > 0 {
-		room = avail - catWidth - 1
-		roomMid = mid - catWidth - 1
-	}
-
-	leftExtra := 0
-	if !searchScope {
-		leftExtra = leftColumnExtraWidth
-	}
-	floor := min(full[last], minWidth)
-	onlyCurrent := false
-	curWidth := min(full[last], avail)
-	sharedParent := last > 0 && !(searchScope && last == 1)
-	switch {
-	case searchScope && last == 0:
-		curWidth = min(catWidth, avail)
-	case searchScope:
-		parentBudget := 0
-		if sharedParent {
-			parentBudget = full[last-1] + leftExtra + 1
-		}
-		curWidth = min(full[last], room-parentBudget)
-		if curWidth < floor {
-			curWidth = max(curWidth, 1)
-		}
-	case sharedParent:
-		// The cursor column is the working column: it keeps its content width
-		// and the parent column takes what is left, so a narrow screen shrinks
-		// the parent and never the cursor column.
-		//
-		// 光标列是工作列：保持内容宽度，父列取余下部分，
-		// 窄屏时收缩的是父列，不是光标列。
-		parentFloor := min(full[last-1], minWidth)
-		curWidth = min(full[last], max(room-parentFloor-1, floor))
-		if room-curWidth-1 < parentFloor {
-			onlyCurrent = true
-			curWidth = min(full[last], avail)
-		}
-	default:
-		if curWidth < floor {
-			onlyCurrent = true
-			curWidth = min(full[last], avail)
-		}
-	}
-
-	placed := make([]int, 0, len(cols))
-	widths := make(map[int]int)
-	widths[last] = max(curWidth, 1)
-	placed = append(placed, last)
-
-	midRemain := roomMid - widths[last]
-	if !onlyCurrent && last > 0 && !(searchScope && last == 1) {
-		i := last - 1
-		widths[i] = min(full[i], room-widths[last]-1)
-		placed = append(placed, i)
-		midRemain -= widths[i] + 1
-	}
-	lowest := 0
 	if searchScope {
-		lowest = 1
+		room = avail - catWidth - 1
 	}
-	for i := last - 2; i >= lowest && !onlyCurrent; i-- {
-		if full[i]+leftExtra <= midRemain {
-			widths[i] = full[i]
-			placed = append(placed, i)
-			midRemain -= full[i] + leftExtra + 1
-		} else {
-			break
-		}
-	}
-	if searchScope && last > 0 {
-		widths[0] = catWidth
-		placed = append(placed, 0)
-	}
-	if !searchScope {
-		extra := placed[len(placed)-1]
-		if o.editMode {
-			extra = placed[0]
-		}
-		widths[extra] = min(widths[extra]+leftColumnExtraWidth, avail)
+	if room < 1 {
+		room = 1
 	}
 
-	folded := len(placed) < len(cols)
-	total := 0
-	for _, i := range placed {
-		total += widths[i] + 1
+	rootIdx := 0
+	if searchScope && o.pickMode {
+		rootIdx = 1
 	}
-	total--
+	widths := make([]int, len(cols))
+	for i := range cols {
+		widths[i] = navW
+	}
+	if rootIdx < len(widths) {
+		widths[rootIdx] = rootW
+	}
+
+	// The leftmost columns give up their slot first when the fixed widths do
+	// not all fit; the current column never gives up its slot.
+	//
+	// 固定宽度放不下时最左的列先让出位置，当前列永不相让。
+	first, span := fitNavColumns(widths, firstNav, last, room)
+
+	geoms := make([]mediaGeometry, 0, last-first+2)
 	x := 1
-	if folded && !searchScope {
-		x = max(mid-total+1, 1)
+	if searchScope {
+		geoms = append(geoms, mediaGeometry{x: 1, width: catWidth, col: cols[0], nameWidths: pads[0]})
+		x = 1 + catWidth + 1
 	}
-	geoms := make([]mediaGeometry, 0, len(placed))
-	for _, i := range slices.Backward(placed) {
-
+	for i := first; i <= last; i++ {
 		geoms = append(geoms, mediaGeometry{x: x, width: widths[i], col: cols[i], nameWidths: pads[i]})
 		x += widths[i] + 1
 	}
-
 	var preview *mediaGeometry
-	if pcol != nil && len(geoms) > 0 {
-		lastGeom := geoms[len(geoms)-1]
-		previewX := lastGeom.x + lastGeom.width + 1
-		previewAvail := avail - (previewX - 1)
-		previewWidth := 0
-		switch {
-		case pfull <= previewAvail:
-			previewWidth = pfull
-		case previewAvail >= minWidth:
-			previewWidth = previewAvail
-		}
-		if previewWidth > 0 {
-			preview = &mediaGeometry{x: previewX, width: previewWidth, col: *pcol, nameWidths: ppad}
+	if pcol != nil {
+		previewWidth := room - span - 1
+		if previewWidth >= previewMin {
+			preview = &mediaGeometry{x: x, width: previewWidth, col: *pcol, nameWidths: ppad}
 		}
 	}
 	return geoms, preview
+}
+
+// fitNavColumns decides how many navigation columns stay on screen at their
+// fixed widths. It returns the index of the first kept column and the width
+// the kept columns span including the gaps between them. The leftmost columns
+// give up their slot first; the current column never gives up its slot and
+// narrows only when the terminal cannot hold its fixed width.
+//
+// fitNavColumns 决定导航列按固定宽度留在屏上的列数：返回首列下标与这些列
+// 连同列间隔占据的总宽度。最左的列先让出位置，当前列永不相让，
+// 只有终端放不下固定宽度时才收窄。
+func fitNavColumns(widths []int, firstNav, last, room int) (int, int) {
+	if last < firstNav {
+		return firstNav, 0
+	}
+	span := min(widths[last], room)
+	first := last
+	for first > firstNav {
+		if span+1+widths[first-1] > room {
+			break
+		}
+		span += 1 + widths[first-1]
+		first--
+	}
+	return first, span
 }
 
 // renderColumns draws the tree columns: the current column at the right end,
@@ -440,22 +417,29 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 	}
 
 	gaps := make([]int, 0, len(geoms))
-	for i := range geoms {
-		gaps = append(gaps, geoms[i].x+geoms[i].width)
+	for i, geom := range geoms {
+		if i == last && preview == nil {
+			continue
+		}
+		gaps = append(gaps, geom.x+geom.width)
 	}
 
+	border := mediaBorderColor
+	if accent := o.themeColor(); accent != "" {
+		border = accent
+	}
 	var buf strings.Builder
 	for row := range listHeight {
 		y := row + mediaListTop
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
 		for i := range geoms {
-			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, i == 0 || (o.editMode && i == last), set, listHeight))
+			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, i == 0 || (o.pickMode && i == 1), set, listHeight))
 		}
 		if preview != nil {
 			buf.WriteString(o.drawMediaRow(*preview, row, true, false, set, listHeight))
 		}
 		for _, x := range gaps {
-			fmt.Fprintf(&buf, "\x1b[%d;%dH%s│\x1b[0m", y, x, mediaBorderColor)
+			fmt.Fprintf(&buf, "\x1b[%d;%dH%s│\x1b[0m", y, x, border)
 		}
 	}
 	return buf.String()
@@ -497,12 +481,15 @@ func mediaEntryRow(col mediaLevel, row, listHeight int) int {
 	return -1
 }
 
-// drawMediaRow draws one visible row of a column. Rows of the column that owns
-// the cursor box keep a blank gutter on their left, so the cursor box reaches
-// left of the icon.
+// drawMediaRow draws one visible row of a column. Rows of the root column
+// keep a blank gutter on their left, so the cursor box reaches left of the
+// icon: the tree root on the tree screen and the picker root next to the
+// search scope. The gutter never changes columns, so no row shifts while the
+// cursor walks the tree.
 //
-// drawMediaRow 绘制列中的一个可见行。拥有光标框的列在左侧留出空白，
-// 使白色框向左盖过图标。
+// drawMediaRow 绘制列中的一个可见行。根列的行在左侧留出空白，
+// 使白色框向左盖过图标：树屏是树根列，搜索范围列旁是选择器根列。
+// 留白不随光标换列，光标在树里移动时行不平移。
 func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim, gutter bool, set map[string]bool, listHeight int) string {
 	col := geom.col
 	idx := mediaEntryRow(col, row, listHeight)

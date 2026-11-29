@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -21,6 +23,12 @@ func TestDefaultConfigParses(t *testing.T) {
 	}
 	if config.App.DefaultPage != 3 {
 		t.Fatalf("default_page = %d, want 3", config.App.DefaultPage)
+	}
+	if config.App.RootColumnWidth != 20 {
+		t.Fatalf("root_column_width = %d, want 20", config.App.RootColumnWidth)
+	}
+	if config.App.NavColumnWidth != 36 {
+		t.Fatalf("nav_column_width = %d, want 36", config.App.NavColumnWidth)
 	}
 }
 
@@ -287,5 +295,87 @@ func TestMigrateEditDeleteKey(t *testing.T) {
 	migrated, updated = migrateConfigContent("[keymap.media.EditMode]\nDelete = [\"x\"]\n")
 	if updated {
 		t.Errorf("migration touched a custom delete binding:\n%s", migrated)
+	}
+}
+
+// TestUpdateConfigFileDropsColumnRatio checks that a config file carrying the
+// retired column_ratio key loses it and gains the fixed column widths, and
+// that a second update keeps the file unchanged.
+//
+// TestUpdateConfigFileDropsColumnRatio 检查带已下线 column_ratio 的配置删去
+// 该键并补上固定列宽，第二次更新不改写文件。
+func TestUpdateConfigFileDropsColumnRatio(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[app]\nmin_column_width = 15\ncolumn_ratio = [1, 4, 3]\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigFile(path); err != nil {
+		t.Fatalf("config update failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(data), "\n")
+	if _, _, ok := sectionValue(lines, "[app]", "column_ratio"); ok {
+		t.Fatalf("migration kept column_ratio:\n%s", data)
+	}
+	if got, _, _ := sectionValue(lines, "[app]", "root_column_width"); got != "20" {
+		t.Fatalf("root_column_width = %s, want 20", got)
+	}
+	if got, _, _ := sectionValue(lines, "[app]", "nav_column_width"); got != "36" {
+		t.Fatalf("nav_column_width = %s, want 36", got)
+	}
+	if err := updateConfigFile(path); err != nil {
+		t.Fatalf("second config update failed: %v", err)
+	}
+	again, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(again) != string(data) {
+		t.Fatalf("the second update rewrote the config:\n%s", again)
+	}
+}
+
+// TestMigrateKeepsNewPageNumbers checks that the page number migration skips
+// a current configuration: default_page keeps the new meanings where 3 is the
+// memory of the last page.
+//
+// TestMigrateKeepsNewPageNumbers 检查页面编号迁移跳过现行配置：
+// default_page 保持新含义，3 表示记忆上次页面。
+func TestMigrateKeepsNewPageNumbers(t *testing.T) {
+	migrated, updated := migrateConfigContent("[app]\ndefault_page = 3\n")
+	if updated {
+		t.Fatalf("migration touched a current config:\n%s", migrated)
+	}
+	lines := strings.Split(migrated, "\n")
+	if got, _, _ := sectionValue(lines, "[app]", "default_page"); got != "3" {
+		t.Fatalf("default_page = %s, want 3", got)
+	}
+}
+
+// TestMigrateRewritesOldPageNumbers checks that a configuration still holding
+// the four-page keys gets its page numbers migrated once and that a second
+// run keeps the numbers.
+//
+// TestMigrateRewritesOldPageNumbers 检查仍带四页布局键的配置迁移一次页面
+// 编号，第二次运行编号不动。
+func TestMigrateRewritesOldPageNumbers(t *testing.T) {
+	migrated, updated := migrateConfigContent("[app]\ndefault_page = 3\nconfirm_quit_online = true\n")
+	if !updated {
+		t.Fatal("migration reported no change")
+	}
+	lines := strings.Split(migrated, "\n")
+	if got, _, _ := sectionValue(lines, "[app]", "default_page"); got != "2" {
+		t.Fatalf("default_page = %s, want the migrated value 2", got)
+	}
+	again, updated := migrateConfigContent(migrated)
+	if updated {
+		t.Fatalf("the second migration still rewrote the config:\n%s", again)
+	}
+	lines = strings.Split(again, "\n")
+	if got, _, _ := sectionValue(lines, "[app]", "default_page"); got != "2" {
+		t.Fatalf("default_page after the second migration = %s, want 2", got)
 	}
 }

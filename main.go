@@ -1200,6 +1200,8 @@ func (a *App) Run() error {
 					}
 					return nil
 				}
+			} else if forceLeaveSearch(currentPage, key) {
+				currentPage.View()
 			} else if isActivelySearching(currentPage) && !allowsSearchPageCycle(currentPage, key) {
 				// In search mode, pass all keys to the page's handler first.
 				// 在搜索模式下，优先将所有按键传递给页面的处理器。
@@ -1287,6 +1289,28 @@ func (a *App) Run() error {
 // isActivelySearching checks if the user is currently typing in a search prompt.
 //
 // isActivelySearching 检查用户当前是否正在输入搜索提示。
+// forceLeaveSearch closes the online search page on its force keys and
+// reports whether the key is done: ctrl+c closes the page, while tab closes
+// it and falls through to the page cycle, so no search state outlives a
+// forced exit.
+//
+// forceLeaveSearch 在强制键上关闭在线搜索屏并报告该键是否处理完：
+// ctrl+c 关闭搜索屏，tab 关闭搜索屏后放行切页，强制退出不留搜索状态。
+func forceLeaveSearch(page Page, key rune) bool {
+	media, ok := page.(*Media)
+	if !ok || media.view != onlineViewSearch {
+		return false
+	}
+	if !IsKey(key, Key{"ctrl+c"}) && !IsKey(key, GlobalConfig.Keymap.Global.CyclePages) {
+		return false
+	}
+	media.closeSearchPage()
+	return IsKey(key, Key{"ctrl+c"})
+}
+
+// isActivelySearching reports whether the page has a search input open.
+//
+// isActivelySearching 报告页面是否开着搜索输入。
 func isActivelySearching(page Page) bool {
 	if media, ok := page.(*Media); ok {
 		return media.searchMode != searchNone

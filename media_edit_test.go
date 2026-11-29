@@ -446,11 +446,13 @@ func TestEditDeleteKeysSplitFromEnter(t *testing.T) {
 	}
 }
 
-// TestPlanColumnsKeepsTheCursorColumnWide checks that on a narrow screen the
-// column holding the cursor keeps its width while the parent column shrinks.
+// TestPlanColumnsFixedWidths checks that the tree root column keeps the
+// narrow root width and every other navigation column keeps the one shared
+// width, whatever the level shows and however long the names are.
 //
-// TestPlanColumnsKeepsTheCursorColumnWide 检查窄屏时持有光标列保持宽度，父列收缩。
-func TestPlanColumnsKeepsTheCursorColumnWide(t *testing.T) {
+// TestPlanColumnsFixedWidths 检查树根列保持窄宽度，其余导航列共用同一宽度，
+// 与层级内容和名字长短无关。
+func TestPlanColumnsFixedWidths(t *testing.T) {
 	useEditTestConfig(t)
 	media := newMediaTestPage(t)
 	long := strings.Repeat("a", 40)
@@ -464,10 +466,94 @@ func TestPlanColumnsKeepsTheCursorColumnWide(t *testing.T) {
 	if len(geoms) != 2 {
 		t.Fatalf("rendered %d columns, want 2", len(geoms))
 	}
-	if geoms[1].width < 30 {
-		t.Fatalf("the cursor column width = %d, want at least 30", geoms[1].width)
+	if geoms[0].width != 20 || geoms[1].width != 36 {
+		t.Fatalf("column widths %d and %d, want 20 and 36", geoms[0].width, geoms[1].width)
 	}
-	if geoms[0].width >= geoms[1].width {
-		t.Fatalf("the parent column width = %d, want it smaller than %d", geoms[0].width, geoms[1].width)
+
+	more := mediaLevel{title: "more"}
+	more.setLevelEntries([]mediaEntry{{name: long, kind: mediaEntrySong}})
+	media.levels = []mediaLevel{parent, songs, more}
+	geoms, _ = media.planColumns(120)
+	if len(geoms) != 3 {
+		t.Fatalf("rendered %d columns, want 3", len(geoms))
+	}
+	if geoms[1].width != 36 || geoms[2].width != 36 {
+		t.Fatalf("category and song widths %d and %d, want both 36", geoms[1].width, geoms[2].width)
+	}
+}
+
+// TestEditModeThemeIsCyan checks that the playlist edit mode paints its title,
+// dividers, cursor box, footer and status messages in the one hard-coded cyan
+// while the browse mode keeps its own colors.
+//
+// TestEditModeThemeIsCyan 检查歌单编辑模式的标题、分隔线、光标框、页脚与
+// 状态消息都用硬编码的青色，浏览模式保持原配色。
+func TestEditModeThemeIsCyan(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t, "song")
+
+	media.editMode = true
+	screen := captureMediaView(t, media)
+	if n := strings.Count(screen, editThemeColor); n < 3 {
+		t.Fatalf("the edit mode draws %d cyan parts, want at least 3", n)
+	}
+	media.editMode = false
+	screen = captureMediaView(t, media)
+	if strings.Contains(screen, editThemeColor) {
+		t.Fatal("the browse mode wears the edit mode theme")
+	}
+}
+
+// TestEditModeDividersStayPut checks that entering the playlist edit mode
+// keeps the browse layout at every depth and terminal width: the same columns
+// at the same positions, so the dividers never move and only the theme color
+// changes.
+//
+// TestEditModeDividersStayPut 检查进入歌单编辑模式在各深度与各终端宽度下
+// 保持浏览布局：同样的列在同样的位置，分隔线不动，只换主题色。
+func TestEditModeDividersStayPut(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.levels = append(media.levels,
+		mediaLevel{title: "playlists"},
+		mediaLevel{title: "songs", playlistID: 5},
+	)
+
+	levels := append([]mediaLevel(nil), media.levels...)
+	for depth := 1; depth <= 3; depth++ {
+		media.levels = append([]mediaLevel(nil), levels[:depth]...)
+		for _, w := range []int{80, 120} {
+			media.editMode = false
+			browse, _ := media.planColumns(w)
+			media.editMode = true
+			edit, _ := media.planColumns(w)
+			if len(browse) != len(edit) {
+				t.Fatalf("depth %d width %d: edit renders %d columns, browse renders %d",
+					depth, w, len(edit), len(browse))
+			}
+			for i := range browse {
+				if browse[i].x != edit[i].x || browse[i].width != edit[i].width {
+					t.Fatalf("depth %d width %d: column %d moved from x=%d width=%d to x=%d width=%d",
+						depth, w, i, browse[i].x, browse[i].width, edit[i].x, edit[i].width)
+				}
+			}
+		}
+	}
+}
+
+// TestEditBackAtTopCancelsEdit checks that the left key cancels the playlist
+// edit mode at the outermost level instead of reporting a dead end.
+//
+// TestEditBackAtTopCancelsEdit 检查左键在最外层取消歌单编辑模式，
+// 而不是提示已到头。
+func TestEditBackAtTopCancelsEdit(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.editMode = true
+	media.editSel = make(map[string]bool)
+
+	media.editBack()
+	if media.editMode {
+		t.Fatal("the edit mode stayed open at the top level")
 	}
 }

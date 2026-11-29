@@ -41,10 +41,12 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - `/` searches: on the root level it opens the online search screen; on every other level it filters that level in place and only the matching rows stay visible
 - The filter box sits on the last row and matches while you type. `left` and `right` move the caret inside the input. `enter` and `esc` both close it and keep the filter; the next `esc` clears the filter
 - The online search screen takes a query on `enter`. The left column lists the five scopes: songs, artists, albums, playlists and lyrics. The right column follows the cursor with that scope's results, with no row limit
-- On the online search screen `/` and `f` no longer start a new query once results are shown. The back keys only step out of a result category and stop at the scope column. `esc` walks out to the tree, and `tab` leaves the screen but never enters it
+- Results appear group by group as they land and each group first takes one page, fetching the next when the cursor nears the end. The same query reuses the results at once
+- On the online search screen `/` and `f` reopen the input with the current query. The back keys only step out of a result category and stop at the scope column
 - On the online search screen `ctrl+e`, `shift+e`, `alt+x` or `ctrl+y` opens the media library tree. The tree sits to the right of the results and the picker selects the result under the cursor
-- `enter` lands the selection on the level under the cursor. A playlist level takes it in, a local directory downloads it, and a playlist or an album opens a folder of its own name there
-- `esc` closes the tree and puts the cursor back on the search result
+- `enter` lands the selection on the target under the cursor. A playlist row or level takes it in and a local directory row or level downloads it, while a playlist or an album opens a folder of its own name there
+- `esc` closes the tree and puts the cursor back on the search result. The left key on the picker root closes it too
+- `ctrl+c` force closes the search page and `tab` closes it before it switches away, leaving no search state behind
 - The first program start after a boot caches every daily recommend cover
 - Cover downloads run by priority: the playing song first, upcoming songs next and the daily batch last
 - A lyric panel on the player page, toggled with `Y` and remembered across runs. Synced lines follow the playback position. The current line keeps its translation first and the surrounding lines fill the rest by importance. Rows follow a fixed brightness ladder scaled from the cover color: the current original, its translation at 75 percent, the context originals at 40 percent and the context translations at 30 percent, so the pair of the current line highlights together and the tiers stay apart on every terminal. Translations can be hidden with `T`, appear in the Chinese interface only, and lyrics are cached under the index directory

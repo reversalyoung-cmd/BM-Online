@@ -18,14 +18,14 @@ func TestDownloadQueueRunsSequentially(t *testing.T) {
 	d := newMediaDownloader(app, app.ncmClient)
 	var mu sync.Mutex
 	var folders []string
-	d.fetch = func(task downloadTask) (string, error) {
+	d.fetch = func(task downloadTask) (string, bool, error) {
 		mu.Lock()
 		folders = append(folders, task.folder)
 		mu.Unlock()
-		return "x.mp3", nil
+		return "x.mp3", false, nil
 	}
 	done := make(chan int, 1)
-	d.onDone = func(n, failed int) { done <- n }
+	d.onDone = func(n, failed, nocover int) { done <- n }
 	d.start([]downloadTask{
 		{track: idxTrack{id: 1}, folder: "a"},
 		{track: idxTrack{id: 2}, folder: "b"},
@@ -52,14 +52,14 @@ func TestEditDownloadRowsFolders(t *testing.T) {
 	d.onItem = nil
 	var mu sync.Mutex
 	var folders []string
-	d.fetch = func(task downloadTask) (string, error) {
+	d.fetch = func(task downloadTask) (string, bool, error) {
 		mu.Lock()
 		folders = append(folders, task.folder)
 		mu.Unlock()
-		return "x.mp3", nil
+		return "x.mp3", false, nil
 	}
 	done := make(chan int, 1)
-	d.onDone = func(n, failed int) { done <- n }
+	d.onDone = func(n, failed, nocover int) { done <- n }
 	media.index.storeTracks(5, "我的歌单", []ncm.SongItem{{ID: 1, Name: "s", Artists: "a"}})
 
 	songs := []mediaEntry{{name: "s", kind: mediaEntrySong, trackID: 2, track: idxTrack{id: 2}}}
@@ -80,5 +80,27 @@ func TestEditDownloadRowsFolders(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing download folders: %v", folders)
+	}
+}
+
+// TestResolveCoverUsesLocalCache checks that the cover of a download prefers
+// the local cover cache the interface already filled, so the same cover is
+// never fetched twice.
+//
+// TestResolveCoverUsesLocalCache 检查下载取封面优先用界面已填的本地缓存，
+// 同一张封面不重复抓取。
+func TestResolveCoverUsesLocalCache(t *testing.T) {
+	old := ncm.CoverLookup
+	ncm.CoverLookup = func(id int64) []byte {
+		if id == 7 {
+			return []byte("cached")
+		}
+		return nil
+	}
+	t.Cleanup(func() { ncm.CoverLookup = old })
+
+	cover, ok := ncm.ResolveCover(ncm.NewClient(), ncm.SongItem{ID: 7})
+	if !ok || string(cover) != "cached" {
+		t.Fatalf("the cached cover %q %v did not answer", cover, ok)
 	}
 }

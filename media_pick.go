@@ -115,10 +115,36 @@ func (o *Media) handlePickKey(key rune) {
 	case IsKey(key, GlobalConfig.Keymap.Media.NavEnterDir):
 		o.enterLayer()
 	case IsKey(key, GlobalConfig.Keymap.Media.NavExitDir):
-		o.popLevel()
+		o.pickBack()
 	case IsKey(key, GlobalConfig.Keymap.Media.PlaySong):
 		o.pickCommit()
 	}
+	o.redraw()
+}
+
+// pickBack steps one level outward inside the tree picker. At the root level
+// it closes the picker and puts the cursor back on the search results; only
+// the search key reopens the search bar.
+//
+// pickBack 在树选择器内向外退回一层。根层处关闭选择器，光标回到搜索结果；
+// 只有搜索键才重新打开搜索栏。
+func (o *Media) pickBack() {
+	if len(o.levels) > o.pickBaseLevels+1 {
+		o.popLevel()
+		return
+	}
+	o.exitPickMode()
+}
+
+// pickFinish closes the tree picker and reports what the commit did. The
+// feedback outlives the mode that produced it, so the search screen shows it
+// after the picker is gone.
+//
+// pickFinish 关闭树选择器并报告提交做了什么。反馈比产生它的模式活得久，
+// 选择器消失后搜索屏仍显示它。
+func (o *Media) pickFinish(feedback string) {
+	o.exitPickMode()
+	o.setStatus(feedback)
 	o.redraw()
 }
 
@@ -130,8 +156,18 @@ func (o *Media) handlePickKey(key rune) {
 // pickCommit 把选中的搜索结果落到光标所在的层：歌单层把它加入该歌单，
 // 本地目录把它下载到那里。歌单或专辑下载在该目录下建一个同名文件夹，
 // 歌曲直接落在该目录。
+// pickCommit lands the selected search result on the target under the cursor:
+// a playlist row or a playlist level takes the result into that playlist, a
+// local directory row or a local level takes it down to that directory. The
+// commit works on the folder row directly, so the target never needs an extra
+// level before it is confirmed.
+//
+// pickCommit 把选中的搜索结果落到光标处的目标上：歌单行或歌单层把结果加进
+// 该歌单，本地目录行或目录层把结果下到该目录。直接落在文件夹行上即可提交，
+// 不需要先进一层再确认。
 func (o *Media) pickCommit() {
 	level := o.currentLevel()
+	entry, hasEntry := entryAtCursor(level)
 	switch {
 	case isDailyRadarID(level.playlistID):
 		o.setStatus(uiText("Not available for Daily Recommendations and Personal Radar", "每日推荐与私人雷达不支持该操作"))
@@ -140,7 +176,15 @@ func (o *Media) pickCommit() {
 	case level.dirPath != "":
 		o.pickDownload(level.dirPath)
 	case level.playlistID != 0:
-		o.pickAddToPlaylist(level)
+		o.pickAddToPlaylist(level.playlistID)
+	case hasEntry && isDailyRadarID(entry.trackID):
+		o.setStatus(uiText("Not available for Daily Recommendations and Personal Radar", "每日推荐与私人雷达不支持该操作"))
+	case hasEntry && entry.kind == mediaEntryPlaylist && entry.readonly:
+		o.setStatus(editReadonlyText())
+	case hasEntry && (entry.kind == mediaEntryLocalRoot || entry.kind == mediaEntryLocalDir):
+		o.pickDownload(entry.path)
+	case hasEntry && entry.kind == mediaEntryPlaylist:
+		o.pickAddToPlaylist(entry.trackID)
 	default:
 		o.setStatus(uiText("Land on a playlist or a local directory", "请停在歌单或本地目录上"))
 	}
@@ -157,7 +201,7 @@ func (o *Media) pickDownload(dstDir string) {
 	switch entry.kind {
 	case mediaEntrySong:
 		o.download.start([]downloadTask{{track: entry.track, folder: dstDir}})
-		o.setStatus(fmt.Sprintf(uiText("Downloading 1 song to %s", "开始下载 1 首到 %s"), dstDir))
+		o.pickFinish(fmt.Sprintf(uiText("Downloading 1 song to %s", "开始下载 1 首到 %s"), dstDir))
 	case mediaEntryPlaylist:
 		o.pickFetchPlaylist(entry, func(songs []mediaEntry) {
 			o.pickDownloadSongs(dstDir, entry.name, songs)
@@ -185,27 +229,27 @@ func (o *Media) pickDownloadSongs(dstDir, name string, songs []mediaEntry) {
 		return
 	}
 	o.download.start(queued)
-	o.setStatus(fmt.Sprintf(uiText("Downloading %d songs to %s", "开始下载 %d 首到 %s"), len(queued), folder))
+	o.pickFinish(fmt.Sprintf(uiText("Downloading %d songs to %s", "开始下载 %d 首到 %s"), len(queued), folder))
 }
 
-// pickAddToPlaylist adds the selected result to one playlist. A song result is
-// added on its own; a playlist or an album result brings all of its songs.
+// pickAddToPlaylist adds the selected result to one playlist. A song result
+// is added on its own; a playlist or an album result brings all of its songs.
 //
 // pickAddToPlaylist 把选中的结果加入一个歌单。歌曲结果单独加入；
 // 歌单或专辑结果带上它的全部歌曲。
-func (o *Media) pickAddToPlaylist(level *mediaLevel) {
+func (o *Media) pickAddToPlaylist(target int64) {
 	entry := o.pickEntry
 	name := entry.name
 	switch entry.kind {
 	case mediaEntrySong:
-		o.pickAddSongs(level.playlistID, name, []mediaEntry{entry})
+		o.pickAddSongs(target, name, []mediaEntry{entry})
 	case mediaEntryPlaylist:
 		o.pickFetchPlaylist(entry, func(songs []mediaEntry) {
-			o.pickAddSongs(level.playlistID, name, songs)
+			o.pickAddSongs(target, name, songs)
 		})
 	case mediaEntryAlbum:
 		o.pickFetchAlbum(entry, func(songs []mediaEntry) {
-			o.pickAddSongs(level.playlistID, name, songs)
+			o.pickAddSongs(target, name, songs)
 		})
 	}
 }
@@ -232,7 +276,7 @@ func (o *Media) pickAddSongs(target int64, name string, songs []mediaEntry) {
 			}
 			o.editAddSongRows(target, songs)
 			o.editRefreshPlaylist(target)
-			o.setStatus(fmt.Sprintf(uiText("Added %d songs from %s", "已加入 %d 首，来自 %s"), len(ids), name))
+			o.pickFinish(fmt.Sprintf(uiText("Added %d songs from %s", "已加入 %d 首，来自 %s"), len(ids), name))
 		})
 	}()
 }

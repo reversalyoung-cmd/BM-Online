@@ -12,7 +12,6 @@ import (
 
 	"bm-online/search"
 
-	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
 )
 
@@ -391,7 +390,7 @@ func (p *PlayList) View() {
 	}
 
 	title := uiText("PlayList", "播放列表")
-	titleX := (w - runewidth.StringWidth(title)) / 2
+	titleX := (w - cellWidth(title)) / 2
 	fmt.Fprintf(&buf, "\x1b[1;1H\x1b[K\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 	buf.WriteString("\x1b[2;1H\x1b[K")
 
@@ -407,16 +406,14 @@ func (p *PlayList) View() {
 	if p.nameDisplayTimer > 0 {
 		footer = uiText("Name: ", "名称: ") + nameDisplayModeName(p.nameDisplayMode)
 	}
-	if len(footer) > w {
-		footer = "..." + footer[len(footer)-w+3:]
-	}
-	footerX := max((w-runewidth.StringWidth(footer))/2, 1)
+	footer = truncateToWidth(footer, w)
+	footerX := max((w-cellWidth(footer))/2, 1)
 	fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", h)
 	fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[37m%s\x1b[0m", h, footerX, footer)
 	if p.isSearching {
 		runes := []rune(p.searchQuery)
 		pos := min(p.searchInputPos, len(runes))
-		cursorX := footerX + runewidth.StringWidth(searchPrefix+string(runes[:pos]))
+		cursorX := footerX + cellWidth(searchPrefix+string(runes[:pos]))
 		if cursorX <= w {
 			fmt.Fprintf(&buf, "\x1b[%d;%dH█", h, cursorX)
 		}
@@ -431,8 +428,8 @@ func (p *PlayList) View() {
 			msg = uiText("No songs match your search", "没有匹配的歌曲")
 		}
 		msg2 := uiText("Add songs from the Media tab", "从媒体库页面添加歌曲")
-		msgX := (w - runewidth.StringWidth(msg)) / 2
-		msg2X := (w - runewidth.StringWidth(msg2)) / 2
+		msgX := (w - cellWidth(msg)) / 2
+		msg2X := (w - cellWidth(msg2)) / 2
 		centerRow := h / 2
 
 		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[90m%s\x1b[0m", centerRow-1, msgX, msg)

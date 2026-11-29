@@ -560,10 +560,19 @@ func coverImageFor(path string) (image.Image, string) {
 		coverImg = getFolderCoverImage(path)
 	}
 	if coverImg == nil {
-		coverImg = decodedDefaultCover()
+		coverImg, _ = decodedDefaultCover()
 	}
 	return coverImg, coverPath
 }
+
+// coverNormSize is the edge length every cover is normalized to before it
+// scales to a layout, the same 960 the original BM uses. A tiny cover and a
+// huge one then fill the frame alike, so the cover size never jumps between
+// songs.
+//
+// coverNormSize 是封面缩放到布局前统一归一化的边长，与原版 BM 相同取 960。
+// 小图与大图一样占满画框，封面大小不在歌曲之间跳变。
+const coverNormSize = 960
 
 // coverPrepare is the result of preparing one song's cover off the UI thread.
 //
@@ -571,6 +580,7 @@ func coverImageFor(path string) (image.Image, string) {
 type coverPrepare struct {
 	path      string
 	img       image.Image
+	norm      image.Image
 	file      string
 	colorR    int
 	colorG    int
@@ -581,15 +591,16 @@ type coverPrepare struct {
 var (
 	defaultCoverOnce sync.Once
 	defaultCoverImg  image.Image
+	defaultCoverNorm image.Image
 )
 
-// decodedDefaultCover returns the configured default cover, decoded once for
-// the whole process, so the fallback of every song costs no decode on the UI
-// thread.
+// decodedDefaultCover returns the configured default cover together with its
+// normalized version, decoded once for the whole process, so the fallback of
+// every song costs no decode on the UI thread.
 //
-// decodedDefaultCover 返回配置的默认封面，整个进程只解码一次，
+// decodedDefaultCover 返回配置的默认封面及其归一化版本，整个进程只解码一次，
 // 每首歌的兜底图不再占用 UI 线程解码。
-func decodedDefaultCover() image.Image {
+func decodedDefaultCover() (image.Image, image.Image) {
 	defaultCoverOnce.Do(func() {
 		path := getDefaultCoverPath()
 		if path == "" {
@@ -600,8 +611,9 @@ func decodedDefaultCover() image.Image {
 			return
 		}
 		defaultCoverImg = img
+		defaultCoverNorm = resize.Resize(coverNormSize, coverNormSize, img, resize.Lanczos3)
 	})
-	return defaultCoverImg
+	return defaultCoverImg, defaultCoverNorm
 }
 
 // prepareCover decodes the cover of one song and analyzes its color. It runs
@@ -622,6 +634,7 @@ func prepareCover(path string) coverPrepare {
 	}
 	result.colorR, result.colorG, result.colorB = r, g, b
 	result.fromCover = fromCover
+	result.norm = resize.Resize(coverNormSize, coverNormSize, result.img, resize.Lanczos3)
 	return result
 }
 
@@ -651,6 +664,7 @@ func (p *PlayerPage) startCoverPrepare() {
 			}
 			p.coverCachePath = path
 			p.coverCacheImg = result.img
+			p.coverCacheNorm = result.norm
 			p.coverCacheFile = result.file
 			p.coverCacheR, p.coverCacheG, p.coverCacheB = result.colorR, result.colorG, result.colorB
 			p.coverCacheFromCover = result.fromCover
@@ -672,7 +686,8 @@ func (p *PlayerPage) fallbackCoverData() (image.Image, int, int, int, bool) {
 	if GlobalConfig == nil {
 		return nil, 255, 255, 255, false
 	}
-	return decodedDefaultCover(),
+	_, norm := decodedDefaultCover()
+	return norm,
 		GlobalConfig.App.DefaultColorR,
 		GlobalConfig.App.DefaultColorG,
 		GlobalConfig.App.DefaultColorB,
@@ -689,7 +704,7 @@ func (p *PlayerPage) fallbackCoverData() (image.Image, int, int, int, bool) {
 // 重绘不再重新解码。
 func (p *PlayerPage) getCoverData() (image.Image, int, int, int, bool) {
 	if p.coverCacheValid && p.coverCachePath == p.flacPath {
-		return p.coverCacheImg, p.coverCacheR, p.coverCacheG, p.coverCacheB, p.coverCacheFromCover
+		return p.coverCacheNorm, p.coverCacheR, p.coverCacheG, p.coverCacheB, p.coverCacheFromCover
 	}
 	p.startCoverPrepare()
 	return p.fallbackCoverData()

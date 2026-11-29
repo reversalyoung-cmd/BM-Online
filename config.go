@@ -126,6 +126,8 @@ type AppConfig struct {
 	ShuffleHistoryWindow       int    `toml:"shuffle_history_window"`
 	MaxSearchDirs              int    `toml:"max_search_dirs"`
 	MinColumnWidth             int    `toml:"min_column_width"`
+	RootColumnWidth            int    `toml:"root_column_width"`
+	NavColumnWidth             int    `toml:"nav_column_width"`
 	ProgressBarWidth           int    `toml:"progress_bar_width"`
 	LibraryRefreshMs           int    `toml:"library_refresh_ms"`
 	LibraryRefreshBgMs         int    `toml:"library_refresh_bg_ms"`
@@ -356,6 +358,12 @@ func LoadConfig() error {
 	}
 	if GlobalConfig.App.MinColumnWidth < 3 {
 		GlobalConfig.App.MinColumnWidth = 15
+	}
+	if GlobalConfig.App.RootColumnWidth < 3 {
+		GlobalConfig.App.RootColumnWidth = 20
+	}
+	if GlobalConfig.App.NavColumnWidth < 3 {
+		GlobalConfig.App.NavColumnWidth = 36
 	}
 	if GlobalConfig.App.ProgressBarWidth < 20 || GlobalConfig.App.ProgressBarWidth > 300 {
 		GlobalConfig.App.ProgressBarWidth = 70
@@ -630,9 +638,37 @@ const keymapEditSection = `
 // 两个下线页面的选项改为合并后的名字。旧取值全部沿用。它同时把
 // [icons.default] 里已换掉的媒体库图标默认值改写为当前字符。
 // 与旧默认值不同的图标取值保持不变。
+// configPredatesPageMerge reports whether the configuration still carries the
+// keys and sections of the four-page layout. The page number migration must
+// run only for such files: a current configuration reuses the same numbers
+// with new meanings, so rewriting it would corrupt default_page.
+//
+// configPredatesPageMerge 检查配置是否还带四页布局的键与节。页面编号迁移
+// 只对这类文件运行：现行配置的编号含义已变，改写会破坏 default_page。
+func configPredatesPageMerge(lines []string) bool {
+	for _, header := range []string{"[keymap.online]", "[keymap.library]", "[keymap.library.SearchMode]"} {
+		if s, _ := sectionRange(lines, header); s >= 0 {
+			return true
+		}
+	}
+	for _, marker := range [][2]string{
+		{"[keymap.global]", "SwitchToOnline"},
+		{"[keymap.global]", "SwitchToLibrary"},
+		{"[app]", "confirm_quit_online"},
+		{"[app]", "confirm_quit_library"},
+		{"[app]", "default_name_display_library"},
+	} {
+		if sectionHasLineKey(lines, marker[0], marker[1]) {
+			return true
+		}
+	}
+	return false
+}
+
 func migrateConfigContent(content string) (string, bool) {
 	lines := strings.Split(content, "\n")
 	updated := false
+	oldPages := configPredatesPageMerge(lines)
 
 	playSong := `    PlaySong = ["enter"]`
 	if s, e := sectionRange(lines, "[keymap.online]"); s >= 0 {
@@ -725,7 +761,7 @@ func migrateConfigContent(content string) (string, bool) {
 		}
 	}
 
-	if s, e := sectionRange(lines, "[app]"); s >= 0 {
+	if s, e := sectionRange(lines, "[app]"); oldPages && s >= 0 {
 		for i := s; i < e; i++ {
 			k, v, ok := splitKeyValue(lines[i])
 			if !ok || k != "default_page" {
@@ -859,7 +895,7 @@ func updateConfigFile(configPath string) error {
 		updated = true
 	}
 
-	for _, deprecated := range []string{"confirm_quit", "default_layout_narrow", "default_layout_wide", "remember_library_path", "playlist_history", "autostart_last_played", "SwitchToOnline", "SwitchToLibrary", "confirm_quit_online", "confirm_quit_library", "default_name_display_library", "cache_size"} {
+	for _, deprecated := range []string{"confirm_quit", "default_layout_narrow", "default_layout_wide", "remember_library_path", "playlist_history", "autostart_last_played", "SwitchToOnline", "SwitchToLibrary", "confirm_quit_online", "confirm_quit_library", "default_name_display_library", "cache_size", "column_ratio"} {
 		var stripped bool
 		content, stripped = stripDeprecatedKey(content, deprecated)
 		if stripped {
@@ -935,7 +971,9 @@ func updateConfigFile(configPath string) error {
 		{"[app]", "icons", "icons = \"auto\"", "# Icon set - which icon set to use for the player UI and the media tree.\n# Set to \"auto\" to auto-detect based on $TERM and $TERM_PROGRAM.\n# Set to a named set like \"default\" or \"nerd_font\" to use that specific set.\n# Named icon sets are defined in [icons.<name>] sections below.\n#\n# 图标集 - 播放器UI与媒体库树使用哪套图标。\n# 设置为 \"auto\" 时根据 $TERM 和 $TERM_PROGRAM 自动检测。\n# 设置为 \"default\" 或 \"nerd_font\" 等命名集合直接使用对应图标集。\n# 命名图标集定义在下方 [icons.<name>] 节中。"},
 		{"[app]", "shuffle_history_window", "shuffle_history_window = -1", "# Shuffle history window - when in random play mode, exclude the last N unique songs from play history\n# from the random selection to avoid frequent repeats.\n# 0 = disabled (pure random).\n# -1 or value >= playlist length = never repeat until all songs in the playlist have been played.\n# Positive value = exclude the last N unique songs from history.\n#\n# 随机播放历史窗口 - 在随机播放模式下，从播放历史的最近 N 首不重复歌曲中排除，\n# 避免频繁重复。设为 0 禁用此功能（纯随机）。负值或大于等于歌单长度的值表示歌单内\n# 所有歌曲都听过一遍之前不重复。"},
 		{"[app]", "max_search_dirs", "max_search_dirs = 15", "# Maximum number of directory results to show in search - limits the visible directory entries\n# in search results on the Media page. The rest of the directories are still accessible via scrolling.\n# Files below the separator are not limited.\n#\n# 搜索结果中最多显示的目录数量 - 限制媒体库搜索结果中可见的目录条目。\n# 其余目录仍可通过滚动访问。分割线下的文件不受此限制。"},
-		{"[app]", "min_column_width", "min_column_width = 15", "# Minimum column width in the Library multi-column view - a column narrower than this\n# would cut too many file names short, so the view falls back to fewer columns instead.\n#\n# 媒体库多列视图的单列最小宽度 - 列宽低于该值时会截断过多文件名，\n# 此时改为显示更少的列。"},
+		{"[app]", "min_column_width", "min_column_width = 15", "# Minimum width of the preview column - the preview only shows when its share of the row reaches this width.\n#\n# 预览列的最小宽度 - 预览列分到的宽度达到该值才显示。"},
+		{"[app]", "root_column_width", "root_column_width = 20", "# Width of the tree root column - the first column of the Media tree keeps this width everywhere.\n#\n# 媒体库树根列宽度 - 媒体库树第一列在任何场景下都保持该宽度。"},
+		{"[app]", "nav_column_width", "nav_column_width = 36", "# Width of the other navigation columns - every category column and every song list under a playlist\n# shares this one width, so nothing resizes while switching.\n#\n# 其余导航列宽度 - 每个分类列与每个歌单下的歌曲列共用该宽度，切换时不会变形。"},
 		{"[app]", "layout_debounce_ms", "layout_debounce_ms = 200", "# Layout switching debounce time (milliseconds) - prevents rapid layout switching.\n#\n# 布局切换防抖时间（毫秒）- 防止快速连续切换布局。"},
 		{"[app]", "default_layout", "default_layout = 4", "# Player page layout - the layout displayed when the program starts.\n# 0 = auto, 1 = narrow style, 2 = text only, 3 = cover only, 4 = memory (use saved layout from last session).\n#\n# 播放页布局 - 程序启动时播放页显示的布局。\n# 0 = 自动, 1 = 窄屏样式, 2 = 仅文本, 3 = 仅封面, 4 = 记忆（使用上次保存的布局）。"},
 		{"[app]", "progress_bar_width", "progress_bar_width = 70", "# Progress bar width in columns - the shared width of the progress bar and the cover on the player page.\n# Shrinks on terminals too narrow for it.\n#\n# 进度条宽度（列）- 播放页进度条与封面共用的宽度。\n# 终端过窄时随终端收缩。"},

@@ -5,7 +5,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
 )
 
@@ -15,11 +14,43 @@ import (
 // mediaBorderColor 用 yazi 边框风格的灰蓝色画媒体库页面的列间分隔线。
 const mediaBorderColor = "\x1b[38;2;128;135;162m"
 
+// editThemeColor is the accent color of the playlist edit mode: the title,
+// the column dividers, the cursor box, the footer and the status messages all
+// wear this one cyan tone. It is not configurable.
+//
+// editThemeColor 是歌单编辑模式的主题色：标题、列间分隔线、光标框、
+// 页脚与状态消息都用这一种青色，不可配置。
+const editThemeColor = "\x1b[38;2;0;255;255m"
+
+// pickThemeColor is the accent color of the search picker: the same set of
+// elements as the edit mode theme wears this one orange tone. It is not
+// configurable.
+//
+// pickThemeColor 是搜索选择器的主题色：与编辑模式主题同一批界面元素
+// 换成这一种橙色，不可配置。
+const pickThemeColor = "\x1b[38;2;255;165;0m"
+
 // mediaListTop is the first screen row of the media tree: the title takes row
 // one and the footer takes the last row.
 //
 // mediaListTop 是媒体库树的第一个屏幕行：标题占第 1 行，页脚占最后一行。
 const mediaListTop = 2
+
+// themeColor returns the accent color the current mode paints its chrome in:
+// cyan for the playlist edit mode and orange for the search picker. The plain
+// browsing has no accent and the colors stay untouched.
+//
+// themeColor 返回当前模式的界面主题色：歌单编辑模式用青色，搜索选择器用
+// 橙色。普通浏览没有主题色，配色保持原样。
+func (o *Media) themeColor() string {
+	if o.editMode {
+		return editThemeColor
+	}
+	if o.pickMode {
+		return pickThemeColor
+	}
+	return ""
+}
 
 // pathTitle joins the titles of the open levels into the header path.
 //
@@ -106,7 +137,7 @@ func (o *Media) View() {
 			fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", row)
 		}
 		msg := truncateToWidthFromStart(uiText("Terminal too small", "终端过小"), max(w-1, 1))
-		x := max((w-runewidth.StringWidth(msg))/2, 0) + 1
+		x := max((w-cellWidth(msg))/2, 0) + 1
 		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[90m%s\x1b[0m", max(h/2, 1), x, msg)
 		fmt.Print(buf.String())
 		return
@@ -117,8 +148,14 @@ func (o *Media) View() {
 		title = uiText("Search", "搜索")
 	}
 	title = truncateToWidth(title, w)
-	titleX := max((w-runewidth.StringWidth(title))/2, 0) + 1
-	fmt.Fprintf(&buf, "\x1b[1;1H\x1b[K\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
+	titleX := max((w-cellWidth(title))/2, 0) + 1
+	titleStyle := "\x1b[1m"
+	footerColor := "\x1b[37m"
+	if accent := o.themeColor(); accent != "" {
+		titleStyle = accent + "\x1b[1m"
+		footerColor = accent
+	}
+	fmt.Fprintf(&buf, "\x1b[1;1H\x1b[K\x1b[1;%dH%s%s\x1b[0m", titleX, titleStyle, title)
 
 	listHeight := h - mediaListTop
 	if len(o.levels) > 0 {
@@ -153,7 +190,7 @@ func (o *Media) View() {
 	}
 	footerWidth := w
 	if progress != "" {
-		footerWidth = max(w-runewidth.StringWidth(progress)-2, 1)
+		footerWidth = max(w-cellWidth(progress)-2, 1)
 	}
 	footer := truncateToWidth(o.footerText(set), footerWidth)
 	searchPrefix := uiText("Search: ", "搜索: ")
@@ -162,20 +199,20 @@ func (o *Media) View() {
 	}
 	if o.searchMode != searchNone && o.status != "" {
 		status := truncateToWidthFromStart(o.status, w-2)
-		x := max((w-runewidth.StringWidth(status))/2, 0) + 1
-		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[37m%s\x1b[0m", h-1, x, status)
+		x := max((w-cellWidth(status))/2, 0) + 1
+		fmt.Fprintf(&buf, "\x1b[%d;%dH%s%s\x1b[0m", h-1, x, footerColor, status)
 	}
-	footerX := max((w-runewidth.StringWidth(footer))/2, 1)
-	fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K\x1b[%d;%dH\x1b[37m%s\x1b[0m", h, h, footerX, footer)
+	footerX := max((w-cellWidth(footer))/2, 1)
+	fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K\x1b[%d;%dH%s%s\x1b[0m", h, h, footerX, footerColor, footer)
 	if progress != "" {
 		progress = truncateToWidth(progress, max(w-1, 1))
-		progressX := max(w-runewidth.StringWidth(progress), 0) + 1
+		progressX := max(w-cellWidth(progress), 0) + 1
 		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[90m%s\x1b[0m", h, progressX, progress)
 	}
 	if o.searchMode != searchNone {
 		runes := []rune(o.searchQuery)
 		pos := min(o.searchInputPos, len(runes))
-		cursorX := footerX + runewidth.StringWidth(searchPrefix+string(runes[:pos]))
+		cursorX := footerX + cellWidth(searchPrefix+string(runes[:pos]))
 		if cursorX <= w {
 			fmt.Fprintf(&buf, "\x1b[%d;%dH█", h, cursorX)
 		}
@@ -192,12 +229,12 @@ func (o *Media) renderQR(w, h int) string {
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", row)
 	}
 	msg := truncateToWidth(o.qrMessage, w)
-	msgX := max((w-runewidth.StringWidth(msg))/2, 0) + 1
+	msgX := max((w-cellWidth(msg))/2, 0) + 1
 	fmt.Fprintf(&buf, "\x1b[3;%dH\x1b[1m%s\x1b[0m", msgX, msg)
 
 	if len(o.qrCells) == 0 {
 		hint := truncateToWidth(uiText("Please wait...", "请稍候..."), w)
-		hintX := max((w-runewidth.StringWidth(hint))/2, 0) + 1
+		hintX := max((w-cellWidth(hint))/2, 0) + 1
 		fmt.Fprintf(&buf, "\x1b[%d;%dH%s", max(h/2, 1), hintX, hint)
 		return buf.String()
 	}
@@ -236,7 +273,7 @@ func (o *Media) renderQR(w, h int) string {
 		fmt.Fprintf(&buf, "\x1b[%d;%dH%s", row, x, text)
 	}
 	hint := truncateToWidth(uiText("esc to go back", "esc 返回"), w)
-	hintX := max((w-runewidth.StringWidth(hint))/2, 0) + 1
+	hintX := max((w-cellWidth(hint))/2, 0) + 1
 	fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[37m%s\x1b[0m", h, hintX, hint)
 	return buf.String()
 }

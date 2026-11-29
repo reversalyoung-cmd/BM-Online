@@ -6,8 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"github.com/mattn/go-runewidth"
+	"time"
 )
 
 // LibraryEntry holds enriched information about a file or directory in the library.
@@ -15,41 +14,45 @@ import (
 // LibraryEntry 保存媒体库中文件或目录的丰富信息。
 type LibraryEntry struct {
 	entry os.DirEntry
-	info  os.FileInfo
 	isDir bool // True if it's a directory or a symlink to a directory. / 如果是目录或指向目录的符号链接，则为true。
+	mtime time.Time
 }
 
 // readLibraryEntries lists the browsable entries of a directory with
-// directories first, matching what the browser shows.
+// directories first, matching what the browser shows. The identity of an
+// entry comes from the directory listing; one stat per file runs only when
+// needMtime is set, so the default name sort never pays for modification
+// times.
 //
 // readLibraryEntries 列出目录中可浏览的条目，目录在前，与浏览视图一致。
-func readLibraryEntries(path string) []LibraryEntry {
+// 条目身份来自目录清单；每文件一次 stat 只在 needMtime 时执行，
+// 默认的名称排序不为修改时间付出代价。
+func readLibraryEntries(path string, needMtime bool) []LibraryEntry {
 	entries := make([]LibraryEntry, 0)
 	files, err := os.ReadDir(path)
 	if err != nil {
 		return entries
 	}
 	for _, file := range files {
-		info, err := file.Info()
-		if err != nil {
-			continue
-		}
-
-		isDir := info.IsDir()
-		isLink := info.Mode()&os.ModeSymlink != 0
-		isValidAudio := isAudioFile(info.Name())
-
+		isDir := file.IsDir()
+		isLink := file.Type()&os.ModeSymlink != 0
+		name := file.Name()
+		var mtime time.Time
 		if isLink {
-			targetInfo, statErr := os.Stat(filepath.Join(path, file.Name()))
+			targetInfo, statErr := os.Stat(filepath.Join(path, name))
 			if statErr != nil {
 				continue
 			}
 			isDir = targetInfo.IsDir()
-			isValidAudio = isAudioFile(targetInfo.Name())
+			name = targetInfo.Name()
+			mtime = targetInfo.ModTime()
+		} else if needMtime && !isDir {
+			if info, err := file.Info(); err == nil {
+				mtime = info.ModTime()
+			}
 		}
-
-		if isDir || isValidAudio {
-			entries = append(entries, LibraryEntry{entry: file, info: info, isDir: isDir})
+		if isDir || isAudioFile(name) {
+			entries = append(entries, LibraryEntry{entry: file, isDir: isDir, mtime: mtime})
 		}
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
@@ -93,7 +96,7 @@ func (o *Media) collectSongsSorted(dir string) []string {
 		}
 		onPath[real] = true
 		defer delete(onPath, real)
-		for _, entry := range o.sortLevel(localEntries(dirPath)) {
+		for _, entry := range o.sortLevel(localEntries(dirPath, o.sortMode != 0)) {
 			entryPath := filepath.Join(dirPath, entry.name)
 			if entry.kind == mediaEntryLocalDir {
 				walk(entryPath)
@@ -152,11 +155,11 @@ func truncateToWidth(text string, w int) string {
 	if w <= 3 {
 		return ""
 	}
-	if runewidth.StringWidth(text) <= w {
+	if cellWidth(text) <= w {
 		return text
 	}
 	runes := []rune(text)
-	for len(runes) > 0 && runewidth.StringWidth("..."+string(runes)) > w {
+	for len(runes) > 0 && cellWidth("..."+string(runes)) > w {
 		runes = runes[1:]
 	}
 	return "..." + string(runes)
@@ -170,11 +173,11 @@ func truncateToWidthFromStart(text string, w int) string {
 	if w <= 3 {
 		return ""
 	}
-	if runewidth.StringWidth(text) <= w {
+	if cellWidth(text) <= w {
 		return text
 	}
 	runes := []rune(text)
-	for len(runes) > 0 && runewidth.StringWidth(string(runes)+"...") > w {
+	for len(runes) > 0 && cellWidth(string(runes)+"...") > w {
 		runes = runes[:len(runes)-1]
 	}
 	return string(runes) + "..."

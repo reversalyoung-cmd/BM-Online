@@ -36,7 +36,7 @@ func TestNameDisplayRowSplitsOnlyAlignedModes(t *testing.T) {
 		t.Fatalf("align mode split into %q and %q, aligned %v", first, second, aligned)
 	}
 	first, second, aligned = nameDisplayRow("A - B.mp3", nameDisplayTitleFirstAlign)
-	if !aligned || first != "B" || second != "A" {
+	if !aligned || first != "B.mp3" || second != "A" {
 		t.Fatalf("title first mode split into %q and %q, aligned %v", first, second, aligned)
 	}
 	first, second, aligned = nameDisplayRow("A - B.mp3", nameDisplayNoExt)
@@ -58,6 +58,40 @@ func TestDrawAlignedColumnCellPlacesSeparatorAtFixedColumn(t *testing.T) {
 	out := drawAlignedColumnCell(1, 30, 1, row, "\x1b[0m", false, widths)
 	if !containsAtColumn(out, 1, 1+sepCol) {
 		t.Fatalf("separator is not at column %d: %q", 1+sepCol, out)
+	}
+}
+
+// TestNameDisplayRowKeepsDotsInsideTitle checks that a dot inside a title
+// creates no extension, so the split stays at the " - " separator and no
+// part of the name is dropped.
+//
+// TestNameDisplayRowKeepsDotsInsideTitle 检查标题内部的点不产生后缀，
+// 拆分停在 " - " 分隔符，名称不丢任何部分。
+func TestNameDisplayRowKeepsDotsInsideTitle(t *testing.T) {
+	first, second, aligned := nameDisplayRow("Kirara Magic,MYLK - Moon (feat. Kirara Magic,MYLK)", nameDisplayTitleFirstAlign)
+	if !aligned || first != "Moon (feat. Kirara Magic,MYLK)" || second != "Kirara Magic,MYLK" {
+		t.Fatalf("dotted title split into %q and %q, aligned %v", first, second, aligned)
+	}
+	first, second, aligned = nameDisplayRow("Islet.倚水 - 星になる (feat. Islet.倚水)", nameDisplayTitleFirstAlign)
+	if !aligned || first != "星になる (feat. Islet.倚水)" || second != "Islet.倚水" {
+		t.Fatalf("dotted title split into %q and %q, aligned %v", first, second, aligned)
+	}
+}
+
+// TestNameExtRecognizesOnlyShortSuffixes checks that only a dot followed by
+// one to five ASCII letters or digits counts as a file extension.
+//
+// TestNameExtRecognizesOnlyShortSuffixes 检查只有点加 1 至 5 位 ASCII
+// 字母数字才算文件后缀。
+func TestNameExtRecognizesOnlyShortSuffixes(t *testing.T) {
+	if got := nameExt("song.flac"); got != ".flac" {
+		t.Fatalf("suffix %q, want .flac", got)
+	}
+	if got := nameExt("Moon (feat. Kirara Magic,MYLK)"); got != "" {
+		t.Fatalf("suffix %q, want empty", got)
+	}
+	if got := nameExt("song."); got != "" {
+		t.Fatalf("trailing dot suffix %q, want empty", got)
 	}
 }
 

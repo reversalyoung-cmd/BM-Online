@@ -4,17 +4,18 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"image/png"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode"
-
-	"github.com/mattn/go-runewidth"
 
 	"bm-online/ncm"
 )
@@ -54,10 +55,11 @@ func captureMediaView(t *testing.T, media *Media) string {
 	return string(out)
 }
 
-// TestMediaEmptyLevelKeepsDividers checks that an empty level still draws its
-// divider so the empty screen keeps the same structure as a filled one.
+// TestMediaEmptyLevelKeepsDividers checks that an empty level still draws the
+// divider between the columns so the empty screen keeps the same structure as
+// a filled one.
 //
-// TestMediaEmptyLevelKeepsDividers 检查空层仍画出分隔线，
+// TestMediaEmptyLevelKeepsDividers 检查空层仍画出列间分隔线，
 // 空屏与有内容的屏保持同一结构。
 func TestMediaEmptyLevelKeepsDividers(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -68,8 +70,10 @@ func TestMediaEmptyLevelKeepsDividers(t *testing.T) {
 	app.pages = []Page{media}
 	app.currentPageIndex = 0
 	root := mediaLevel{pinAccount: true}
-	root.setLevelEntries(nil)
-	media.levels = []mediaLevel{root}
+	root.setLevelEntries([]mediaEntry{{name: "folder", kind: mediaEntryFolder}})
+	child := mediaLevel{title: "child"}
+	child.setLevelEntries(nil)
+	media.levels = []mediaLevel{root, child}
 
 	screen := captureMediaView(t, media)
 	if !strings.Contains(screen, "│") {
@@ -178,7 +182,7 @@ func TestAccountDisplayName(t *testing.T) {
 	defer func() { GlobalConfig = old }()
 
 	name := accountDisplayName(strings.Repeat("n", 40))
-	if got := runewidth.StringWidth(name); got > accountNameMaxWidth {
+	if got := cellWidth(name); got > accountNameMaxWidth {
 		t.Fatalf("display width %d, want at most %d", got, accountNameMaxWidth)
 	}
 	if !strings.HasSuffix(name, "...") {
@@ -595,13 +599,35 @@ func quietStdout(t *testing.T) {
 	})
 }
 
+// drainActions runs the queued interface actions and keeps running them while
+// background scans land, so a test observes the state after the workers
+// finished instead of the loading placeholders.
+//
+// drainActions 执行排队的界面动作，并在后台扫描落地时继续执行，
+// 使测试看到 worker 完成后的状态，而不是加载占位。
+func drainActions(t *testing.T, app *App) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	idle := 0
+	for time.Now().Before(deadline) && idle < 3 {
+		select {
+		case fn := <-app.actionQueue:
+			fn()
+			idle = 0
+		default:
+			idle++
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
 // newMediaTestPage builds a media page with a root level and an empty song
 // level on top of it.
 //
 // newMediaTestPage 构建一个带根层和空歌曲层的媒体库页面。
 func newMediaTestPage(t *testing.T, songs ...string) *Media {
 	t.Helper()
-	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient(), actionQueue: make(chan func(), 32)}
 	media := NewMedia(app)
 	app.pages = []Page{media}
 	app.currentPageIndex = 0
@@ -644,6 +670,7 @@ func TestSearchFiltersSongLevelInPlace(t *testing.T) {
 	for _, r := range "alp" {
 		media.HandleKey(r)
 	}
+	drainActions(t, media.app)
 	level := media.currentLevel()
 	if len(level.entries) != 1 || level.entries[0].name != "alpha" {
 		t.Fatalf("filtered rows %v, want only alpha", level.entries)
@@ -686,6 +713,7 @@ func TestFilterInputEscapeKeepsQuery(t *testing.T) {
 	for _, r := range "bet" {
 		media.HandleKey(r)
 	}
+	drainActions(t, media.app)
 	media.HandleKey('\x1b')
 	if media.searchMode != searchNone {
 		t.Fatal("escape kept the input open")
@@ -718,6 +746,7 @@ func TestSearchFiltersLocalLevelInPlace(t *testing.T) {
 	}
 	media := newMediaTestPage(t)
 	media.pushLocalLevel(mediaEntry{name: "lib", kind: mediaEntryLocalDir, path: dir})
+	drainActions(t, media.app)
 	if got := len(media.currentLevel().entries); got != 2 {
 		t.Fatalf("local level holds %d rows, want 2", got)
 	}
@@ -726,6 +755,7 @@ func TestSearchFiltersLocalLevelInPlace(t *testing.T) {
 	for _, r := range "bet" {
 		media.HandleKey(r)
 	}
+	drainActions(t, media.app)
 	level := media.currentLevel()
 	if len(level.entries) != 1 || level.entries[0].name != "beta.mp3" {
 		t.Fatalf("filtered rows %v, want only beta.mp3", level.entries)
@@ -829,13 +859,13 @@ func newMediaSearchResultsPage(t *testing.T) *Media {
 	return media
 }
 
-// TestSearchResultsScreenKeepsSearchBoxClosed checks that the search key does
-// not reopen the search input once the screen shows results, so a search in
-// progress is never reset.
+// TestSearchResultsScreenReopensSearchBox checks that the search key is the
+// one way back into the search input once the screen shows results: it
+// reopens the input with the query kept for editing.
 //
-// TestSearchResultsScreenKeepsSearchBoxClosed 检查搜索屏有了结果之后，搜索键
-// 不再重开输入框，进行中的搜索不会被重置。
-func TestSearchResultsScreenKeepsSearchBoxClosed(t *testing.T) {
+// TestSearchResultsScreenReopensSearchBox 检查搜索屏有结果后搜索键是回到
+// 搜索输入的唯一入口：它重开输入框，查询保留可编辑。
+func TestSearchResultsScreenReopensSearchBox(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	useMediaPickKeys(t)
 	quietStdout(t)
@@ -843,11 +873,14 @@ func TestSearchResultsScreenKeepsSearchBoxClosed(t *testing.T) {
 	media := newMediaSearchResultsPage(t)
 	media.searchQuery = "q"
 	media.HandleKey('f')
-	if media.searchMode != searchNone {
-		t.Fatalf("search mode %d, want the input closed", media.searchMode)
+	if media.searchMode != searchOnline {
+		t.Fatalf("search mode %d, want the search input", media.searchMode)
 	}
 	if media.searchQuery != "q" {
 		t.Fatalf("query %q, want q kept", media.searchQuery)
+	}
+	if media.searchInputPos != 1 {
+		t.Fatalf("input position %d, want the end of the query", media.searchInputPos)
 	}
 }
 
@@ -987,10 +1020,11 @@ func TestSearchPageCycleOnlyOnMedia(t *testing.T) {
 }
 
 // TestLateSearchResultsKeepTheTree checks that results arriving after the
-// search screen closed never replace the tree levels.
+// search ended are dropped: they never touch the tree levels or the data of a
+// newer search.
 //
-// TestLateSearchResultsKeepTheTree 检查搜索屏关闭后才到达的结果
-// 不会替换树中的层。
+// TestLateSearchResultsKeepTheTree 检查搜索结束才到达的结果被丢弃：
+// 它们不碰树中的层，也不碰新搜索的数据。
 func TestLateSearchResultsKeepTheTree(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	useMediaSearchKeys(t)
@@ -998,9 +1032,17 @@ func TestLateSearchResultsKeepTheTree(t *testing.T) {
 
 	media := newMediaTestPage(t, "alpha")
 	before := len(media.levels)
-	media.pushSearchResults(&onlineSearch{query: "x", songs: []ncm.SongItem{{ID: 1, Name: "s", Artists: "a"}}})
-	if media.view != onlineViewTree {
-		t.Fatal("late results opened the search screen")
+	data := &onlineSearch{query: "x"}
+	gen := media.searchGen
+	media.clearSearchCache()
+	applied := media.mergeSearchResult(gen, data, func(d *onlineSearch) {
+		d.songs = []ncm.SongItem{{ID: 1, Name: "s", Artists: "a"}}
+	})
+	if applied {
+		t.Fatal("a late result batch landed after the search ended")
+	}
+	if len(data.songs) != 0 {
+		t.Fatal("a late result batch touched the data")
 	}
 	if len(media.levels) != before {
 		t.Fatalf("late results left %d levels, want %d", len(media.levels), before)
@@ -1454,7 +1496,7 @@ func TestSearchScopeRowBoxExtendsLeft(t *testing.T) {
 	}
 }
 
-// TestRootCursorBoxExtendsLeft 检查媒体库根目录列在内容之外加宽，
+// TestRootCursorBoxExtendsLeft 检查媒体库根目录列放得下完整名字，
 // 光标白色框从列首开始并向左盖过图标。
 func TestRootCursorBoxExtendsLeft(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -1472,8 +1514,8 @@ func TestRootCursorBoxExtendsLeft(t *testing.T) {
 	}
 	widths := nameDisplayWidths(media.nameDisplayMode, levelFileNames(media.levels[0].entries))
 	full := media.columnContentWidth(media.levels[0], widths)
-	if geoms[0].width != full+leftColumnExtraWidth {
-		t.Fatalf("root column width %d, want %d", geoms[0].width, full+leftColumnExtraWidth)
+	if geoms[0].width < full {
+		t.Fatalf("root column width %d, want at least the content width %d", geoms[0].width, full)
 	}
 	out := media.drawMediaRow(geoms[0], 0, false, true, nil, 10)
 	if !strings.Contains(out, "\x1b[7m  ") {
@@ -1532,5 +1574,427 @@ func TestSearchBackKeyStaysOnTheScreen(t *testing.T) {
 	media.escapeBack()
 	if media.view != onlineViewTree {
 		t.Fatal("esc did not leave the search screen")
+	}
+}
+
+// TestPickerBackAtRootClosesPicker checks that the left key closes the tree
+// picker at its root and puts the cursor back on the search results without
+// opening the search bar.
+//
+// TestPickerBackAtRootClosesPicker 检查左键在根层关闭树选择器，
+// 光标回到搜索结果，不打开搜索栏。
+func TestPickerBackAtRootClosesPicker(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchQuery = "q"
+	media.levels = []mediaLevel{searchScopeLevel("搜索: q")}
+	media.pickMode = true
+	media.pickBaseLevels = len(media.levels)
+	media.levels = append(media.levels, media.buildPickRootLevel())
+
+	media.pickBack()
+	if media.pickMode {
+		t.Fatal("the picker stayed open at its root")
+	}
+	if media.searchMode != searchNone {
+		t.Fatalf("search mode %d, the search bar opened without the search key", media.searchMode)
+	}
+	if len(media.levels) != 1 {
+		t.Fatalf("%d levels survived the close, want only the search results", len(media.levels))
+	}
+}
+
+// TestPickFinishKeepsFeedback checks that closing the picker after a commit
+// keeps the feedback on the search screen and drops the pick levels at once.
+//
+// TestPickFinishKeepsFeedback 检查提交后关闭选择器时反馈留在搜索屏，
+// 选择器的层一次性丢掉。
+func TestPickFinishKeepsFeedback(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchQuery = "q"
+	media.levels = []mediaLevel{searchScopeLevel("搜索: q")}
+	media.pickMode = true
+	media.pickBaseLevels = len(media.levels)
+	media.levels = append(media.levels, media.buildPickRootLevel())
+
+	media.pickFinish("done")
+	if media.pickMode {
+		t.Fatal("the picker stayed open after the commit")
+	}
+	if media.status != "done" {
+		t.Fatalf("the feedback %q did not survive the close", media.status)
+	}
+	if len(media.levels) != 1 {
+		t.Fatalf("the pick levels survived: %d levels", len(media.levels))
+	}
+}
+
+// TestPickerThemeIsOrange checks that the tree picker wears the orange theme
+// and never the cyan of the playlist edit mode.
+//
+// TestPickerThemeIsOrange 检查树选择器用橙色主题，不用歌单编辑模式的青色。
+func TestPickerThemeIsOrange(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchQuery = "q"
+	media.levels = []mediaLevel{searchScopeLevel("搜索: q")}
+	media.pickMode = true
+	media.pickBaseLevels = len(media.levels)
+	media.levels = append(media.levels, media.buildPickRootLevel())
+
+	screen := captureMediaView(t, media)
+	if !strings.Contains(screen, pickThemeColor) {
+		t.Fatal("the picker draws no orange")
+	}
+	if strings.Contains(screen, editThemeColor) {
+		t.Fatal("the picker wears the edit mode cyan")
+	}
+}
+
+// TestClearSearchCacheDropsTracks checks that ending a search drops the cached
+// playlist contents from the memory, the failure records and the index
+// directory, so the cache never outlives the search.
+//
+// TestClearSearchCacheDropsTracks 检查搜索结束时歌单内容缓存从内存、失败记录
+// 与索引目录一并删掉，缓存不活过填它的那次搜索。
+func TestClearSearchCacheDropsTracks(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.index.standalone[7] = &idxPlaylist{id: 7, loaded: true, tracks: []idxTrack{{id: 1}}}
+	media.index.failed[7] = time.Now()
+	media.searchWarmed = map[int64]bool{7: true}
+	media.previewLoads = map[previewKey]*previewLoad{{kind: mediaEntryAlbum}: {loaded: true}}
+
+	media.clearSearchCache()
+	if media.searchWarmed != nil {
+		t.Fatal("the session map survived the clear")
+	}
+	if media.previewLoads != nil {
+		t.Fatal("the preview cache survived the clear")
+	}
+	if pl := media.index.Playlist(7); pl != nil && pl.loaded {
+		t.Fatal("the cached playlist stayed loaded")
+	}
+	if media.index.FetchFailed(7) {
+		t.Fatal("the failure record survived the clear")
+	}
+}
+
+// TestSearchPageNext checks the paging bookkeeping of one result group: page
+// zero must land first, one fetch runs at a time and the pages stop at the
+// group total and at the page cap.
+//
+// TestSearchPageNext 检查一个结果组的翻页记账：首页必须先到、一次只抓一页、
+// 翻页在组总数与页数上限处停止。
+func TestSearchPageNext(t *testing.T) {
+	data := &onlineSearch{}
+	if got := searchPageNext(data, searchCatSongs); got != -1 {
+		t.Fatalf("page zero still in flight asks for page %d, want -1", got)
+	}
+	data.pages[searchCatSongs] = 1
+	data.totals[searchCatSongs] = 250
+	if got := searchPageNext(data, searchCatSongs); got != 1 {
+		t.Fatalf("next page = %d, want 1", got)
+	}
+	data.paging[searchCatSongs] = true
+	if got := searchPageNext(data, searchCatSongs); got != -1 {
+		t.Fatalf("a fetch in flight still asks for page %d, want -1", got)
+	}
+	data.paging[searchCatSongs] = false
+	data.pages[searchCatSongs] = 3
+	if got := searchPageNext(data, searchCatSongs); got != -1 {
+		t.Fatalf("every result loaded still asks for page %d, want -1", got)
+	}
+	data.totals[searchCatSongs] = 10000
+	data.pages[searchCatSongs] = searchResultPages
+	if got := searchPageNext(data, searchCatSongs); got != -1 {
+		t.Fatalf("the page cap reached still asks for page %d, want -1", got)
+	}
+	if got := searchPageNext(nil, searchCatSongs); got != -1 {
+		t.Fatalf("no search data asks for page %d, want -1", got)
+	}
+}
+
+// TestEditModeOpensAtRoot checks that the playlist edit mode lands the cursor
+// on the root level however deep the tree was when it opened.
+//
+// TestEditModeOpensAtRoot 检查歌单编辑模式把光标落在根目录下，
+// 不论打开时树有多深。
+func TestEditModeOpensAtRoot(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t, "song")
+	media.levels = append(media.levels, mediaLevel{title: "more"})
+
+	media.enterEditMode()
+	if !media.editMode {
+		t.Fatal("the edit mode did not open")
+	}
+	if len(media.levels) != 1 {
+		t.Fatalf("the edit mode kept %d levels, want only the root", len(media.levels))
+	}
+}
+
+// TestCursorGutterStaysOnLeftmostColumn checks that the blank gutter of the
+// cursor box lives on the leftmost column only: the rows of the current
+// column start at their column edge, so nothing shifts when the cursor walks
+// to the next level.
+//
+// TestCursorGutterStaysOnLeftmostColumn 检查光标框的留白只在最左列：
+// 当前列的行从列边开始，光标进下一层时行不平移。
+func TestCursorGutterStaysOnLeftmostColumn(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	root := &media.levels[0]
+	root.setLevelEntries([]mediaEntry{{name: "AAAA", kind: mediaEntryFolder}})
+	media.editMode = true
+	media.levels = append(media.levels, mediaLevel{title: "cat"})
+	media.levels[1].setLevelEntries([]mediaEntry{{name: "BBBB", kind: mediaEntryFolder}})
+
+	screen := captureMediaView(t, media)
+	withGutter := regexp.MustCompile(`\x1b\[2;1H(?:\x1b\[[0-9;]*m)*  ● AAAA`)
+	if !withGutter.MatchString(screen) {
+		t.Fatal("the leftmost column lost its 2 column gutter")
+	}
+	withoutGutter := regexp.MustCompile(`\x1b\[2;22H(?:\x1b\[[0-9;]*m)*● BBBB`)
+	if !withoutGutter.MatchString(screen) {
+		t.Fatal("the current column rows still shift right behind a gutter")
+	}
+}
+
+// TestPreviewShowsAlbumAndArtistRows checks that an album or artist row
+// previews its cached songs and falls back to the loading placeholder before
+// the songs land.
+//
+// TestPreviewShowsAlbumAndArtistRows 检查专辑行与歌手行预览显示缓存的曲目，
+// 曲目到达前显示加载占位。
+func TestPreviewShowsAlbumAndArtistRows(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.previewLoads = map[previewKey]*previewLoad{
+		{kind: mediaEntryAlbum, trackID: 9}: {
+			rows:   []mediaEntry{{name: "song", kind: mediaEntrySong}},
+			loaded: true,
+		},
+	}
+
+	rows, ok := media.previewChildren(mediaEntry{kind: mediaEntryAlbum, trackID: 9})
+	if !ok || len(rows) != 1 || rows[0].name != "song" {
+		t.Fatalf("the album preview holds %d rows %v, want the cached song", len(rows), ok)
+	}
+	rows, ok = media.previewChildren(mediaEntry{kind: mediaEntryArtist, trackID: 3})
+	if !ok || len(rows) != 1 || rows[0].kind != mediaEntryLoading {
+		t.Fatalf("the artist preview holds %d rows %v, want the loading placeholder", len(rows), ok)
+	}
+}
+
+// TestFetchFailedExpires checks that a failed playlist load silences the
+// preview only for the cooldown, so a rate limited burst retries on a later
+// visit instead of staying empty forever.
+//
+// TestFetchFailedExpires 检查失败的歌单加载只把预览静音一个冷却时间，
+// 被限流的一阵请求在之后的访问里重试，不再永远为空。
+func TestFetchFailedExpires(t *testing.T) {
+	useEditTestConfig(t)
+	ix := newOnlineIndex()
+	ix.failed[7] = time.Now()
+	if !ix.FetchFailed(7) {
+		t.Fatal("a fresh failure does not silence the preview")
+	}
+	ix.failed[8] = time.Now().Add(-2 * fetchRetryAfter)
+	if ix.FetchFailed(8) {
+		t.Fatal("an expired failure still silences the preview")
+	}
+	if _, ok := ix.failed[8]; ok {
+		t.Fatal("the expired failure record was not dropped")
+	}
+}
+
+// TestRootLikedEntryIsMyLikedMusic checks that the root level names the liked
+// playlist 我喜欢的音乐 instead of the server name that carries the account
+// name, in the media tree and in the picker alike.
+//
+// TestRootLikedEntryIsMyLikedMusic 检查根层把喜欢的歌单命名为「我喜欢的音乐」，
+// 不用带账号名的服务端名字，媒体库与选择器一致。
+func TestRootLikedEntryIsMyLikedMusic(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.index.playlists = []idxPlaylist{{id: 5, name: "xxx喜欢的音乐"}}
+
+	entries := media.rootEntries()
+	if entries[0].name != "我喜欢的音乐" {
+		t.Fatalf("the liked root row is %q, want 我喜欢的音乐", entries[0].name)
+	}
+	root := media.buildPickRootLevel()
+	if root.entries[0].name != "我喜欢的音乐" {
+		t.Fatalf("the picker root row is %q, want 我喜欢的音乐", root.entries[0].name)
+	}
+}
+
+// TestSameQueryReusesTheSearchCache checks that running the same query again
+// shows the cached rows at once and keeps the cache of that search alive: no
+// fetch restarts, no generation moves and nothing is dropped.
+//
+// TestSameQueryReusesTheSearchCache 检查同一查询再搜时立即显示缓存结果，
+// 该搜索的缓存保持存活：不重开抓取、世代不动、什么都不丢。
+func TestSameQueryReusesTheSearchCache(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchData = &onlineSearch{
+		query: "q",
+		songs: []ncm.SongItem{{ID: 11, Artists: "A", Name: "T"}},
+	}
+	media.searchWarmed = map[int64]bool{7: true}
+	media.previewLoads = map[previewKey]*previewLoad{{kind: mediaEntryAlbum}: {loaded: true}}
+	gen := media.searchGen
+
+	media.submitOnlineSearch("q")
+	if media.searchData == nil || media.searchData.query != "q" || len(media.searchData.songs) != 1 {
+		t.Fatal("the cached rows did not survive the same query")
+	}
+	if media.searchWarmed == nil || media.previewLoads == nil {
+		t.Fatal("the same query dropped the warm caches")
+	}
+	if media.searchGen != gen {
+		t.Fatal("the same query moved the generation and killed the fetches of the search")
+	}
+	if len(media.levels) != 1 {
+		t.Fatalf("the results tree holds %d levels, want only the scope", len(media.levels))
+	}
+}
+
+// TestPickCommitTargetsFolderRows checks that the commit lands on the folder
+// row under the cursor: a readonly playlist refuses, the daily row refuses
+// and a plain row reports that no target sits under the cursor.
+//
+// TestPickCommitTargetsFolderRows 检查提交落在光标处的文件夹行上：
+// 只读歌单拒绝，每日推荐行拒绝，普通行提示光标下没有目标。
+func TestPickCommitTargetsFolderRows(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.pickEntry = mediaEntry{name: "s", kind: mediaEntrySong}
+	level := &media.levels[0]
+	level.setLevelEntries([]mediaEntry{
+		{name: "ro", kind: mediaEntryPlaylist, trackID: 7, readonly: true},
+		{name: "daily", kind: mediaEntryPlaylist, trackID: dailyPlaylistID},
+		{name: "song", kind: mediaEntrySong, trackID: 3},
+	})
+
+	level.cursor = 0
+	media.pickCommit()
+	if media.status != editReadonlyText() {
+		t.Fatalf("the readonly folder reported %q", media.status)
+	}
+	level.cursor = 1
+	media.pickCommit()
+	if !strings.Contains(media.status, "每日推荐") {
+		t.Fatalf("the daily row reported %q", media.status)
+	}
+	level.cursor = 2
+	media.pickCommit()
+	if !strings.Contains(media.status, "歌单或本地目录") {
+		t.Fatalf("the plain row reported %q", media.status)
+	}
+}
+
+// TestPrepareCoverNormalizesSize checks that every cover normalizes to the
+// same square before it scales to a layout, the way the original BM does, so
+// a tiny cover fills the frame like a huge one.
+//
+// TestPrepareCoverNormalizesSize 检查每张封面缩放前都归一化为同样的正方形，
+// 与原版 BM 一致，小图与大图一样占满画框。
+func TestPrepareCoverNormalizesSize(t *testing.T) {
+	useEditTestConfig(t)
+	GlobalConfig.App.EnableFolderCovers = true
+	dir := t.TempDir()
+	small := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	f, err := os.Create(filepath.Join(dir, "cover.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, small); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	result := prepareCover(filepath.Join(dir, "song.mp3"))
+	if result.img == nil {
+		t.Fatal("the folder cover did not load")
+	}
+	if result.norm.Bounds().Dx() != 960 || result.norm.Bounds().Dy() != 960 {
+		t.Fatalf("the normalized cover is %v, want 960x960", result.norm.Bounds())
+	}
+}
+
+// TestPickerRootMatchesTreeRoot checks that the picker root column wears the
+// tree root style: the narrow root width and the left gutter of the cursor
+// box, so the two roots look the same.
+//
+// TestPickerRootMatchesTreeRoot 检查选择器根列用树根列的样式：窄根列宽与
+// 光标框留白，两个根层看起来一致。
+func TestPickerRootMatchesTreeRoot(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchQuery = "q"
+	media.levels = []mediaLevel{searchScopeLevel("搜索: q")}
+	media.pickMode = true
+	media.pickBaseLevels = len(media.levels)
+	root := media.buildPickRootLevel()
+	root.setLevelEntries([]mediaEntry{{name: "AAAA", kind: mediaEntryFolder}})
+	media.levels = append(media.levels, root)
+
+	geoms, _ := media.planColumns(80)
+	if len(geoms) < 2 {
+		t.Fatalf("the picker shows %d columns, want the scope and the root", len(geoms))
+	}
+	if geoms[1].width != 20 {
+		t.Fatalf("the picker root column is %d wide, want the tree root width 20", geoms[1].width)
+	}
+	screen := captureMediaView(t, media)
+	withGutter := regexp.MustCompile(`\x1b\[\d+;\d+H(?:\x1b\[[0-9;]*m)*  ● AAAA`)
+	if !withGutter.MatchString(screen) {
+		t.Fatal("the picker root rows lost their 2 column gutter")
+	}
+}
+
+// TestForceLeaveSearchKeys checks that ctrl+c force closes the online search
+// page and that tab closes it before the page cycle switches away, so no
+// search state outlives a forced exit.
+//
+// TestForceLeaveSearchKeys 检查 ctrl+c 强制关闭在线搜索屏，
+// tab 先关闭搜索屏再切页，强制退出不留搜索状态。
+func TestForceLeaveSearchKeys(t *testing.T) {
+	useMediaSearchKeys(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchQuery = "q"
+	media.searchData = &onlineSearch{query: "q"}
+	media.levels = []mediaLevel{searchScopeLevel("搜索: q")}
+
+	if !forceLeaveSearch(media, '\x03') {
+		t.Fatal("ctrl+c did not take the force close")
+	}
+	if media.view != onlineViewTree {
+		t.Fatal("ctrl+c kept the search page open")
+	}
+
+	media.view = onlineViewSearch
+	media.levels = []mediaLevel{searchScopeLevel("搜索: q")}
+	if forceLeaveSearch(media, '\t') {
+		t.Fatal("tab swallowed the key instead of letting the page cycle take it")
+	}
+	if media.view != onlineViewTree {
+		t.Fatal("tab kept the search page open")
 	}
 }

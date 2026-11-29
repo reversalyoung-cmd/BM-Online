@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/dhowden/tag"
-	"github.com/mattn/go-runewidth"
 
 	"bm-online/ncm"
 )
@@ -221,7 +220,7 @@ func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, 
 			text = "♪"
 		}
 		text = truncateToWidthFromStart(text, maxTextWidth)
-		width := runewidth.StringWidth(text)
+		width := cellWidth(text)
 		switch {
 		case !row.original && lyricRowActive(row, activeLine):
 			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), p.activeTransColorCode(), text)
@@ -242,7 +241,7 @@ func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, 
 func (p *PlayerPage) drawSongLine(row, centerCol, maxTextWidth int, text string) {
 	band := max(maxTextWidth, 1)
 	text = truncateToWidthFromStart(text, band)
-	width := runewidth.StringWidth(text)
+	width := cellWidth(text)
 	colorCode := p.getColorCode()
 	fmt.Printf("\x1b[%d;%dH\x1b[K", row, max(centerCol-band/2, 1))
 	fmt.Printf("\x1b[%d;%dH%s\x1b[1m%s\x1b[0m", row, max(centerCol-width/2, 1), colorCode, text)

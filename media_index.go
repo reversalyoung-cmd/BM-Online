@@ -96,7 +96,7 @@ type onlineIndex struct {
 
 	pathSongs map[string]idxTrack
 	fetching  map[int64][]func(idxPlaylist, error)
-	failed    map[int64]bool
+	failed    map[int64]time.Time
 }
 
 // onlineCacheDir returns the directory that holds the downloaded songs.
@@ -116,7 +116,7 @@ func newOnlineIndex() *onlineIndex {
 		standalone: make(map[int64]*idxPlaylist),
 		pathSongs:  make(map[string]idxTrack),
 		fetching:   make(map[int64][]func(idxPlaylist, error)),
-		failed:     make(map[int64]bool),
+		failed:     make(map[int64]time.Time),
 	}
 	os.MkdirAll(ix.dir, 0755)
 	ix.loadAll()
@@ -545,14 +545,32 @@ func (ix *onlineIndex) CoverPath(id int64) (string, bool) {
 	return "", false
 }
 
-// FetchFailed reports whether the last load of a playlist failed. The preview
-// stays empty instead of showing a loading row forever.
+// fetchRetryAfter is the cooldown before a failed fetch runs again: the
+// failure silences the preview only for this long, so a rate limited burst
+// recovers on its own.
 //
-// FetchFailed 报告歌单上次加载是否失败。预览保持为空，不再一直显示加载中。
+// fetchRetryAfter 是失败抓取重试前的冷却时间：失败只把预览静音这么长，
+// 被限流的一阵请求能自行恢复。
+const fetchRetryAfter = 30 * time.Second
+
+// FetchFailed reports whether the last load of a playlist failed recently.
+// The preview stays empty instead of showing a loading row forever, and the
+// failure expires after fetchRetryAfter so a later visit retries.
+//
+// FetchFailed 报告歌单上次加载最近是否失败。预览保持为空，不再一直显示
+// 加载中；失败在 fetchRetryAfter 后过期，之后的访问会重试。
 func (ix *onlineIndex) FetchFailed(id int64) bool {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	return ix.failed[id]
+	at, ok := ix.failed[id]
+	if !ok {
+		return false
+	}
+	if time.Since(at) > fetchRetryAfter {
+		delete(ix.failed, id)
+		return false
+	}
+	return true
 }
 
 // ResetFailed clears the load failures, called when the login state changes.
@@ -561,7 +579,7 @@ func (ix *onlineIndex) FetchFailed(id int64) bool {
 func (ix *onlineIndex) ResetFailed() {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	ix.failed = make(map[int64]bool)
+	ix.failed = make(map[int64]time.Time)
 }
 
 // AnyTrackIn reports whether any song of a playlist sits in the given set.
@@ -625,7 +643,7 @@ func (ix *onlineIndex) RefreshUser(client *ncm.Client) error {
 	}
 	name, _ := client.Account()
 	ix.mu.Lock()
-	ix.failed = make(map[int64]bool)
+	ix.failed = make(map[int64]time.Time)
 	ix.userName = name
 	ix.playlists = nil
 	ix.byID = make(map[int64]int)
@@ -724,6 +742,24 @@ func (ix *onlineIndex) storeTracks(id int64, name string, songs []ncm.SongItem) 
 	return pl
 }
 
+// DropTracks removes the cached tracks of one playlist from the memory and
+// from the index directory, so a cleared cache leaves nothing behind.
+//
+// DropTracks 从内存与索引目录删掉一个歌单的曲目缓存，清空后不留残余。
+func (ix *onlineIndex) DropTracks(id int64) {
+	ix.mu.Lock()
+	if pos, ok := ix.byID[id]; ok && pos >= 0 && pos < len(ix.playlists) && ix.playlists[pos].id == id {
+		ix.playlists[pos].tracks = nil
+		ix.playlists[pos].loaded = false
+		ix.playlists[pos].stale = false
+	} else {
+		delete(ix.standalone, id)
+	}
+	delete(ix.failed, id)
+	ix.mu.Unlock()
+	_ = os.Remove(filepath.Join(ix.dir, tracksFileName(id)))
+}
+
 // FetchTracks loads a playlist in the background and runs done when it is
 // ready. Concurrent callers of the same playlist share one request.
 //
@@ -748,7 +784,7 @@ func (ix *onlineIndex) FetchTracks(client *ncm.Client, id int64, done func(idxPl
 		waiters := ix.fetching[id]
 		delete(ix.fetching, id)
 		if err != nil {
-			ix.failed[id] = true
+			ix.failed[id] = time.Now()
 		} else {
 			delete(ix.failed, id)
 		}

@@ -26,7 +26,6 @@ import (
 	"github.com/gopxl/beep/v2/speaker"
 	"github.com/gopxl/beep/v2/vorbis"
 	"github.com/gopxl/beep/v2/wav"
-	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
 
 	"golang.org/x/sys/unix"
@@ -65,6 +64,7 @@ type PlayerPage struct {
 	// dominant color, keyed by song path to avoid re-decoding on every redraw.
 	coverCachePath      string
 	coverCacheImg       image.Image
+	coverCacheNorm      image.Image
 	coverCacheR         int
 	coverCacheG         int
 	coverCacheB         int
@@ -339,13 +339,13 @@ func (p *PlayerPage) displayEmptyState() {
 	fmt.Print("\x1b[2J\x1b[3J\x1b[H")
 
 	title := uiText("Player", "播放器")
-	titleX := (w - runewidth.StringWidth(title)) / 2
+	titleX := (w - cellWidth(title)) / 2
 	fmt.Printf("\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 
 	msg := uiText("PlayList is empty", "播放列表为空")
 	msg2 := uiText("Add songs from the Media tab", "从媒体库页面添加歌曲")
-	msgX := (w - runewidth.StringWidth(msg)) / 2
-	msg2X := (w - runewidth.StringWidth(msg2)) / 2
+	msgX := (w - cellWidth(msg)) / 2
+	msg2X := (w - cellWidth(msg2)) / 2
 	centerRow := h / 2
 
 	fmt.Printf("\x1b[%d;%dH\x1b[90m%s\x1b[0m", centerRow-1, msgX, msg)
@@ -422,7 +422,7 @@ func (p *PlayerPage) showLayoutIndicator() {
 	}
 
 	slot := layoutStr
-	if pad := layoutIndicatorSlot - runewidth.StringWidth(slot); pad > 0 {
+	if pad := layoutIndicatorSlot - cellWidth(slot); pad > 0 {
 		slot += strings.Repeat(" ", pad)
 	}
 	msgX := (w - layoutIndicatorSlot) / 2
@@ -1057,9 +1057,9 @@ func (p *PlayerPage) drawSongInfo(infoRow, centerCol, maxTextWidth int) {
 	}
 
 	colorCode := p.getColorCode()
-	titleWidth := runewidth.StringWidth(title)
-	artistWidth := runewidth.StringWidth(artist)
-	albumWidth := runewidth.StringWidth(album)
+	titleWidth := cellWidth(title)
+	artistWidth := cellWidth(artist)
+	albumWidth := cellWidth(album)
 
 	band := max(maxTextWidth, titleWidth, artistWidth, albumWidth)
 	left := max(centerCol-band/2, 1)
@@ -1198,7 +1198,7 @@ func (p *PlayerPage) drawProgressBar(row, startCol, width int, colorCode string)
 		if p.rateDisplayTimer > 0 {
 			rateVal := p.app.player.resampler.Ratio()
 			rateStr := fmt.Sprintf("%.2fx", rateVal)
-			rateWidth := runewidth.StringWidth(rateStr)
+			rateWidth := cellWidth(rateStr)
 			rateStartCol := startCol + width - rateWidth
 			if rateStartCol < startCol {
 				rateStartCol = startCol + 7
@@ -1211,7 +1211,7 @@ func (p *PlayerPage) drawProgressBar(row, startCol, width int, colorCode string)
 			if !p.app.notificationsEnabled.Load() {
 				notifIcon = GlobalConfig.ActiveIcons.NotificationOff
 			}
-			notifWidth := runewidth.StringWidth(notifIcon)
+			notifWidth := cellWidth(notifIcon)
 			notifCol := startCol + (width-notifWidth)/2
 			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", indicatorRow, notifCol, colorCode, notifIcon)
 		}
@@ -1250,8 +1250,8 @@ func (p *PlayerPage) drawProgressBar(row, startCol, width int, colorCode string)
 	if err != nil {
 		w = 80
 	}
-	iconWidth := max(runewidth.StringWidth(icon), 2)
-	modeWidth := max(runewidth.StringWidth(modeIcon), 2)
+	iconWidth := max(cellWidth(icon), 2)
+	modeWidth := max(cellWidth(modeIcon), 2)
 	if startCol-1-iconWidth < 1 {
 		startCol = 2 + iconWidth
 	}

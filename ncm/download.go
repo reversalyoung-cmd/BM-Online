@@ -30,48 +30,54 @@ func BuildOutputName(format string, song SongItem) string {
 	return SanitizeFileName(song.Artists + " - " + song.Name)
 }
 
-// DownloadTrack downloads one track and embeds metadata and cover art
-func DownloadTrack(client *Client, song SongItem, level, folder, nameFormat string) (string, error) {
+// DownloadTrack downloads one track and embeds metadata and cover art. The
+// second result reports whether the cover stayed missing.
+//
+// DownloadTrack 下载一首歌并嵌入元数据与封面。第二个结果报告封面是否缺失。
+func DownloadTrack(client *Client, song SongItem, level, folder, nameFormat string) (string, bool, error) {
 	return DownloadTrackNamed(client, song, level, folder, nameFormat, "")
 }
 
 // DownloadTrackNamed works like DownloadTrack but appends nameSuffix to the
 // file base name, for example ".low" for the prebuffer copy
-func DownloadTrackNamed(client *Client, song SongItem, level, folder, nameFormat, nameSuffix string) (string, error) {
+func DownloadTrackNamed(client *Client, song SongItem, level, folder, nameFormat, nameSuffix string) (string, bool, error) {
 	baseName := BuildOutputName(nameFormat, song)
 	if baseName == "" {
 		baseName = SanitizeFileName(song.Name)
 	}
-	full, err := DownloadTrackBase(client, song, level, filepath.Join(folder, baseName+nameSuffix))
+	full, coverMissing, err := DownloadTrackBase(client, song, level, filepath.Join(folder, baseName+nameSuffix))
 	if err != nil {
-		return "", err
+		return "", coverMissing, err
 	}
-	return filepath.Base(full), nil
+	return filepath.Base(full), coverMissing, nil
 }
 
 // DownloadTrackBase downloads a track to base plus the extension the server
 // returns. The caller picks base, so two songs with one display name can still
-// get two files.
+// get two files. The second result reports whether the cover stayed missing:
+// the cover comes from the local cache, the song URL and finally the song
+// detail, and a fetched cover is written back into the local cache.
 //
 // DownloadTrackBase 把歌曲下载到 base 加服务端返回的扩展名。由调用方决定 base，
-// 因而同名的两首歌也能得到两个文件。
-func DownloadTrackBase(client *Client, song SongItem, level, base string) (string, error) {
+// 因而同名的两首歌也能得到两个文件。第二个结果报告封面是否缺失：封面来自
+// 本地缓存、歌曲地址、最后歌曲详情；抓到的封面回写本地缓存。
+func DownloadTrackBase(client *Client, song SongItem, level, base string) (string, bool, error) {
 	if err := os.MkdirAll(filepath.Dir(base), 0755); err != nil {
-		return "", err
+		return "", true, err
 	}
 	info, err := client.SongURL(song.ID, level)
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
 	finalPath := base + "." + info.Type
 	partPath := finalPath + ".part"
 	if err := FetchToFile(info.URL, partPath); err != nil {
 		os.Remove(partPath)
-		return "", err
+		return "", true, err
 	}
-	var cover []byte
-	if song.CoverURL != "" {
-		cover = FetchBytes(song.CoverURL)
+	cover, hasCover := ResolveCover(client, song)
+	if hasCover && CoverStore != nil {
+		CoverStore(song.ID, cover)
 	}
 	meta := &NCMFileMeta{}
 	meta.MusicName = song.Name
@@ -83,16 +89,16 @@ func DownloadTrackBase(client *Client, song SongItem, level, base string) (strin
 	if info.Type == "mp3" {
 		if err := EmbedMP3(partPath, meta, artist, cover); err != nil {
 			os.Remove(partPath)
-			return "", fmt.Errorf("embed mp3 metadata: %w", err)
+			return "", !hasCover, fmt.Errorf("embed mp3 metadata: %w", err)
 		}
 	} else {
 		EmbedFLAC(partPath, meta, artist, cover)
 	}
 	if err := os.Rename(partPath, finalPath); err != nil {
 		os.Remove(partPath)
-		return "", err
+		return "", !hasCover, err
 	}
-	return finalPath, nil
+	return finalPath, !hasCover, nil
 }
 
 // FetchToFile downloads a URL into the given file path
@@ -120,9 +126,69 @@ const MaxCoverBytes = 5 << 20
 
 // FetchBytes downloads a URL and returns its body. A response larger than
 // MaxCoverBytes is dropped.
+// CoverLookup reads a cover from the local cover cache. The media layer
+// installs it so a download embeds the cover the interface already fetched
+// instead of downloading it once more.
+//
+// CoverLookup 从本地封面缓存读封面。媒体层安装它，使下载嵌入界面已抓过的
+// 封面，不再重复下载。
+var CoverLookup func(id int64) []byte
+
+// CoverStore keeps a downloaded cover in the local cover cache, so the next
+// display of that song needs no download.
+//
+// CoverStore 把下载到的封面存进本地封面缓存，该歌下次显示时无需再下载。
+var CoverStore func(id int64, data []byte)
+
+// coverHTTPClient fetches every cover through one keep alive connection pool,
+// so a batch download never pays one TLS handshake per cover.
+//
+// coverHTTPClient 用一个保活连接池抓全部封面，批量下载不为每张封面
+// 付一次 TLS 握手。
+var coverHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
+// ResolveCover returns the cover bytes of one song and whether it found any:
+// the local cover cache first, then the song URL with one retry, then the
+// cover URL the song detail reports.
+//
+// ResolveCover 返回一首歌的封面字节与是否找到：先本地封面缓存，再歌曲地址
+// 带一次重试，最后用歌曲详情解析出的地址。
+func ResolveCover(client *Client, song SongItem) ([]byte, bool) {
+	if CoverLookup != nil {
+		if data := CoverLookup(song.ID); len(data) > 0 {
+			return data, true
+		}
+	}
+	if song.CoverURL != "" {
+		if data := fetchCoverBytes(song.CoverURL); len(data) > 0 {
+			return data, true
+		}
+	}
+	if detail, err := client.SongDetail(song.ID); err == nil && detail != nil && detail.CoverURL != "" && detail.CoverURL != song.CoverURL {
+		if data := fetchCoverBytes(detail.CoverURL); len(data) > 0 {
+			return data, true
+		}
+	}
+	return nil, false
+}
+
+// fetchCoverBytes fetches one cover URL and retries once on failure.
+//
+// fetchCoverBytes 抓取一个封面地址，失败重试一次。
+func fetchCoverBytes(rawURL string) []byte {
+	data := FetchBytes(rawURL)
+	if len(data) == 0 {
+		data = FetchBytes(rawURL)
+	}
+	return data
+}
+
+// FetchBytes downloads a URL into memory. An error, a non 200 response and an
+// oversized response all return nil.
+//
+// FetchBytes 把一个地址下载到内存。错误、非 200 响应与超大响应都返回 nil。
 func FetchBytes(rawURL string) []byte {
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(rawURL)
+	resp, err := coverHTTPClient.Get(rawURL)
 	if err != nil {
 		return nil
 	}

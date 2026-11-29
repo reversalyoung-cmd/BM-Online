@@ -1,10 +1,7 @@
 package main
 
 import (
-	"path/filepath"
 	"strings"
-
-	"github.com/mattn/go-runewidth"
 )
 
 // Song name display modes for the browsing lists. The first four describe
@@ -116,6 +113,31 @@ func (a *App) applyNameDisplayMode(library bool, mode int) {
 	SaveNameDisplay(library, mode)
 }
 
+// nameExt returns the file extension of a name only when the name ends with
+// a dot followed by one to five ASCII letters or digits. Dots inside a title
+// create no extension, so the " - " split of the name stays intact.
+//
+// nameExt 只在名称以点加 1 至 5 位 ASCII 字母数字结尾时返回文件后缀。
+// 标题内部的点不产生后缀，名称的 " - " 拆分不受影响。
+func nameExt(name string) string {
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 || dot == len(name)-1 {
+		return ""
+	}
+	suffix := name[dot+1:]
+	if len(suffix) > 5 {
+		return ""
+	}
+	for i := range suffix {
+		c := suffix[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		return ""
+	}
+	return name[dot:]
+}
+
 // songNameParts splits a file name into artist, title and extension around
 // the first " - ". It reports false when the name has no separator or one of
 // the two fields is empty, and such names are shown unchanged.
@@ -123,7 +145,7 @@ func (a *App) applyNameDisplayMode(library bool, mode int) {
 // songNameParts 以第一个 " - " 为界把文件名拆成歌手、歌名和后缀。
 // 名称不含分隔符或任一字段为空时返回 false，这类名称原样显示。
 func songNameParts(name string) (artist, title, ext string, ok bool) {
-	ext = filepath.Ext(name)
+	ext = nameExt(name)
 	stem := name[:len(name)-len(ext)]
 	before, after, ok := strings.Cut(stem, " - ")
 	if !ok {
@@ -162,8 +184,8 @@ func nameDisplayWidths(mode int, names []string) nameWidths {
 		if !aligned {
 			continue
 		}
-		widths.first = max(widths.first, runewidth.StringWidth(first))
-		widths.second = max(widths.second, runewidth.StringWidth(second))
+		widths.first = max(widths.first, cellWidth(first))
+		widths.second = max(widths.second, cellWidth(second))
 	}
 	return widths
 }
@@ -209,7 +231,7 @@ func nameDisplayRow(name string, mode int) (first, second string, aligned bool) 
 		return name, "", false
 	}
 	if mode == nameDisplayTitleFirstAlign {
-		return title, artist, true
+		return title + ext, artist, true
 	}
 	return artist, title + ext, true
 }

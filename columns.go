@@ -3,8 +3,6 @@ package main
 import (
 	"fmt"
 	"strings"
-
-	"github.com/mattn/go-runewidth"
 )
 
 // truncateWithEllipsis shortens text to the given display width and marks the
@@ -48,9 +46,9 @@ type rowText struct {
 // 分隔符加第二字段测量。
 func rowDisplayWidth(row rowText, widths nameWidths) int {
 	if row.aligned {
-		return runewidth.StringWidth(row.prefix) + widths.first + 3 + runewidth.StringWidth(row.second)
+		return cellWidth(row.prefix) + widths.first + 3 + cellWidth(row.second)
 	}
-	return runewidth.StringWidth(row.prefix + row.first)
+	return cellWidth(row.prefix + row.first)
 }
 
 // alignMinColumns is the smallest column width where the aligned name display
@@ -70,17 +68,17 @@ const alignMinColumns = 10
 // 第二字段占列内剩余空间，两者都以尾部省略号截断。分隔符用光标转义定位，
 // 名称字形宽度异常也不会移动它。
 func drawAlignedColumnCell(x, width, y int, row rowText, style string, isCursor bool, widths nameWidths) string {
-	prefixW := runewidth.StringWidth(row.prefix)
+	prefixW := cellWidth(row.prefix)
 	sepCol := alignSeparatorCol(widths, prefixW, width)
 	head := row.prefix + truncateWithEllipsis(row.first, sepCol-prefixW-1)
 	tail := truncateWithEllipsis(row.second, width-sepCol-2)
 	var buf strings.Builder
 	fmt.Fprintf(&buf, "\x1b[%d;%dH%s%s", y, x, style, head)
-	if gap := sepCol - runewidth.StringWidth(head); gap > 0 {
+	if gap := sepCol - cellWidth(head); gap > 0 {
 		buf.WriteString(strings.Repeat(" ", gap))
 	}
 	fmt.Fprintf(&buf, "\x1b[%d;%dH- %s", y, x+sepCol, tail)
-	used := sepCol + 2 + runewidth.StringWidth(tail)
+	used := sepCol + 2 + cellWidth(tail)
 	end := width
 	if isCursor {
 		end = min(width, used+cursorRowPad)
@@ -109,9 +107,9 @@ func drawColumnCell(x, width, y int, row rowText, style string, isCursor, dim bo
 	}
 	line := truncateWithEllipsis(row.prefix+row.first, width)
 	if isCursor {
-		line += strings.Repeat(" ", min(cursorRowPad, width-runewidth.StringWidth(line)))
+		line += strings.Repeat(" ", min(cursorRowPad, width-cellWidth(line)))
 	}
-	padRight := max(width-runewidth.StringWidth(line), 0)
+	padRight := max(width-cellWidth(line), 0)
 	return fmt.Sprintf("\x1b[%d;%dH%s%s\x1b[0m%s", y, x, style, line, strings.Repeat(" ", padRight))
 }
 

@@ -30,13 +30,14 @@ type mediaDownloader struct {
 	total   int
 	done    int
 	failed  int
+	nocover int
 	running bool
 
 	app    *App
 	client *ncm.Client
-	fetch  func(downloadTask) (string, error)
+	fetch  func(downloadTask) (string, bool, error)
 	onItem func()
-	onDone func(done, failed int)
+	onDone func(done, failed, nocover int)
 }
 
 // newMediaDownloader creates a downloader bound to one app. The callback
@@ -90,11 +91,11 @@ func (d *mediaDownloader) run() {
 		d.mu.Lock()
 		if len(d.tasks) == 0 {
 			d.running = false
-			done, failed := d.done, d.failed
-			d.total, d.done, d.failed = 0, 0, 0
+			done, failed, nocover := d.done, d.failed, d.nocover
+			d.total, d.done, d.failed, d.nocover = 0, 0, 0, 0
 			d.mu.Unlock()
 			if d.onDone != nil {
-				d.onDone(done, failed)
+				d.onDone(done, failed, nocover)
 			}
 			return
 		}
@@ -102,12 +103,15 @@ func (d *mediaDownloader) run() {
 		d.tasks = d.tasks[1:]
 		d.mu.Unlock()
 
-		name, err := d.fetch(task)
+		name, coverMissing, err := d.fetch(task)
 		d.mu.Lock()
 		if err != nil {
 			d.failed++
 		} else {
 			d.done++
+			if coverMissing {
+				d.nocover++
+			}
 		}
 		order := d.done + d.failed
 		d.mu.Unlock()
@@ -123,10 +127,11 @@ func (d *mediaDownloader) run() {
 }
 
 // fetchOne downloads one song into its folder and embeds the metadata and the
-// cover art.
+// cover art. The second result reports whether the cover stayed missing.
 //
 // fetchOne 把一首歌下载进它的目录，写入元数据与封面。
-func (d *mediaDownloader) fetchOne(task downloadTask) (string, error) {
+// 第二个结果报告封面是否缺失。
+func (d *mediaDownloader) fetchOne(task downloadTask) (string, bool, error) {
 	song := task.track.songItem()
 	level := ncm.BestLevel(d.client, song.ID)
 	return ncm.DownloadTrack(d.client, song, level, task.folder, GlobalConfig.Online.NameFormat)
@@ -140,12 +145,24 @@ func setFileOrderTime(path string, t time.Time) {
 	_ = os.Chtimes(path, t, t)
 }
 
-// downloadSummaryText builds the end of queue message of the downloads.
+// downloadSummaryText builds the end of queue message of the downloads. A
+// queue that left songs without covers reports how many.
 //
-// downloadSummaryText 生成下载队列结束的提示。
-func downloadSummaryText(done, failed int) string {
-	if failed == 0 {
-		return fmt.Sprintf(uiText("Downloaded %d songs", "已下载 %d 首"), done)
+// downloadSummaryText 生成下载队列结束的提示。有歌缺封面时报告数量。
+func downloadSummaryText(done, failed, nocover int) string {
+	msg := uiText("Downloaded %d songs", "已下载 %d 首")
+	if failed > 0 {
+		msg += uiText(", %d failed", "，%d 首失败")
 	}
-	return fmt.Sprintf(uiText("Downloaded %d songs, %d failed", "已下载 %d 首，%d 首失败"), done, failed)
+	if nocover > 0 {
+		msg += uiText(", %d without cover", "，%d 首缺封面")
+	}
+	switch {
+	case failed > 0 && nocover > 0:
+		return fmt.Sprintf(msg, done, failed, nocover)
+	case failed > 0 || nocover > 0:
+		return fmt.Sprintf(msg, done, failed+nocover)
+	default:
+		return fmt.Sprintf(msg, done)
+	}
 }

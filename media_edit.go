@@ -112,15 +112,19 @@ func (o *Media) rowMarked(level mediaLevel, entry mediaEntry, set map[string]boo
 	return o.entrySelected(entry, set)
 }
 
-// enterEditMode opens the yazi style playlist edit mode on the tree view. On
-// every other screen it tells the user where the mode opens.
+// enterEditMode opens the yazi style playlist edit mode on the tree view and
+// lands the cursor on the root level. On every other screen it tells the user
+// where the mode opens.
 //
-// enterEditMode 在树视图上打开 yazi 风格的歌单编辑模式。
+// enterEditMode 在树视图上打开 yazi 风格的歌单编辑模式，光标落在根目录下。
 // 其他界面上提示该模式在哪里打开。
 func (o *Media) enterEditMode() {
 	if o.view != onlineViewTree || o.searchMode != searchNone {
 		o.setStatus(uiText("The playlist edit mode opens on the tree view only", "歌单编辑模式只在树视图打开"))
 		return
+	}
+	if len(o.levels) > 1 {
+		o.levels = o.levels[:1]
 	}
 	o.currentLevel()
 	o.editMode = true
@@ -171,14 +175,15 @@ func (o *Media) handleEditKey(key rune) {
 	o.redraw()
 }
 
-// editBack steps one level outward inside the playlist edit mode.
+// editBack steps one level outward inside the playlist edit mode. At the
+// outermost level it cancels the edit mode and leaves it.
 //
-// editBack 在歌单编辑模式内向外退回一层。
+// editBack 在歌单编辑模式内向外退回一层。最外层处取消编辑并退出模式。
 func (o *Media) editBack() {
 	if o.popLevel() {
 		return
 	}
-	o.setStatus(uiText("Already at the top level", "已在最外层"))
+	o.exitEditMode()
 }
 
 // editTargets returns the rows the clipboard and the delete key act on: the
@@ -874,21 +879,20 @@ func editSourceRow(parent, current mediaLevel) int {
 	return -1
 }
 
-// editDisplayLevels returns the navigation columns of the edit mode: the
-// parent level on the left and the current level in the middle. The root has
-// no parent level and draws the current level alone at the left edge, with no
-// blank column and no divider on its left. The parent column keeps its cursor
-// on the row the current level came from, the same highlight yazi shows.
+// editDisplayLevels returns the levels the edit mode shows: the same chain of
+// levels as the media tree, so entering the edit mode moves no divider and
+// only the theme color changes. The parent level keeps its cursor on the row
+// the current level came from, the same highlight yazi shows.
 //
-// editDisplayLevels 返回编辑模式的导航列：左侧的上级层与中间的当前层。
-// 根层没有上级层，当前层单独靠左显示，不画空列与左侧分隔线。
-// 上级列的光标停在当前层来源的那一行，与 yazi 的高亮一致。
+// editDisplayLevels 返回编辑模式显示的层级：与媒体库树相同的整条层链，
+// 进入编辑模式时分隔线不动，只换主题色。上级层的光标停在当前层来源的
+// 那一行，与 yazi 的高亮一致。
 func (o *Media) editDisplayLevels() []mediaLevel {
-	current := *o.currentLevel()
-	if len(o.levels) < 2 {
-		return []mediaLevel{current}
+	levels := make([]mediaLevel, len(o.levels))
+	copy(levels, o.levels)
+	if len(levels) >= 2 {
+		last := len(levels) - 1
+		levels[last-1].cursor = editSourceRow(levels[last-1], levels[last])
 	}
-	parent := o.levels[len(o.levels)-2]
-	parent.cursor = editSourceRow(parent, current)
-	return []mediaLevel{parent, current}
+	return levels
 }
