@@ -1,6 +1,9 @@
 package ncm
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestPlaylistOwned checks the ownership rules of a raw playlist record: the
 // subscribed flag and a foreign creator both mark a playlist the account
@@ -20,5 +23,21 @@ func TestPlaylistOwned(t *testing.T) {
 	}
 	if !playlistOwned(map[string]any{"creator": map[string]any{"userId": float64(1)}}, 1) {
 		t.Fatal("an own creator does not count as owned")
+	}
+}
+
+// TestApiCodeErrorHidesNumbers checks that interface error codes turn into
+// sentences without raw numbers, so 503 or 406 never reach the reader.
+//
+// TestApiCodeErrorHidesNumbers 检查接口错误码换成不带原始数字的句子，
+// 503、406 不到读者眼前。
+func TestApiCodeErrorHidesNumbers(t *testing.T) {
+	for _, code := range []int{401, 406, 503, 500} {
+		msg := apiCodeError(code).Error()
+		for _, digit := range "0123456789" {
+			if strings.ContainsRune(msg, digit) {
+				t.Fatalf("code %d produced %q, want no digits", code, msg)
+			}
+		}
 	}
 }

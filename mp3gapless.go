@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"io"
 
 	"github.com/gopxl/beep/v2"
@@ -302,12 +301,16 @@ func (d *mp3TrimDecoder) Close() error {
 	return d.src.Close()
 }
 
-// Seek moves to a track sample position inside the kept range.
+// Seek moves to a track sample position inside the kept range. A position at
+// or past the end clamps to the kept length, so a seek rounded past the end
+// still lands and the stream keeps playing instead of failing forever.
 //
-// Seek 跳到保留范围内的轨道采样位置。
+// Seek 跳到保留范围内的轨道采样位置。超过末尾的位置收回到保留长度，
+// 舍入越界的跳转仍然落地，流继续播放而不是永久失败。
 func (d *mp3TrimDecoder) Seek(p int) error {
-	if p < 0 || (d.length > 0 && p > d.length) {
-		return fmt.Errorf("mp3: seek position %v out of range [0, %v]", p, d.length)
+	p = max(p, 0)
+	if d.length > 0 {
+		p = min(p, d.length)
 	}
 	if err := d.src.Seek(p + d.skip); err != nil {
 		return err

@@ -554,6 +554,14 @@ radar_playlist_id = 3136952023
       # 删除已标记的行。
       Delete = ["shift+d", "z"]
 
+      # Create one folder on a local directory level or one playlist on the
+      # account playlist list. The root and every level without those two never
+      # grow new rows this way.
+      #
+      # 在本地目录层新建文件夹，在账号歌单列表层新建歌单。
+      # 根层与其余层级一律不这样长新行。
+      Create = ["e"]
+
   # Playlist page keybindings.
   #
   # 播放列表页面快捷键。

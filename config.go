@@ -225,6 +225,7 @@ type EditModeKeymap struct {
 	Select    Key `toml:"Select"`
 	SelectAll Key `toml:"SelectAll"`
 	Delete    Key `toml:"Delete"`
+	Create    Key `toml:"Create"`
 }
 
 // PlaylistKeymap holds keybindings for the Playlist page.
@@ -401,6 +402,7 @@ func applyMediaKeymapDefaults(keymap *Keymap) {
 		&target.SearchMode.SearchBackspace,
 		&target.Edit.Exit, &target.Edit.Cut, &target.Edit.Copy, &target.Edit.Paste,
 		&target.Edit.Select, &target.Edit.SelectAll, &target.Edit.Delete,
+		&target.Edit.Create,
 	}
 	source := []Key{
 		{"k", "w", "up"}, {"j", "s", "down"}, {"l", "d", "right"}, {"h", "a", "left"},
@@ -409,7 +411,7 @@ func applyMediaKeymapDefaults(keymap *Keymap) {
 		{"ctrl+e", "shift+e", "alt+x", "ctrl+y"},
 		{"enter"}, {"esc"}, {"backspace"},
 		{"esc", "ctrl+c"}, {"x"}, {"y"}, {"p"},
-		{"space"}, {"ctrl+a"}, {"shift+d", "z"},
+		{"space"}, {"ctrl+a"}, {"shift+d", "z"}, {"e"},
 	}
 	for i, field := range fields {
 		if len(*field) == 0 {
@@ -623,6 +625,14 @@ const keymapEditSection = `
     #
     # 删除已标记的行。
     Delete = ["shift+d", "z"]
+
+    # Create one folder on a local directory level or one playlist on the
+    # account playlist list. The root and every level without those two never
+    # grow new rows this way.
+    #
+    # 在本地目录层新建文件夹，在账号歌单列表层新建歌单。
+    # 根层与其余层级一律不这样长新行。
+    Create = ["e"]
 `
 
 // migrateConfigContent upgrades a configuration file written before the media
@@ -931,7 +941,7 @@ func updateConfigFile(configPath string) error {
 		{"[icons.default]", "notifications_off", "notifications_off = \"✗\"", "# Song change notifications disabled icon.\n#\n# 歌曲变更通知关闭图标。"},
 		{"[icons.default]", "media_song", "media_song = \"♪\"", "# Media page icons - song row.\n#\n# 媒体库页面图标 - 歌曲行。"},
 		{"[icons.default]", "media_local_root", "media_local_root = \"●\"", "# Local music root row.\n#\n# 本地音乐入口行。"},
-		{"[icons.default]", "media_folder", "media_folder = \"●\"", "# Folder row: the my music folder, local directories and artists.\n#\n# 文件夹行：我的音乐、本地目录与歌手。"},
+		{"[icons.default]", "media_folder", "media_folder = \"●\"", "# Folder row: the my music folder and artists. Folder rows in the offline\n# mode and Local Music carry no icon and no leading spaces, like the folders\n# of the original BM.\n#\n# 文件夹行：我的音乐与歌手。离线模式与「本地音乐」中的文件夹行不带图标\n# 也不带前缀空格，与原版 BM 一致。"},
 		{"[icons.default]", "media_playlist", "media_playlist = \"☰\"", "# Account playlist row.\n#\n# 账号歌单行。"},
 		{"[icons.default]", "media_playlist_readonly", "media_playlist_readonly = \"●\"", "# Playlist row the account cannot modify.\n#\n# 账号无法修改的歌单行。"},
 		{"[icons.default]", "media_liked", "media_liked = \"●\"", "# Liked music row.\n#\n# 我喜欢的音乐行。"},

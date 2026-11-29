@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // useEditTestConfig installs a config with the default keymaps and a radar
@@ -504,6 +505,42 @@ func TestEditModeThemeIsCyan(t *testing.T) {
 	}
 }
 
+// TestEditMarkColorContrastsTheme checks that the selection marks of the
+// playlist edit mode wear the yellow that contrasts with the cyan theme and
+// that the mark wins over the accent on the cursor row, while the browse mode
+// keeps the green marks.
+//
+// TestEditMarkColorContrastsTheme 检查歌单编辑模式的选中标记用与青色主题
+// 对比强的黄色，光标行上的标记压过主题色，浏览模式标记保持绿色。
+func TestEditMarkColorContrastsTheme(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	level := mediaLevel{title: "songs"}
+	entry := mediaEntry{name: "s", kind: mediaEntrySong, trackID: 1}
+	media.editMode = true
+	media.editSel = map[string]bool{editMarkKey(level, entry): true}
+
+	_, style := media.entryLine(level, entry, false, nil)
+	if !strings.Contains(style, editMarkColor) {
+		t.Fatalf("the edit mark is not yellow: %q", style)
+	}
+	if strings.Contains(style, "\x1b[32m") {
+		t.Fatalf("the edit mark kept the green: %q", style)
+	}
+
+	_, style = media.entryLine(level, entry, true, nil)
+	if !strings.HasSuffix(style, "\x1b[7m"+editMarkColor) {
+		t.Fatalf("the mark does not win over the cursor accent: %q", style)
+	}
+
+	media.editMode = false
+	marked := mediaEntry{name: "s", kind: mediaEntryLocalFile, path: "p"}
+	_, style = media.entryLine(level, marked, false, map[string]bool{"p": true})
+	if !strings.Contains(style, "\x1b[32m") || strings.Contains(style, editMarkColor) {
+		t.Fatalf("the browse mark is not the plain green: %q", style)
+	}
+}
+
 // TestEditModeDividersStayPut checks that entering the playlist edit mode
 // keeps the browse layout at every depth and terminal width: the same columns
 // at the same positions, so the dividers never move and only the theme color
@@ -555,5 +592,121 @@ func TestEditBackAtTopCancelsEdit(t *testing.T) {
 	media.editBack()
 	if media.editMode {
 		t.Fatal("the edit mode stayed open at the top level")
+	}
+}
+
+// TestEditModeSearchFiltersTheCurrentLevel checks that the search key inside
+// the playlist edit mode opens the filter input at every depth, the root
+// included, and the filter narrows the current level in place.
+//
+// TestEditModeSearchFiltersTheCurrentLevel 检查歌单编辑模式内的搜索键在任何
+// 深度都打开过滤输入框，根层在内，过滤就地收窄当前层。
+func TestEditModeSearchFiltersTheCurrentLevel(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	root := &media.levels[0]
+	root.setLevelEntries([]mediaEntry{
+		{name: "alpha", kind: mediaEntryPlaylist, trackID: 1},
+		{name: "beta", kind: mediaEntryPlaylist, trackID: 2},
+	})
+	media.editMode = true
+	media.editSel = make(map[string]bool)
+
+	media.HandleKey('/')
+	if media.searchMode != searchFilter {
+		t.Fatalf("search mode %d, want the filter input at the root", media.searchMode)
+	}
+	for _, r := range "alp" {
+		media.HandleKey(r)
+	}
+	time.Sleep(filterSettle)
+	drainActions(t, media.app)
+	level := media.currentLevel()
+	if len(level.entries) != 1 || level.entries[0].name != "alpha" {
+		t.Fatalf("filtered rows %v, want only alpha", level.entries)
+	}
+}
+
+// TestFooterKeepsResultHintsAfterSearch checks that the result messages of
+// the edit keys reach the footer while a filter query stays applied: the
+// search line joins the footer text instead of replacing it.
+//
+// TestFooterKeepsResultHintsAfterSearch 检查过滤查询仍生效时编辑键的结果消息
+// 能到页脚：搜索行并入页脚文本而不是替换它。
+func TestFooterKeepsResultHintsAfterSearch(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t, "song")
+	media.editMode = true
+	media.editSel = make(map[string]bool)
+	media.searchQuery = "abc"
+	media.setStatus("复制 3 项")
+
+	screen := captureMediaView(t, media)
+	if !strings.Contains(screen, "复制 3 项") {
+		t.Fatal("the result hint is missing from the footer")
+	}
+	if !strings.Contains(screen, "搜索") {
+		t.Fatal("the search line is missing from the footer")
+	}
+}
+
+// TestExitEditModeCancelsCreate checks that leaving the playlist edit mode
+// cancels the new-row input, so reopening the mode never starts inside the
+// create prompt.
+//
+// TestExitEditModeCancelsCreate 检查退出歌单编辑模式取消新建输入，
+// 重开模式永远不会停在新建提示里。
+func TestExitEditModeCancelsCreate(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	dir := t.TempDir()
+	media := newMediaTestPage(t)
+	media.editMode = true
+	media.editSel = make(map[string]bool)
+	media.levels = append(media.levels, mediaLevel{title: "local", dirPath: dir})
+
+	media.editCreate()
+	if !media.createActive {
+		t.Fatal("the local directory level did not open the create input")
+	}
+	media.exitEditMode()
+	if media.createActive {
+		t.Fatal("the create input survived the exit")
+	}
+	media.enterEditMode()
+	if media.createActive {
+		t.Fatal("the reopened edit mode started inside the create input")
+	}
+}
+
+// TestCreateInputEscCancels checks that the esc key closes the new-row input
+// and forgets its text without creating anything.
+//
+// TestCreateInputEscCancels 检查 esc 关闭新建输入并忘掉文字，
+// 不新建任何东西。
+func TestCreateInputEscCancels(t *testing.T) {
+	useEditTestConfig(t)
+	dir := t.TempDir()
+	media := newMediaTestPage(t)
+	media.editMode = true
+	media.editSel = make(map[string]bool)
+	media.levels = append(media.levels, mediaLevel{title: "local", dirPath: dir})
+
+	media.editCreate()
+	for _, r := range "abc" {
+		media.handleCreateKey(r)
+	}
+	media.handleCreateKey('\x1b')
+	if media.createActive {
+		t.Fatal("esc kept the create input open")
+	}
+	if media.createName != "" || media.createPos != 0 {
+		t.Fatalf("esc kept the typed name %q at %d", media.createName, media.createPos)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Fatalf("esc created %d rows, want none", len(entries))
 	}
 }

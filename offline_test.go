@@ -2,7 +2,8 @@ package main
 
 import (
 	"errors"
-	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,31 +12,30 @@ import (
 	"bm-online/ncm"
 )
 
-// TestDetectOfflineRefusedDial 检查连接被拒的地址判为无网络。
-func TestDetectOfflineRefusedDial(t *testing.T) {
-	if !detectOffline("127.0.0.1:1", time.Second) {
-		t.Fatal("a refused dial is not offline")
-	}
-}
+// TestProbeReachabilitySplitsAnswers checks that the probe separates an
+// answered root from a transport failure and that the first root decides the
+// session verdict while the others only widen the diagnosis.
+//
+// TestProbeReachabilitySplitsAnswers 检查探测把应答的根路径与传输失败分开，
+// 第一个根路径决定会话判定，其余根路径只拓宽故障定位。
+func TestProbeReachabilitySplitsAnswers(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer up.Close()
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	downURL := down.URL
+	down.Close()
 
-// TestDetectOfflineReachableAddress 检查能连通的地址判为有网络。
-func TestDetectOfflineReachableAddress(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Skipf("listen: %v", err)
+	first, anyAnswer := probeReachability([]string{up.URL, down.URL}, time.Second)
+	if !first || !anyAnswer {
+		t.Fatalf("first %v any %v, want both true with the first root answering", first, anyAnswer)
 	}
-	defer listener.Close()
-	go func() {
-		for {
-			conn, acceptErr := listener.Accept()
-			if acceptErr != nil {
-				return
-			}
-			conn.Close()
-		}
-	}()
-	if detectOffline(listener.Addr().String(), time.Second) {
-		t.Fatal("a reachable address is offline")
+	first, anyAnswer = probeReachability([]string{down.URL, up.URL}, time.Second)
+	if first || !anyAnswer {
+		t.Fatalf("first %v any %v, want only the other root answering", first, anyAnswer)
+	}
+	first, anyAnswer = probeReachability([]string{down.URL, downURL}, time.Second)
+	if first || anyAnswer {
+		t.Fatalf("first %v any %v, want both false with every root down", first, anyAnswer)
 	}
 }
 

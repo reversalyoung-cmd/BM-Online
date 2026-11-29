@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -63,15 +64,78 @@ const (
 	searchCatLyrics
 )
 
-// Search request sizing: the API serves at most 100 rows per request and
-// rejects larger limits, so one scope pages up to searchResultPages pages.
+// Search request sizing: the search asks one scope at a time like the FNE
+// search does and one page holds searchResultLimit rows, and one scope pages
+// up to searchResultPages pages. A failed fetch retries quietly every
+// searchRetryDelay and only reports the failure after searchFailNotice of
+// trying.
 //
-// 搜索请求规模：接口一次最多返回 100 行，更大的 limit 直接拒绝，
-// 因此一个范围最多翻到 searchResultPages 页。
+// 搜索请求规模：搜索一次只问一个范围，与 FNE 搜索一致，一页装
+// searchResultLimit 行，一个范围最多翻到 searchResultPages 页。抓取失败时
+// 每隔 searchRetryDelay 安静重试，试满 searchFailNotice 后才报告失败。
 const (
-	searchResultLimit = 100
+	searchResultLimit = 30
 	searchResultPages = 5
+	searchRetryDelay  = 3 * time.Second
+	searchFailNotice  = 20 * time.Second
 )
+
+// searchLinkPattern matches a NetEase share link that names one entity, the
+// way the FNE parseInput recognizes a pasted link.
+//
+// searchLinkPattern 匹配指向一个实体的网易云分享链接，
+// 与 FNE 的 parseInput 识别粘贴链接的方式一致。
+var searchLinkPattern = regexp.MustCompile(`music\.163\.com/.*?(?:song|album|playlist|artist)\?id=(\d+)`)
+
+// searchDirect names one entity the query points at directly: a share link or
+// a plain numeric id. A direct query skips the keyword fetch and opens the
+// entity at once.
+//
+// searchDirect 是查询直指的一个实体：分享链接或纯数字 id。
+// 直指查询跳过关键词抓取，立即打开该实体。
+type searchDirect struct {
+	kind int
+	id   int64
+}
+
+// parseSearchInput recognizes a direct query the way the FNE parseInput does:
+// a NetEase share link carries its own kind and a plain numeric id takes the
+// given search type. A keyword query reports no direct hit.
+//
+// parseSearchInput 按 FNE 的 parseInput 识别直指查询：网易云分享链接自带类型，
+// 纯数字 id 取给定的搜索类型。关键词查询不报直指命中。
+func parseSearchInput(text string, searchType int) *searchDirect {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	if m := searchLinkPattern.FindStringSubmatch(trimmed); m != nil {
+		kind := searchCatSongs
+		switch {
+		case strings.Contains(trimmed, "artist"):
+			kind = searchCatArtists
+		case strings.Contains(trimmed, "album"):
+			kind = searchCatAlbums
+		case strings.Contains(trimmed, "playlist"):
+			kind = searchCatPlaylists
+		}
+		id, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil {
+			return nil
+		}
+		return &searchDirect{kind: kind, id: id}
+	}
+	id, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	for _, r := range trimmed {
+		if r < '0' || r > '9' {
+			return nil
+		}
+	}
+	return &searchDirect{kind: searchType, id: id}
+}
 
 // fetchSearchGroupPage fetches one page of one result group and returns a
 // closure that appends the batch to the result data and records the group
@@ -214,22 +278,25 @@ func isDirEntry(kind int) bool {
 // mediaLevel 是树浏览器的一层：一列条目，带自己的光标与滚动窗口。
 // playlistID 标记歌单的歌曲层，非歌单歌曲层时为 0。
 // readonly 标记账号无法修改的歌单层。
+// pendingBrowse 挂着记忆的浏览位置，行到达后落位。
 type mediaLevel struct {
-	title        string
-	dirPath      string
-	playlistID   int64
-	readonly     bool
-	entries      []mediaEntry
-	base         []mediaEntry
-	filter       string
-	filterEngine *search.Engine
-	cursor       int
-	offset       int
-	isSearch     bool
-	searchGroup  bool
-	searchType   int
-	sorted       bool
-	pinAccount   bool
+	title         string
+	dirPath       string
+	playlistID    int64
+	readonly      bool
+	entries       []mediaEntry
+	base          []mediaEntry
+	filter        string
+	filterEngine  *search.Engine
+	cursor        int
+	offset        int
+	pendingBrowse *browsePosition
+	isSearch      bool
+	searchGroup   bool
+	searchType    int
+	accountList   bool
+	sorted        bool
+	pinAccount    bool
 }
 
 // setLevelEntries replaces the entries of a level and remembers the original
@@ -255,10 +322,11 @@ type Media struct {
 	client *ncm.Client
 	index  *onlineIndex
 
-	view    int
-	levels  []mediaLevel
-	status  string
-	loading bool
+	view          int
+	levels        []mediaLevel
+	browseHistory map[string]browsePosition
+	status        string
+	loading       bool
 
 	qrKey     string
 	qrCells   [][]bool
@@ -268,11 +336,19 @@ type Media struct {
 
 	searchMode     int
 	searchInputPos int
+	searchType     int
 	searchData     *onlineSearch
 	searchGen      int
 	filterGen      int
+	filterTimer    *time.Timer
+	createActive   bool
+	createName     string
+	createPos      int
+	createFolder   bool
+	createDir      string
 	searchWarmed   map[int64]bool
 	previewLoads   map[previewKey]*previewLoad
+	artistAlbums   map[int64]*previewLoad
 	previewBusy    map[string]bool
 	savedLevels    []mediaLevel
 	searchQuery    string
@@ -342,7 +418,21 @@ func NewMedia(app *App) *Media {
 		})
 	}
 	installCoverCache(app.onlineIndex)
+	installDownloadYield()
 	return media
+}
+
+// installDownloadYield makes a download part wait while the playing song
+// reports a thin buffer, so parallel downloads never starve the listener.
+//
+// installDownloadYield 让下载分片在正在播的歌报告缓冲不足时等待，
+// 并行下载不饿听者。
+func installDownloadYield() {
+	ncm.YieldToPlayback = func() {
+		for playbackBandwidth.thinNow() {
+			time.Sleep(streamPriorityPause)
+		}
+	}
 }
 
 // installCoverCache wires the download embed path to the cover cache the
@@ -516,10 +606,12 @@ func (o *Media) rebuildRoot() {
 			if root.cursor >= len(root.entries) {
 				root.cursor = max(len(root.entries)-1, 0)
 			}
+			return
 		}
+		o.levels = []mediaLevel{o.buildRootLevel()}
 		return
 	}
-	if len(o.levels) == 0 {
+	if len(o.levels) == 0 || o.levels[0].dirPath != "" {
 		root := mediaLevel{pinAccount: true}
 		root.setLevelEntries(o.rootEntries())
 		o.levels = []mediaLevel{root}
@@ -711,11 +803,16 @@ func (o *Media) HandleKey(key rune) (Page, bool, error) {
 	return nil, false, nil
 }
 
-// onlineSearch holds the result groups of the last online search.
+// onlineSearch holds the result groups of the last online search. The query
+// keeps the text the user typed and kw is the word the fetches send: a direct
+// query sends its entity id the way the FNE doSearch sends the id as kw.
 //
-// onlineSearch 保存最近一次在线搜索的结果分组。
+// onlineSearch 保存最近一次在线搜索的结果分组。query 保留用户输入的文本，
+// kw 是抓取实际发送的词：直指查询发送实体 id，与 FNE 的 doSearch 把 id
+// 当作 kw 发送一致。
 type onlineSearch struct {
 	query     string
+	kw        string
 	songs     []ncm.SongItem
 	artists   []ncm.ArtistItem
 	albums    []ncm.AlbumItem
@@ -724,6 +821,7 @@ type onlineSearch struct {
 	pages     [searchCatLyrics + 1]int
 	totals    [searchCatLyrics + 1]int
 	paging    [searchCatLyrics + 1]bool
+	failedAt  [searchCatLyrics + 1]time.Time
 }
 
 // previewKey names one album or artist row whose songs feed the preview
@@ -735,16 +833,79 @@ type previewKey struct {
 	trackID int64
 }
 
-// previewLoad is the song rows behind one album or artist row: the rows once
-// loaded, a fetch in flight and the time a failed fetch may run again.
+// previewLoad is the song rows behind one album or artist row: the name the
+// level takes, the rows once loaded, a fetch in flight, the waiters that take
+// the rows when the fetch lands and the time a failed fetch may run again.
 //
-// previewLoad 是一个专辑行或歌手行背后的曲目：载入后的行、在途抓取，
-// 以及失败抓取可再次运行的时间。
+// previewLoad 是一个专辑行或歌手行背后的曲目：层取用的名字、载入后的行、
+// 在途抓取、抓取落地时取行的等待者，以及失败抓取可再次运行的时间。
 type previewLoad struct {
+	name    string
 	rows    []mediaEntry
 	loaded  bool
 	flight  bool
 	retryAt time.Time
+	waiters []func(string, []mediaEntry, bool)
+}
+
+// levelID is the identity of one level on the stack: the playlist, the
+// directory and the title it opened with.
+//
+// levelID 是栈上一层的身份：它打开时的歌单、目录与标题。
+type levelID struct {
+	playlistID  int64
+	dirPath     string
+	title       string
+	searchType  int
+	searchGroup bool
+}
+
+// levelStamp identifies where an asynchronous level push started: the
+// identity of every level on the stack. A response that lands after the
+// stack changed never pushes a level and never replaces the playlist, so a
+// quick back never grows a lost level on the wrong parent.
+//
+// levelStamp 标识一次异步压层的起点：栈上每层的身份。层栈已变后落地的
+// 响应永不压层、也不替换播放列表，快速返回不会把丢掉的层长到错误父层上。
+type levelStamp struct {
+	levels []levelID
+}
+
+// levelStamp returns the identity of the current level stack.
+//
+// levelStamp 返回当前层栈的身份。
+func (o *Media) levelStamp() levelStamp {
+	ids := make([]levelID, len(o.levels))
+	for i, level := range o.levels {
+		ids[i] = levelID{
+			playlistID:  level.playlistID,
+			dirPath:     level.dirPath,
+			title:       level.title,
+			searchType:  level.searchType,
+			searchGroup: level.searchGroup,
+		}
+	}
+	return levelStamp{levels: ids}
+}
+
+// levelStampMatch reports whether the level stack still holds exactly the
+// levels the stamp recorded.
+//
+// levelStampMatch 报告层栈是否仍然恰好是印记记下的那些层。
+func (o *Media) levelStampMatch(stamp levelStamp) bool {
+	if len(o.levels) != len(stamp.levels) {
+		return false
+	}
+	for i, level := range o.levels {
+		if level.playlistID != stamp.levels[i].playlistID ||
+			level.dirPath != stamp.levels[i].dirPath ||
+			level.title != stamp.levels[i].title ||
+			level.searchType != stamp.levels[i].searchType ||
+			level.searchGroup != stamp.levels[i].searchGroup {
+			return false
+		}
+	}
+	return true
 }
 
 // handleSearchKey processes one key press while the search input is active.
@@ -848,6 +1009,20 @@ func (o *Media) startSearch() {
 	o.openOnlineSearch()
 }
 
+// startEditModeSearch opens the filter input inside the playlist edit mode.
+// The filter applies to the current level at every depth, the root included,
+// so the edit mode never leaves for the online search screen.
+//
+// startEditModeSearch 在歌单编辑模式内打开过滤输入框。过滤作用于任何深度的
+// 当前层，根层在内，编辑模式因此从不转到在线搜索屏。
+func (o *Media) startEditModeSearch() {
+	o.status = ""
+	level := o.currentLevel()
+	o.searchMode = searchFilter
+	o.searchQuery = level.filter
+	o.searchInputPos = len([]rune(level.filter))
+}
+
 // openOnlineSearch parks the tree and opens the online search screen with the
 // input active and an empty query, so every search starts fresh.
 //
@@ -915,29 +1090,61 @@ func (o *Media) closeFilterInput() {
 // the cursor on the best match.
 //
 // applyFilter 把输入框中的查询应用到当前层，并把光标放在最匹配的行上。
-// applyFilter starts one filter pass over the current level. The ranking
-// runs away from the UI thread and streams its matches back in batches, so
-// typing never waits for the whole level and rows appear as they are found.
-// A newer keystroke drops the pass of the older query.
+// filterSettle is the pause one filter pass waits for, so half typed queries
+// never cost a pass and typing stays light.
 //
-// applyFilter 启动一次当前层的过滤。评分在 UI 线程之外跑，匹配分批流回，
-// 输入不等待整层，行找到即显示。新的击键丢弃旧查询的那一轮。
+// filterSettle 是一次过滤前的停顿，打到一半的查询不付代价，输入保持轻快。
+const filterSettle = 60 * time.Millisecond
+
+// applyFilter schedules one filter pass over the current level after a short
+// pause. The ranking runs away from the UI thread and streams its matches back
+// in batches; the index of a level is built once and reused, so a keystroke
+// only re-scores. The pass belongs to the level filter input, never to the
+// online search which runs on enter alone.
+//
+// applyFilter 在短暂停顿后安排一次当前层的过滤。评分在 UI 线程之外跑，匹配
+// 分批流回；一层的索引只建一次重复用，击键只做评分。这次过滤只属于层级过滤
+// 输入，与只在回车后才跑的在线搜索无关。
 func (o *Media) applyFilter() {
 	level := o.currentLevel()
 	level.filter = o.searchQuery
-	o.filterGen++
-	gen := o.filterGen
-	query := level.filter
-	if query == "" {
+	if level.filter == "" {
+		o.filterGen++
+		level.filterEngine = nil
 		o.rebuildLevelEntries(level, false)
 		return
 	}
+	if o.filterTimer != nil {
+		o.filterTimer.Stop()
+	}
+	o.filterTimer = time.AfterFunc(filterSettle, func() {
+		o.app.enqueueAction(o.runLevelFilter)
+	})
+}
+
+// runLevelFilter starts the ranking pass of the current level and streams its
+// matches back. The index is reused while the row count holds and rebuilt in
+// the worker when it went stale.
+//
+// runLevelFilter 启动当前层的评分并流回匹配。行数未变就复用索引，
+// 过期时在工作线程重建。
+func (o *Media) runLevelFilter() {
+	level := o.currentLevel()
+	query := level.filter
+	if query == "" {
+		return
+	}
+	o.filterGen++
+	gen := o.filterGen
 	full := append([]mediaEntry(nil), levelSource(level)...)
 	level.entries = nil
 	level.cursor = 0
 	level.offset = 0
+	engine := level.filterEngine
 	go func() {
-		engine := newLevelSearchEngine(full)
+		if engine == nil || engine.DocCount() != len(full) {
+			engine = newLevelSearchEngine(full)
+		}
 		prepared := engine.Prepare(query)
 		type scoredEntry struct {
 			entry mediaEntry
@@ -963,12 +1170,13 @@ func (o *Media) applyFilter() {
 				level := o.currentLevel()
 				if done {
 					level.entries = sorted
+					level.filterEngine = engine
 				} else {
 					level.entries = append(level.entries, rows...)
 				}
 				level.cursor = min(level.cursor, max(len(level.entries)-1, 0))
 				level.offset = min(level.offset, level.cursor)
-				o.redraw()
+				o.app.requestRedraw()
 			})
 		}
 		scanned := 0
@@ -979,7 +1187,7 @@ func (o *Media) applyFilter() {
 				stream = append(stream, entry)
 			}
 			scanned++
-			if len(stream) >= 64 || scanned%4096 == 0 {
+			if len(stream) >= 200 || scanned%4096 == 0 {
 				flush(false)
 			}
 		}
@@ -1085,51 +1293,132 @@ func (o *Media) rebuildLevelEntries(level *mediaLevel, keepCursor bool) {
 // submitOnlineSearch 呈现一个查询。缓存里已有的查询立即显示结果，
 // 该搜索的抓取继续活着；换了查询才丢弃旧缓存并重新抓取。
 // 同一查询再搜立即出结果，缓存只在新搜索取代它时才消亡。
+// submitOnlineSearch runs one search of the query the way the FNE doSearch
+// works: a direct link or numeric id opens its entity at once, and a keyword
+// fetches the scope under the cursor alone, one request at a time.
+//
+// submitOnlineSearch 按 FNE 的 doSearch 执行一次查询搜索：直指链接或数字 id
+// 立即打开其实体，关键词则只抓光标处的范围，一次一个请求。
 func (o *Media) submitOnlineSearch(query string) {
 	if strings.TrimSpace(query) == "" {
 		return
+	}
+	scope := searchScopeLevel(uiText("Search: ", "搜索: ") + query)
+	scope.cursor = o.searchType
+	o.levels = []mediaLevel{scope}
+	direct := parseSearchInput(query, o.searchType)
+	kw := query
+	if direct != nil {
+		kw = strconv.FormatInt(direct.id, 10)
 	}
 	data := o.searchData
 	fresh := data == nil || data.query != query
 	if fresh {
 		o.clearSearchCache()
-		data = &onlineSearch{query: query}
+		data = &onlineSearch{query: query, kw: kw}
 		o.searchData = data
 	}
-	o.levels = []mediaLevel{searchScopeLevel(uiText("Search: ", "搜索: ") + query)}
+	if direct != nil {
+		switch direct.kind {
+		case searchCatAlbums:
+			o.openAlbum(mediaEntry{name: query, kind: mediaEntryAlbum, trackID: direct.id}, false)
+			return
+		case searchCatArtists:
+			o.openArtistAlbums(direct.id, query)
+			return
+		}
+	}
 	if !fresh {
 		o.setStatus("")
+	} else {
+		o.setStatus(uiText("Searching: ", "搜索中：") + query)
+	}
+	o.fetchSearchGroupFirst(o.searchType)
+}
+
+// fetchSearchGroupFirst fetches page zero of one result group when no page
+// landed yet and merges it like a paged fetch. Every group fetches alone, so
+// moving the scope cursor starts the search of that group the way the FNE tab
+// switch followed by one search runs one request.
+//
+// fetchSearchGroupFirst 在一个结果组一页都未到达时抓取其首页，
+// 并像分页抓取一样合并。每组单独抓取，因此移动范围光标就开搜该组，
+// 相当于 FNE 切标签后跟一次搜索，只发一个请求。
+func (o *Media) fetchSearchGroupFirst(searchType int) {
+	data := o.searchData
+	if data == nil || data.pages[searchType] != 0 || data.paging[searchType] {
 		return
 	}
-	o.setStatus(uiText("Searching: ", "搜索中：") + query)
+	data.paging[searchType] = true
 	gen := o.searchGen
-	remaining := 5
-	finish := func() {
-		remaining--
-		if remaining > 0 {
-			return
-		}
-		if len(data.songs)+len(data.artists)+len(data.albums)+len(data.playlists)+len(data.lyrics) == 0 {
-			if o.view == onlineViewSearch {
-				o.setStatus(uiText("No results for ", "没有搜索结果：") + data.query)
+	query := data.kw
+	go func() {
+		fill := o.fetchSearchGroupPage(searchType, query, 0)
+		o.app.enqueueAction(func() {
+			if !o.mergeSearchResult(gen, data, fill) {
+				return
 			}
-			return
-		}
-		o.warmSearchPlaylists()
-	}
-	for _, searchType := range [...]int{searchCatSongs, searchCatArtists, searchCatAlbums, searchCatPlaylists, searchCatLyrics} {
-		go func(searchType int) {
-			fill := o.fetchSearchGroupPage(searchType, query, 0)
-			o.app.enqueueAction(func() {
-				if !o.mergeSearchResult(gen, data, fill) {
-					return
-				}
+			data.paging[searchType] = false
+			if fill != nil {
 				data.pages[searchType] = 1
+				data.failedAt[searchType] = time.Time{}
 				o.refreshSearchGroup(searchType)
-				finish()
-				o.redraw()
-			})
-		}(searchType)
+				o.finishSearchGroup(data, searchType)
+			} else {
+				o.failSearchGroup(data, searchType, 0)
+			}
+			o.app.requestRedraw()
+		})
+	}()
+}
+
+// failSearchGroup records one failed page fetch of a result group and keeps
+// trying: the same page fetches again after searchRetryDelay and the status
+// bar reports the failure only once the streak runs searchFailNotice long,
+// so the screen keeps loading quietly before it complains. The first landed
+// row repaints the preview at once.
+//
+// failSearchGroup 记录一个结果组一页抓取的失败并保持重试：同一页隔
+// searchRetryDelay 再抓，连续失败满 searchFailNotice 后状态栏才报告失败，
+// 屏幕先安静地加载。第一批落地的行立即重画预览。
+func (o *Media) failSearchGroup(data *onlineSearch, searchType, page int) {
+	now := time.Now()
+	if data.failedAt[searchType].IsZero() {
+		data.failedAt[searchType] = now
+	}
+	if now.Sub(data.failedAt[searchType]) >= searchFailNotice {
+		o.setStatus(uiText("Search fetch failed, retrying…", "搜索抓取失败，自动重试中…"))
+	}
+	gen := o.searchGen
+	time.AfterFunc(searchRetryDelay, func() {
+		o.app.enqueueAction(func() {
+			if gen != o.searchGen {
+				return
+			}
+			if page == 0 {
+				o.fetchSearchGroupFirst(searchType)
+				return
+			}
+			o.loadMoreSearch(searchType)
+		})
+	})
+}
+
+// finishSearchGroup runs the closeout of one landed result group: an empty
+// group reports no result and the playlist group warms its playlists.
+//
+// finishSearchGroup 执行一个结果组到达后的收尾：空组报告无结果，
+// 歌单组预热它的歌单。
+func (o *Media) finishSearchGroup(data *onlineSearch, searchType int) {
+	_, entries := o.searchCategoryEntries(searchType)
+	if len(entries) == 0 {
+		if o.view == onlineViewSearch {
+			o.setStatus(uiText("No results for ", "没有搜索结果：") + data.query)
+		}
+		return
+	}
+	if searchType == searchCatPlaylists {
+		o.warmSearchPlaylists()
 	}
 }
 
@@ -1182,7 +1471,7 @@ func (o *Media) loadMoreSearch(searchType int) {
 	data := o.searchData
 	data.paging[searchType] = true
 	gen := o.searchGen
-	query := data.query
+	query := data.kw
 	go func() {
 		fill := o.fetchSearchGroupPage(searchType, query, page)
 		o.app.enqueueAction(func() {
@@ -1192,9 +1481,12 @@ func (o *Media) loadMoreSearch(searchType int) {
 			data.paging[searchType] = false
 			if fill != nil {
 				data.pages[searchType] = page + 1
+				data.failedAt[searchType] = time.Time{}
 				o.refreshSearchGroup(searchType)
+			} else {
+				o.failSearchGroup(data, searchType, page)
 			}
-			o.redraw()
+			o.app.requestRedraw()
 		})
 	}()
 }
@@ -1245,7 +1537,7 @@ func (o *Media) warmSearchPlaylists() {
 		sem <- struct{}{}
 		o.index.FetchTracks(o.client, id, func(idxPlaylist, error) {
 			<-sem
-			o.app.enqueueAction(func() { o.redraw() })
+			o.app.requestRedraw()
 		})
 	}
 }
@@ -1323,6 +1615,8 @@ func (o *Media) searchCategoryEntries(searchType int) (string, []mediaEntry) {
 //
 // pushSearchCategory 打开在线搜索的一个结果分组。
 func (o *Media) pushSearchCategory(searchType int) {
+	o.searchType = searchType
+	o.fetchSearchGroupFirst(searchType)
 	title, entries := o.searchCategoryEntries(searchType)
 	loading := o.searchData != nil && o.searchData.pages[searchType] == 0
 	if len(entries) == 0 && !loading {
@@ -1378,65 +1672,146 @@ func (o *Media) playListStart(entries []mediaEntry) {
 }
 
 // openAlbum loads the songs of one album: replacing the playlist plays from
-// the start, the layer keys only open the song list.
+// the start, the layer keys only open the song list. The rows come from the
+// shared cache the preview column fills, so a revisit opens at once, and a
+// response that lands after the level stack changed only fills the cache.
 //
 // openAlbum 加载专辑的歌曲：替换播放列表时从头播放，进入键只打开歌曲列表。
+// 行来自预览列填充的共享缓存，再访立即打开，层栈已变后落地的响应只填缓存。
 func (o *Media) openAlbum(entry mediaEntry, replace bool) {
 	if o.loading {
 		return
 	}
 	o.loading = true
+	stamp := o.levelStamp()
 	o.setStatus(uiText("Loading: ", "加载：") + entry.name)
-	go func() {
-		_, songs, err := o.client.AlbumDetail(entry.trackID)
-		o.app.enqueueAction(func() {
-			o.loading = false
-			if err != nil {
-				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + err.Error())
-				return
-			}
-			entries := o.searchSongEntries(songs)
-			o.cachePreviewRows(entry, entries)
-			if replace {
-				o.replacePlaylistWith(entries)
-				o.setStatus(fmt.Sprintf(uiText("%s · %d songs", "%s · %d 首"), entry.name, len(entries)))
-				o.playListStart(entries)
-				o.redraw()
-				return
-			}
-			level := mediaLevel{title: entry.name}
-			level.setLevelEntries(entries)
-			o.levels = append(o.levels, level)
-			o.warmCursorEntry()
+	o.loadEntityRows(entry, func(name string, rows []mediaEntry, ok bool) {
+		o.loading = false
+		if !ok {
+			o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name)
+			o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name)
+			return
+		}
+		if name == "" {
+			name = entry.name
+		}
+		if !o.levelStampMatch(stamp) {
+			return
+		}
+		if replace {
+			o.replacePlaylistWith(rows)
+			o.setStatus(fmt.Sprintf(uiText("%s · %d songs", "%s · %d 首"), name, len(rows)))
+			o.playListStart(rows)
 			o.redraw()
-		})
-	}()
+			return
+		}
+		level := mediaLevel{title: name}
+		level.setLevelEntries(rows)
+		o.restoreBrowse(&level)
+		o.levels = append(o.levels, level)
+		o.warmCursorEntry()
+		o.redraw()
+	})
 }
 
-// openArtist opens the hot songs of one artist as the next level.
+// openArtist opens the hot songs of one artist as the next level. The rows
+// come from the shared cache the preview column fills, so a revisit opens at
+// once, and a response that lands after the level stack changed only fills
+// the cache.
 //
-// openArtist 把一位歌手的热门歌曲作为下一层打开。
+// openArtist 把一位歌手的热门歌曲作为下一层打开。行来自预览列填充的共享
+// 缓存，再访立即打开，层栈已变后落地的响应只填缓存。
 func (o *Media) openArtist(entry mediaEntry) {
 	if o.loading {
 		return
 	}
 	o.loading = true
+	stamp := o.levelStamp()
 	o.setStatus(uiText("Loading: ", "加载：") + entry.name)
+	o.loadEntityRows(entry, func(_ string, rows []mediaEntry, ok bool) {
+		o.loading = false
+		if !ok {
+			o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name)
+			o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name)
+			return
+		}
+		if !o.levelStampMatch(stamp) {
+			return
+		}
+		level := mediaLevel{title: entry.name}
+		level.setLevelEntries(rows)
+		o.restoreBrowse(&level)
+		o.levels = append(o.levels, level)
+		o.warmCursorEntry()
+		o.redraw()
+	})
+}
+
+// openArtistAlbums opens the albums of one artist as an album level, the FNE
+// loadArtistAlbums behavior a direct artist link or numeric id runs. The
+// level takes the artist name from the fetched albums, a revisit opens at
+// once from the cache and a response that lands after the level stack
+// changed only fills the cache.
+//
+// openArtistAlbums 把一位歌手的专辑作为专辑层打开，即直指歌手链接或数字 id
+// 执行的 FNE loadArtistAlbums 行为。层标题取自抓回的专辑里的歌手名，再访从
+// 缓存立即打开，层栈已变后落地的响应只填缓存。
+func (o *Media) openArtistAlbums(id int64, label string) {
+	if o.loading {
+		return
+	}
+	o.loading = true
+	stamp := o.levelStamp()
+	o.setStatus(uiText("Loading: ", "加载：") + label)
+	if o.artistAlbums == nil {
+		o.artistAlbums = make(map[int64]*previewLoad)
+	}
+	load := o.artistAlbums[id]
+	if load == nil {
+		load = &previewLoad{}
+		o.artistAlbums[id] = load
+	}
+	open := func() {
+		o.loading = false
+		if !o.levelStampMatch(stamp) {
+			return
+		}
+		name := label
+		if load.name != "" {
+			name = load.name
+		}
+		level := mediaLevel{title: name}
+		level.setLevelEntries(load.rows)
+		o.restoreBrowse(&level)
+		o.levels = append(o.levels, level)
+		o.warmCursorEntry()
+		o.redraw()
+	}
+	if load.loaded {
+		open()
+		return
+	}
 	go func() {
-		songs, err := o.client.ArtistHotSongs(entry.trackID)
+		albums, err := o.client.ArtistAlbums(id)
 		o.app.enqueueAction(func() {
-			o.loading = false
 			if err != nil {
-				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + err.Error())
+				o.loading = false
+				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + label)
+				o.setStatus(uiText("Failed to load: ", "加载失败：") + label)
 				return
 			}
-			entries := o.searchSongEntries(songs)
-			o.cachePreviewRows(entry, entries)
-			level := mediaLevel{title: entry.name}
-			level.setLevelEntries(entries)
-			o.levels = append(o.levels, level)
-			o.warmCursorEntry()
-			o.redraw()
+			name := label
+			entries := make([]mediaEntry, 0, len(albums))
+			for _, album := range albums {
+				if album.Artist != "" {
+					name = album.Artist
+				}
+				entries = append(entries, mediaEntry{name: album.Name, kind: mediaEntryAlbum, trackID: album.ID})
+			}
+			load.name = name
+			load.rows = entries
+			load.loaded = true
+			open()
 		})
 	}()
 }
@@ -1507,6 +1882,68 @@ func keepMediaCursor(level *mediaLevel, before mediaEntry, had bool) {
 	level.offset = min(level.offset, level.cursor)
 }
 
+// browsePosition remembers where a level was scrolled to and which row the
+// cursor sat on, so re-entering the level shows the same window.
+//
+// browsePosition 记住一层的滚动窗口与光标所在行，重新进入该层时恢复同一窗口。
+type browsePosition struct {
+	cursor int
+	offset int
+}
+
+// rememberBrowse records the browse position of a level that leaves the tree.
+// Search levels are not remembered because their rows change with every query.
+//
+// rememberBrowse 记录离开树的层的浏览位置。搜索层不记忆，它的行随查询变化。
+func (o *Media) rememberBrowse(level mediaLevel) {
+	if level.isSearch || level.searchGroup {
+		return
+	}
+	if o.browseHistory == nil {
+		o.browseHistory = make(map[string]browsePosition)
+	}
+	o.browseHistory[editLevelKey(level)] = browsePosition{cursor: level.cursor, offset: level.offset}
+}
+
+// queueBrowse hangs the remembered browse position of one level onto it. The
+// position lands when applyBrowse runs on the level.
+//
+// queueBrowse 把记忆的浏览位置挂到一层上，applyBrowse 在该层上运行时落位。
+func (o *Media) queueBrowse(level *mediaLevel) {
+	pos, ok := o.browseHistory[editLevelKey(*level)]
+	if !ok {
+		return
+	}
+	pending := pos
+	level.pendingBrowse = &pending
+}
+
+// restoreBrowse lands a freshly built level on its remembered browse
+// position at once. It serves the builders whose rows are already in; a
+// level whose rows arrive later queues the position and lands in applyBrowse.
+//
+// restoreBrowse 让新建的层立刻落在记忆的浏览位置上。它服务行已就位的构建方；
+// 行晚到的层挂起位置，由 applyBrowse 落位。
+func (o *Media) restoreBrowse(level *mediaLevel) {
+	o.queueBrowse(level)
+	applyBrowse(level)
+}
+
+// applyBrowse lands a level on its queued browse position once. The cursor
+// clamps to the row count and the scroll window clamps under the cursor.
+//
+// applyBrowse 让一层落在挂起的浏览位置上，只落一次。光标按行数收缩，
+// 滚动窗口收在光标之下。
+func applyBrowse(level *mediaLevel) {
+	if level.pendingBrowse == nil {
+		return
+	}
+	pos := *level.pendingBrowse
+	level.pendingBrowse = nil
+	level.cursor = min(pos.cursor, max(len(level.entries)-1, 0))
+	level.offset = min(pos.offset, level.cursor)
+}
+
 // cycleSortMode applies the sort key to the current level only. Local levels
 // cycle the remembered sort mode. Online levels switch between their own
 // order and name order. No other level moves.
@@ -1555,6 +1992,12 @@ func (o *Media) moveCursor(delta int) {
 		return
 	}
 	level.cursor = (level.cursor + delta + len(level.entries)) % len(level.entries)
+	if level.isSearch {
+		if entry, ok := o.cursorEntry(); ok && entry.kind == mediaEntrySearchCat {
+			o.searchType = entry.searchType
+			o.fetchSearchGroupFirst(entry.searchType)
+		}
+	}
 	o.prefetchPreview()
 	o.warmCursorEntry()
 	o.maybePageSearch(level)
@@ -1584,7 +2027,7 @@ func (o *Media) previewListing(path string) ([]mediaEntry, bool) {
 					o.previewListings = make(map[string][]mediaEntry)
 				}
 				o.previewListings[path] = entries
-				o.redraw()
+				o.app.requestRedraw()
 			})
 		}()
 	}
@@ -1634,7 +2077,7 @@ func (o *Media) prefetchPreview() {
 			return
 		}
 		o.index.FetchTracks(o.client, entry.trackID, func(idxPlaylist, error) {
-			o.app.enqueueAction(func() { o.redraw() })
+			o.app.requestRedraw()
 		})
 	case mediaEntryAlbum, mediaEntryArtist:
 		o.prefetchPreviewTracks(entry)
@@ -1648,6 +2091,22 @@ func (o *Media) prefetchPreview() {
 // prefetchPreviewTracks 为专辑行或歌手行加载预览列的曲目。
 // 失败的抓取静音 fetchRetryAfter 后再跑，被限流的一阵请求能自行恢复。
 func (o *Media) prefetchPreviewTracks(entry mediaEntry) {
+	o.loadEntityRows(entry, func(string, []mediaEntry, bool) {
+		o.app.requestRedraw()
+	})
+}
+
+// loadEntityRows hands the song rows of one album or artist to the callback:
+// the cached rows at once on a hit and one shared background fetch on a miss.
+// The fetch serves every waiter, so the preview column and the level opening
+// share one request and a row the cursor hovered never fetches twice. The
+// callback runs on the main thread and reports failure with ok == false.
+//
+// loadEntityRows 把一个专辑或歌手的歌曲行交给回调：命中时立即给缓存行，
+// 未命中启动一次共享的后台抓取。该抓取服务全部等待者，预览列与打开层
+// 共用一次请求，光标停留过的行永不抓两次。回调在主线程运行，
+// 失败时 ok 为 false。
+func (o *Media) loadEntityRows(entry mediaEntry, take func(string, []mediaEntry, bool)) {
 	key := previewKey{kind: entry.kind, trackID: entry.trackID}
 	if o.previewLoads == nil {
 		o.previewLoads = make(map[previewKey]*previewLoad)
@@ -1657,41 +2116,53 @@ func (o *Media) prefetchPreviewTracks(entry mediaEntry) {
 		load = &previewLoad{}
 		o.previewLoads[key] = load
 	}
-	if load.loaded || load.flight || time.Now().Before(load.retryAt) {
+	if load.loaded {
+		take(load.name, load.rows, true)
+		return
+	}
+	if time.Now().Before(load.retryAt) {
+		take("", nil, false)
+		return
+	}
+	load.waiters = append(load.waiters, take)
+	if load.flight {
 		return
 	}
 	load.flight = true
 	go func() {
+		var name string
 		var songs []ncm.SongItem
 		var err error
 		if entry.kind == mediaEntryAlbum {
-			_, songs, err = o.client.AlbumDetail(entry.trackID)
+			var album *ncm.AlbumItem
+			album, songs, err = o.client.AlbumDetail(entry.trackID)
+			if album != nil {
+				name = album.Name
+			}
 		} else {
 			songs, err = o.client.ArtistHotSongs(entry.trackID)
 		}
 		o.app.enqueueAction(func() {
 			load.flight = false
 			if err == nil {
+				load.name = name
 				load.rows = o.searchSongEntries(songs)
 				load.loaded = true
 			} else {
 				load.retryAt = time.Now().Add(fetchRetryAfter)
 			}
-			o.redraw()
+			waiters := load.waiters
+			load.waiters = nil
+			for _, waiter := range waiters {
+				if err == nil {
+					waiter(load.name, load.rows, true)
+				} else {
+					waiter("", nil, false)
+				}
+			}
+			o.app.requestRedraw()
 		})
 	}()
-}
-
-// cachePreviewRows stores the song rows one album or artist row shows in the
-// preview column and in its opened level.
-//
-// cachePreviewRows 保存一个专辑行或歌手行在预览列与打开层里显示的曲目行。
-func (o *Media) cachePreviewRows(entry mediaEntry, rows []mediaEntry) {
-	key := previewKey{kind: entry.kind, trackID: entry.trackID}
-	if o.previewLoads == nil {
-		o.previewLoads = make(map[previewKey]*previewLoad)
-	}
-	o.previewLoads[key] = &previewLoad{rows: rows, loaded: true}
 }
 
 // escapeBack steps one level outward and reports whether a step happened.
@@ -1758,11 +2229,14 @@ func (o *Media) navExitDir() {
 }
 
 // popLevel drops the current level when a deeper level exists and reports
-// whether it dropped one.
+// whether it dropped one. The dropped level leaves its browse position in
+// the memory, so entering it again lands on the same rows.
 //
-// popLevel 在还有更深的层时弹出当前层，并报告是否弹出了层。
+// popLevel 在还有更深的层时弹出当前层，并报告是否弹出了层。弹出的层把浏览
+// 位置留在记忆里，再次进入落在原来的行上。
 func (o *Media) popLevel() bool {
 	if len(o.levels) > 1 {
+		o.rememberBrowse(o.levels[len(o.levels)-1])
 		o.levels = o.levels[:len(o.levels)-1]
 		return true
 	}
@@ -1853,8 +2327,9 @@ func (o *Media) pushPlaylists(entry mediaEntry) {
 		}
 		entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned})
 	}
-	level := mediaLevel{title: entry.name}
+	level := mediaLevel{title: entry.name, accountList: true}
 	level.setLevelEntries(entries)
+	o.restoreBrowse(&level)
 	o.levels = append(o.levels, level)
 	o.warmCursorEntry()
 }
@@ -1940,6 +2415,9 @@ func (o *Media) applyLocalLevelScans(slots []localLevelScan) bool {
 			continue
 		}
 		if !slot.exists {
+			for _, dropped := range o.levels[slot.index:] {
+				o.rememberBrowse(dropped)
+			}
 			o.levels = o.levels[:slot.index]
 			delete(o.previewListings, slot.dirPath)
 			changed = true
@@ -1951,6 +2429,7 @@ func (o *Media) applyLocalLevelScans(slots []localLevelScan) bool {
 		}
 		level.setLevelEntries(slot.entries)
 		o.rebuildLevelEntries(level, true)
+		applyBrowse(level)
 		changed = true
 	}
 	return changed
@@ -1972,6 +2451,7 @@ func (o *Media) pushLocalLevel(entry mediaEntry) {
 	}
 	level := mediaLevel{title: entry.name, dirPath: entry.path}
 	level.setLevelEntries([]mediaEntry{{name: uiText("Loading...", "加载中..."), kind: mediaEntryLoading}})
+	o.queueBrowse(&level)
 	o.levels = append(o.levels, level)
 	slots := []localLevelScan{{index: len(o.levels) - 1, dirPath: entry.path, needMtime: o.sortMode != 0}}
 	go func() {
@@ -2049,12 +2529,17 @@ func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 		return
 	}
 	o.loading = true
+	stamp := o.levelStamp()
 	o.setStatus(uiText("Loading: ", "加载：") + entry.name)
 	o.index.FetchTracks(o.client, entry.trackID, func(pl idxPlaylist, err error) {
 		o.app.enqueueAction(func() {
 			o.loading = false
 			if err != nil {
-				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + err.Error())
+				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name)
+				o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name)
+				return
+			}
+			if !o.levelStampMatch(stamp) {
 				return
 			}
 			o.enterLoaded(entry.name, pl, replace, entry.readonly)
@@ -2074,6 +2559,7 @@ func (o *Media) enterLoaded(title string, pl idxPlaylist, replace bool, readonly
 	if !replace {
 		level := mediaLevel{title: title, playlistID: pl.id, readonly: readonly}
 		level.setLevelEntries(entries)
+		o.restoreBrowse(&level)
 		o.levels = append(o.levels, level)
 		o.warmCursorEntry()
 		return
@@ -2100,18 +2586,18 @@ func (o *Media) replacePlaylistWith(entries []mediaEntry) {
 	o.commitPlaylist(paths)
 }
 
-// selectAdvance moves the cursor one row down without wrapping, so pressing
-// space on row after row selects one song after another. It is the selection
-// flow of the original BM library.
+// selectAdvance moves the cursor one row down and wraps back to the top at
+// the end of the level, so pressing space row after row walks the whole level
+// in a loop.
 //
-// selectAdvance 把光标下移一行不循环，空格逐行按下去就逐行选中，
-// 沿用原版 BM 媒体库的选择流。
+// selectAdvance 把光标下移一行，到层尾绕回顶部，空格逐行按下去绕整层循环。
 func (o *Media) selectAdvance() {
 	level := o.currentLevel()
-	if level.cursor < len(level.entries)-1 {
-		level.cursor++
-		o.prefetchPreview()
+	if len(level.entries) == 0 {
+		return
 	}
+	level.cursor = (level.cursor + 1) % len(level.entries)
+	o.prefetchPreview()
 }
 
 // toggleCursor adds or removes the songs of the entry under the cursor. On a
@@ -2127,9 +2613,9 @@ func (o *Media) toggleCursor() {
 	}
 	switch entry.kind {
 	case mediaEntrySong:
-		o.selectAdd(entry.track.path)
+		o.toggleTracks([]idxTrack{entry.track})
 	case mediaEntryLocalFile:
-		o.selectAdd(entry.path)
+		o.togglePaths([]string{entry.path})
 	case mediaEntryPlaylist:
 		pl := o.index.Playlist(entry.trackID)
 		if pl == nil || !pl.loaded {
@@ -2175,22 +2661,6 @@ func (o *Media) toggleTracks(tracks []idxTrack) {
 		paths = append(paths, track.path)
 	}
 	o.togglePaths(paths)
-}
-
-// selectAdd adds one song to the playlist. A song already inside stays and
-// gets a hint instead of being dropped, so building a list with the select
-// key can never lose rows; removing songs lives on the playlist page.
-//
-// selectAdd 把一首歌加入播放列表。已在列表的歌保持不动并给出提示，
-// 用选择键组列表不会丢行；移除歌曲在播放列表页进行。
-func (o *Media) selectAdd(path string) {
-	o.status = ""
-	set := o.playlistSet()
-	if set[path] {
-		o.setStatus(uiText("Already in the playlist", "已在播放列表"))
-		return
-	}
-	o.commitPlaylist(append(append([]string(nil), o.app.Playlist...), path))
 }
 
 // togglePaths flips the playlist membership of a batch of paths: when every

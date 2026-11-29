@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -254,6 +255,187 @@ func lyricCachePath(id int64) string {
 	return filepath.Join(userCacheDir(), "BM-online", "index", indexLyricDir, strconv.FormatInt(id, 10)+".tsv")
 }
 
+// localSongMeta is the identity of one local song used to find its lyrics
+// online: the artist, the title, the album and the length in seconds.
+//
+// localSongMeta 是本地歌曲在线找歌词用的身份：歌手、歌名、专辑与秒长。
+type localSongMeta struct {
+	artist  string
+	title   string
+	album   string
+	seconds int
+}
+
+// localSongIdentity reads the identity of one local song from its tags and
+// falls back to the file name split. The length comes from the caller, which
+// holds the playing stream.
+//
+// localSongIdentity 从标签读取本地歌曲的身份，读不到就用文件名拆分。
+// 秒长来自调用方，它握着播放流。
+func localSongIdentity(path string, seconds int) localSongMeta {
+	meta := localSongMeta{seconds: seconds}
+	if f, err := os.Open(path); err == nil {
+		if m, err := tag.ReadFrom(f); err == nil {
+			meta.title = strings.TrimSpace(m.Title())
+			meta.artist = strings.TrimSpace(m.Artist())
+			meta.album = strings.TrimSpace(m.Album())
+		}
+		f.Close()
+	}
+	if meta.title == "" {
+		base := filepath.Base(path)
+		if artist, title, _, ok := songNameParts(base); ok {
+			meta.artist = artist
+			meta.title = title
+		} else {
+			meta.title = strings.TrimSuffix(base, filepath.Ext(base))
+		}
+	}
+	return meta
+}
+
+// lyricMatchMin is the score one candidate must reach before its lyrics count
+// as the song's own. A weak match shows nothing rather than a stranger's
+// words.
+//
+// lyricMatchMin 是候选歌词算作本歌所需的最低分。弱匹配宁可空着，
+// 也不上陌生人的词。
+const lyricMatchMin = 3
+
+// scoreLyricMatch rates one online candidate against the identity of a local
+// song: the artist and the title carry two points each, the album one and a
+// length within three seconds one.
+//
+// scoreLyricMatch 按本地歌的身份给在线候选打分：歌手与歌名各两分，
+// 专辑一分，秒长差不超过 3 秒加一分。
+func scoreLyricMatch(meta localSongMeta, song ncm.SongItem) int {
+	score := 0
+	if meta.artist != "" && containsFold(song.Artists, meta.artist) {
+		score += 2
+	}
+	if meta.title != "" && containsFold(song.Name, meta.title) {
+		score += 2
+	}
+	if meta.album != "" && containsFold(song.Album, meta.album) {
+		score++
+	}
+	if meta.seconds > 0 && song.Duration > 0 {
+		delta := meta.seconds - int(song.Duration/1000)
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta <= 3 {
+			score++
+		}
+	}
+	return score
+}
+
+// containsFold reports whether one string contains the other ignoring case.
+//
+// containsFold 报告一个字符串是否包含另一个，忽略大小写。
+func containsFold(haystack, needle string) bool {
+	return strings.Contains(strings.ToLower(haystack), strings.ToLower(needle))
+}
+
+// localLyricMapPath returns the file that remembers which online song one
+// local file matched, so the next play reads the cache without a new search.
+//
+// localLyricMapPath 返回记住本地文件命中哪首在线歌曲的文件，
+// 下次播放直接读缓存，不再重搜。
+func localLyricMapPath() string {
+	return filepath.Join(userCacheDir(), "BM-online", "index", indexLyricDir, "local_map.json")
+}
+
+// loadLocalLyricID returns the online song id one local file matched earlier.
+//
+// loadLocalLyricID 返回一个本地文件先前命中的在线歌曲 id。
+func loadLocalLyricID(path string) (int64, bool) {
+	data, err := os.ReadFile(localLyricMapPath())
+	if err != nil {
+		return 0, false
+	}
+	var table map[string]int64
+	if json.Unmarshal(data, &table) != nil {
+		return 0, false
+	}
+	id, ok := table[path]
+	return id, ok
+}
+
+// saveLocalLyricID remembers which online song one local file matched.
+//
+// saveLocalLyricID 记住一个本地文件命中的在线歌曲。
+func saveLocalLyricID(path string, id int64) {
+	table := make(map[string]int64)
+	if data, err := os.ReadFile(localLyricMapPath()); err == nil {
+		_ = json.Unmarshal(data, &table)
+	}
+	table[path] = id
+	data, err := json.Marshal(table)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(localLyricMapPath()), 0755); err != nil {
+		return
+	}
+	_ = os.WriteFile(localLyricMapPath(), data, 0644)
+}
+
+// loadLocalLyrics finds the lyrics of one local song: the remembered match
+// first, then a fresh search that scores the candidates and caches both the
+// lyrics and the match. Nothing is read from the disk tags or sidecar files.
+//
+// loadLocalLyrics 找一首本地歌的歌词：先读记忆的命中，再重搜，给候选打分，
+// 歌词与命中一并入缓存。不读磁盘标签与同目录文件。
+func (a *App) loadLocalLyrics(songPath string, seconds int) (ncm.Lyrics, error) {
+	if id, ok := loadLocalLyricID(songPath); ok {
+		if doc, ok := loadCachedLyrics(id); ok {
+			return doc, nil
+		}
+	}
+	meta := localSongIdentity(songPath, seconds)
+	doc, id, ok := a.matchOnlineLyrics(meta)
+	if !ok {
+		return ncm.Lyrics{}, fmt.Errorf("no lyrics matched\n\n未找到匹配的歌词")
+	}
+	saveCachedLyrics(id, doc)
+	saveLocalLyricID(songPath, id)
+	return doc, nil
+}
+
+// matchOnlineLyrics finds the lyrics of one local song: it searches the online
+// catalogue by artist and title and scores the candidates on the artist, the
+// album and the length. The winner brings its synced lyrics and translation.
+//
+// matchOnlineLyrics 找一首本地歌的歌词：按歌手与歌名搜在线曲库，再按歌手、
+// 专辑与秒长给候选打分。胜者带来同步歌词与翻译。
+func (a *App) matchOnlineLyrics(meta localSongMeta) (ncm.Lyrics, int64, bool) {
+	query := strings.TrimSpace(meta.artist + " " + meta.title)
+	if query == "" {
+		return ncm.Lyrics{}, 0, false
+	}
+	songs, _, err := a.ncmClient.SearchSongs(query, 10, 0)
+	if err != nil {
+		return ncm.Lyrics{}, 0, false
+	}
+	best, bestScore := -1, 0
+	for i, song := range songs {
+		if score := scoreLyricMatch(meta, song); score > bestScore {
+			bestScore = score
+			best = i
+		}
+	}
+	if best < 0 || bestScore < lyricMatchMin {
+		return ncm.Lyrics{}, 0, false
+	}
+	doc, err := a.loadSongLyrics(songs[best])
+	if err != nil || len(doc.Lines) == 0 {
+		return ncm.Lyrics{}, 0, false
+	}
+	return doc, songs[best].ID, true
+}
+
 // loadCachedLyrics reads the cached lyric document of one song.
 //
 // loadCachedLyrics 读取一首歌的缓存歌词文档。
@@ -319,13 +501,19 @@ func (p *PlayerPage) loadLyricsFor(songPath string) {
 	gen := p.lyrics.gen
 	p.lyrics.state = lyricsLoading
 	p.lyrics.lines = nil
+	seconds := 0
+	if player := p.app.player; player != nil && p.app.currentSongPath == songPath {
+		if rate := int(player.sampleRate); rate > 0 {
+			seconds = int(player.streamer.Len()) / rate
+		}
+	}
 	go func() {
 		var doc ncm.Lyrics
 		var err error
 		if song, ok := onlineMetaFor(songPath); ok {
 			doc, err = p.app.loadSongLyrics(song)
 		} else {
-			doc, err = embeddedLyrics(songPath)
+			doc, _ = p.app.loadLocalLyrics(songPath, seconds)
 		}
 		p.app.enqueueAction(func() {
 			if p.lyrics.gen != gen {
@@ -361,24 +549,4 @@ func (a *App) loadSongLyrics(song ncm.SongItem) (ncm.Lyrics, error) {
 		saveCachedLyrics(song.ID, doc)
 	}
 	return doc, err
-}
-
-// embeddedLyrics reads the lyrics embedded in a local audio file.
-//
-// embeddedLyrics 读取本地音频文件内嵌的歌词。
-func embeddedLyrics(songPath string) (ncm.Lyrics, error) {
-	f, err := os.Open(songPath)
-	if err != nil {
-		return ncm.Lyrics{}, err
-	}
-	defer f.Close()
-	meta, err := tag.ReadFrom(f)
-	if err != nil {
-		return ncm.Lyrics{}, err
-	}
-	doc := ncm.ParseLyric(meta.Lyrics(), "")
-	if len(doc.Lines) == 0 {
-		return ncm.Lyrics{}, ncm.ErrNoLyrics
-	}
-	return doc, nil
 }

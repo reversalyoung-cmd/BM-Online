@@ -3,8 +3,10 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -25,6 +27,7 @@ const (
 type Logger struct {
 	mu  sync.Mutex
 	out *os.File
+	log *os.File
 
 	afterWriteMu sync.Mutex
 	afterWrite   func()
@@ -54,8 +57,37 @@ func (l *Logger) runAfterWrite() {
 	}
 }
 
+// logFilePath returns the file every log line is also appended to, so a
+// session can be inspected after the fact.
+//
+// logFilePath 返回每行日志同时追加写入的文件，事后可以查看一次会话。
+func logFilePath() string {
+	dir := filepath.Join(userCacheDir(), "BM-online")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "bm-online.log")
+}
+
 func newLogger() *Logger {
-	return &Logger{out: os.Stderr}
+	lg := &Logger{out: os.Stderr}
+	if path := logFilePath(); path != "" {
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			lg.log = f
+		}
+	}
+	return lg
+}
+
+// writeFileLocked appends one unprefixed line to the log file when the file is
+// open. The caller must hold l.mu.
+//
+// writeFileLocked 在日志文件已打开时追加一行无前缀文本。调用方必须持有 l.mu。
+func (l *Logger) writeFileLocked(text string) {
+	if l.log == nil {
+		return
+	}
+	fmt.Fprintf(l.log, "%s %s\n", time.Now().Format("15:04:05.000"), text)
 }
 
 // writeLine splits msg on blank lines (\n\n) and prefixes each non-empty
@@ -68,6 +100,7 @@ func (l *Logger) writeLine(prefix, color, msg string) {
 			continue
 		}
 		fmt.Fprintln(l.out, color+prefix+colorReset+" "+part)
+		l.writeFileLocked(prefix + part)
 	}
 	l.mu.Unlock()
 	l.runAfterWrite()
@@ -76,6 +109,7 @@ func (l *Logger) writeLine(prefix, color, msg string) {
 func (l *Logger) writeNoNewline(prefix, color, msg string) {
 	l.mu.Lock()
 	fmt.Fprint(l.out, color+prefix+colorReset+" "+msg)
+	l.writeFileLocked(prefix + msg)
 	l.mu.Unlock()
 	l.runAfterWrite()
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,4 +439,239 @@ func TestBufferedStreamCloseAfterStalledSeek(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
+}
+
+// TestStallEpisodeReportsOnce checks that one wait episode of the playing
+// stream reports once and the next byte ends it, so a stutter never stacks
+// notifications and a healthy buffer never speaks at all.
+//
+// TestStallEpisodeReportsOnce 检查播放串流的一个等待回合只报告一次，
+// 下一个字节结束回合，卡顿不堆叠通知，健康缓冲从不发声。
+func TestStallEpisodeReportsOnce(t *testing.T) {
+	old := notifySendAvailable
+	notifySendAvailable = false
+	t.Cleanup(func() { notifySendAvailable = old })
+
+	s := &httpRangeStream{}
+	if !s.noteStall() {
+		t.Fatal("the first stall of an episode did not report")
+	}
+	if s.noteStall() {
+		t.Fatal("the same episode reported twice")
+	}
+	s.stallSince.Store(0)
+	if !s.noteStall() {
+		t.Fatal("a new episode did not report")
+	}
+}
+
+// TestOnCachedFiresOnce checks that the cache completion hook of one song
+// fires once when the cached bytes reach the end of the song, so the next
+// song prepares early and a second completion never double triggers.
+//
+// TestOnCachedFiresOnce 检查一首歌的缓存完成钩子在缓存字节抵达歌尾时只触发一次，
+// 下一首提前准备，二次完成不重复触发。
+func TestOnCachedFiresOnce(t *testing.T) {
+	payload := make([]byte, 4*streamChunkSize+7)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "song.mp3", time.Unix(0, 0), bytes.NewReader(payload))
+	}))
+	defer server.Close()
+
+	var fired atomic.Int32
+	s := newHTTPRangeStream(server.URL, int64(len(payload)), true)
+	s.onCached = func() { fired.Add(1) }
+	deadline := time.Now().Add(2 * time.Second)
+	for fired.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	s.Close()
+	if fired.Load() != 1 {
+		t.Fatalf("the hook fired %d times, want 1", fired.Load())
+	}
+}
+
+// TestStallGraceSuppressesBriefGaps checks that a gap that closes inside the
+// grace period never reaches the desktop and one that stays open does.
+//
+// TestStallGraceSuppressesBriefGaps 检查宽限期内闭合的缺口不到桌面，
+// 持续的缺口才报告。
+func TestStallGraceSuppressesBriefGaps(t *testing.T) {
+	old := notifySendAvailable
+	notifySendAvailable = false
+	t.Cleanup(func() { notifySendAvailable = old })
+
+	s := &httpRangeStream{}
+	s.noteStall()
+	s.stallSince.Store(0)
+	if s.notifyStallIfStillWaiting() {
+		t.Fatal("a gap that closed inside the grace reported anyway")
+	}
+	s.noteStall()
+	if !s.notifyStallIfStillWaiting() {
+		t.Fatal("a gap still open at the end of the grace stayed silent")
+	}
+}
+
+// fakeSeekSrc is an in-memory seekable stream whose samples carry their own
+// position, so a test reads where the stream really restarted.
+//
+// fakeSeekSrc 是内存里的可跳转流，采样携带自身位置，测试因此能读出流真正
+// 从哪里重启。
+type fakeSeekSrc struct {
+	mu    sync.Mutex
+	pos   int
+	size  int
+	delay time.Duration
+}
+
+func (f *fakeSeekSrc) Stream(samples [][2]float64) (int, bool) {
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for n < len(samples) && f.pos+n < f.size {
+		samples[n] = [2]float64{float64(f.pos + n), float64(f.pos + n)}
+		n++
+	}
+	f.pos += n
+	if n == 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (f *fakeSeekSrc) Err() error    { return nil }
+func (f *fakeSeekSrc) Len() int      { return f.size }
+func (f *fakeSeekSrc) Position() int { f.mu.Lock(); defer f.mu.Unlock(); return f.pos }
+
+func (f *fakeSeekSrc) Seek(p int) error {
+	f.mu.Lock()
+	f.pos = p
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeSeekSrc) Close() error { return nil }
+
+// TestBufferedStreamSeekBurstLastWins checks that a burst of seeks settles at
+// the last requested position with one fill running: the first sample the
+// stream plays carries that position, so no stale round ever wins.
+//
+// TestBufferedStreamSeekBurstLastWins 检查一阵跳转后流停在最后请求的位置且
+// 只有一个填充在跑：流播出的第一个采样携带该位置，旧的一轮永远不会胜出。
+func TestBufferedStreamSeekBurstLastWins(t *testing.T) {
+	src := &fakeSeekSrc{size: 200000}
+	s := newBufferedStream(src, 44100)
+	defer s.Close()
+	for i := 1; i <= 20; i++ {
+		if err := s.Seek(i * 137); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Seek(50000); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	first := 0.0
+	found := false
+	for time.Now().Before(deadline) && !found {
+		buf := make([][2]float64, 256)
+		n, _ := s.Stream(buf)
+		for i := range n {
+			if buf[i][0] != 0 {
+				first = buf[i][0]
+				found = true
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !found {
+		t.Fatal("the stream stayed silent after the seek burst")
+	}
+	if first != 50000 {
+		t.Fatalf("the first played sample is %v, want 50000 (the last seek position)", first)
+	}
+}
+
+// TestBufferedStreamSeekNeverBlocks checks that a seek returns at once even
+// while the fill goroutine is stuck inside a slow source read, so the seek
+// keys stay instant on a dead network.
+//
+// TestBufferedStreamSeekNeverBlocks 检查填充协程卡在慢源读取里时跳转也立即
+// 返回，网络断开时跳转键依旧瞬时。
+func TestBufferedStreamSeekNeverBlocks(t *testing.T) {
+	src := &fakeSeekSrc{size: 100000, delay: 200 * time.Millisecond}
+	s := newBufferedStream(src, 44100)
+	defer s.Close()
+	start := time.Now()
+	if err := s.Seek(12345); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("the seek blocked for %v", elapsed)
+	}
+}
+
+// TestStoreLockedDropsGapWrites checks that a write starting past the end of
+// a missing chunk never zero fills the hole: the chunk stays incomplete so
+// the fetcher refetches it, and the decoder never reads a garbage chunk that
+// reports complete. A contiguous refill still completes the chunk.
+//
+// TestStoreLockedDropsGapWrites 检查从缺失块中间开始的写入永不补零填洞：
+// 块保持未完成，抓取器重抓，解码器永远读不到报告完成的垃圾块。
+// 从块首的连续重填仍能完成该块。
+func TestStoreLockedDropsGapWrites(t *testing.T) {
+	s := &httpRangeStream{chunks: make(map[int64][]byte), size: 4 * streamChunkSize}
+	s.cond = sync.NewCond(&s.mu)
+	s.storeLocked(streamChunkSize/2, make([]byte, streamChunkSize/2))
+	if s.chunkDoneLocked(0) {
+		t.Fatal("a gap write completed the chunk with a zero padded hole")
+	}
+	s.storeLocked(0, make([]byte, streamChunkSize))
+	if !s.chunkDoneLocked(0) {
+		t.Fatal("a contiguous refill did not complete the chunk")
+	}
+}
+
+// failSeekSrc is an in-memory stream whose Seek always fails, standing in for
+// a decoder that rejects a boundary position.
+//
+// failSeekSrc 是 Seek 总是失败的内存流，代表拒绝边界位置的解码器。
+type failSeekSrc struct {
+	fakeSeekSrc
+}
+
+func (f *failSeekSrc) Seek(int) error { return errors.New("seek rejected") }
+
+// TestBufferedStreamSeekFailureKeepsPlaying checks that a rejected seek never
+// silences the stream forever: the fill restarts on the source's current
+// position and samples keep flowing, so the song plays on and a later seek can
+// try again.
+//
+// TestBufferedStreamSeekFailureKeepsPlaying 检查被拒绝的跳转永不把流永久
+// 静音：填充在源当前位置重启，采样继续流动，歌曲继续播，之后的跳转仍可重试。
+func TestBufferedStreamSeekFailureKeepsPlaying(t *testing.T) {
+	src := &failSeekSrc{fakeSeekSrc{size: 400000}}
+	s := newBufferedStream(src, 44100)
+	defer s.Close()
+	if err := s.Seek(1234); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		buf := make([][2]float64, 256)
+		n, _ := s.Stream(buf)
+		for i := range n {
+			if buf[i][0] != 0 {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the stream stayed silent after a rejected seek")
 }

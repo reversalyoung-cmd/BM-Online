@@ -279,6 +279,18 @@ func (s *coverScheduler) coolingDown(id int64) bool {
 	return ok && time.Since(at) < coverFailureCooldown
 }
 
+// blocked reports whether a recent failure still blocks cover requests for
+// one song. The notification waiter uses it to stop waiting early instead of
+// waiting out the timeout on a cover that cannot arrive.
+//
+// blocked 报告最近一次失败是否仍在阻止一首歌的封面请求。通知的等待方用它
+// 提前停下，不为不可能到达的封面等满超时。
+func (s *coverScheduler) blocked(id int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.coolingDown(id)
+}
+
 // request queues one cover download unless the file is already cached or a
 // download of it is in flight. A repeat request keeps the stronger priority.
 // A new playing request demotes the stale playing entries to the playlist

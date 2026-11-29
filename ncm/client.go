@@ -948,6 +948,39 @@ func (c *Client) post(uri string, data map[string]any, eapiMode bool) (map[strin
 	return c.send(ncmWebDomain+"/weapi/"+strings.TrimPrefix(uri, "/api/"), form, headers)
 }
 
+// requestObserver receives one report per send outcome: true when the
+// transport delivered an HTTP response and false when the request failed
+// before one arrived. The mutex guards the install against concurrent sends.
+//
+// requestObserver 按 send 的结果收一次报告：传输层拿到 HTTP 响应报 true，
+// 响应到达前失败报 false。互斥锁保护安装与并发 send 的竞争。
+var (
+	requestObserverMu sync.RWMutex
+	requestObserver   func(ok bool)
+)
+
+// SetRequestObserver installs the observer of request outcomes. Install it
+// before the first request.
+//
+// SetRequestObserver 安装请求结果观察者。安装要在首个请求之前。
+func SetRequestObserver(fn func(ok bool)) {
+	requestObserverMu.Lock()
+	requestObserver = fn
+	requestObserverMu.Unlock()
+}
+
+// observeRequest reports one request outcome to the installed observer.
+//
+// observeRequest 向已安装的观察者报告一次请求结果。
+func observeRequest(ok bool) {
+	requestObserverMu.RLock()
+	fn := requestObserver
+	requestObserverMu.RUnlock()
+	if fn != nil {
+		fn(ok)
+	}
+}
+
 // send performs the HTTP POST and merges any Set-Cookie values into the session
 func (c *Client) send(endpoint string, form url.Values, headers map[string]string) (map[string]any, error) {
 	req, err := http.NewRequest("POST", endpoint, bytes.NewReader([]byte(form.Encode())))
@@ -958,6 +991,7 @@ func (c *Client) send(endpoint string, form url.Values, headers map[string]strin
 		req.Header.Set(k, v)
 	}
 	resp, err := c.http.Do(req)
+	observeRequest(err == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -972,12 +1006,24 @@ func (c *Client) send(endpoint string, form url.Values, headers map[string]strin
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 	if code, ok := out["code"].(float64); ok && code != 200 && code != 801 && code != 802 && code != 803 && code != 800 {
-		if int(code) == 401 {
-			return nil, fmt.Errorf("接口被限流或登录已失效，请稍后再试")
-		}
-		return nil, fmt.Errorf("api error code %v", code)
+		return nil, apiCodeError(int(code))
 	}
 	return out, nil
+}
+
+// apiCodeError turns an interface error code into a sentence the reader
+// understands, so raw numbers like 503 or 406 never reach the screen.
+//
+// apiCodeError 把接口错误码换成读者能懂的句子，503、406 这类数字不进屏。
+func apiCodeError(code int) error {
+	switch code {
+	case 401:
+		return fmt.Errorf("登录已失效或请求被限流，请稍后再试")
+	case 406, 503:
+		return fmt.Errorf("歌单已有这首歌，或服务繁忙，请稍后再试")
+	default:
+		return fmt.Errorf("服务繁忙，请稍后再试")
+	}
 }
 
 // mergeCookies stores Set-Cookie values from a response into the session

@@ -83,6 +83,14 @@ type PreparedQuery struct {
 	fuzzy   []map[string]bool
 }
 
+// DocCount returns the number of documents the index was built from, so a
+// caller can tell a stale index from the row count it scores.
+//
+// DocCount 返回索引建立时的文档数，调用方据此判断索引相对行数是否过期。
+func (e *Engine) DocCount() int {
+	return e.totalDocs
+}
+
 // Prepare splits the query into tokens and resolves the fuzzy candidates of
 // each token against the index.
 //

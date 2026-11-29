@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -113,18 +114,16 @@ func (o *Media) rowMarked(level mediaLevel, entry mediaEntry, set map[string]boo
 }
 
 // enterEditMode opens the yazi style playlist edit mode on the tree view and
-// lands the cursor on the root level. On every other screen it tells the user
-// where the mode opens.
+// keeps the cursor where it was, so entering the mode never bounces the
+// browse position. On every other screen it tells the user where the mode
+// opens.
 //
-// enterEditMode 在树视图上打开 yazi 风格的歌单编辑模式，光标落在根目录下。
-// 其他界面上提示该模式在哪里打开。
+// enterEditMode 在树视图上打开 yazi 风格的歌单编辑模式，光标留在原处，
+// 进入模式不让浏览位置弹回。其他界面上提示该模式在哪里打开。
 func (o *Media) enterEditMode() {
 	if o.view != onlineViewTree || o.searchMode != searchNone {
 		o.setStatus(uiText("The playlist edit mode opens on the tree view only", "歌单编辑模式只在树视图打开"))
 		return
-	}
-	if len(o.levels) > 1 {
-		o.levels = o.levels[:1]
 	}
 	o.currentLevel()
 	o.editMode = true
@@ -132,14 +131,15 @@ func (o *Media) enterEditMode() {
 	o.redraw()
 }
 
-// exitEditMode leaves the playlist edit mode and drops the clipboard, so the
-// next entry starts empty.
+// exitEditMode leaves the playlist edit mode, drops the clipboard and cancels
+// the new-row input, so the next entry starts empty.
 //
-// exitEditMode 退出歌单编辑模式并丢弃剪贴板，下次进入从空开始。
+// exitEditMode 退出歌单编辑模式，丢弃剪贴板并取消新建输入，下次进入从空开始。
 func (o *Media) exitEditMode() {
 	o.editMode = false
 	o.editSel = nil
 	o.editClip = editClipboard{}
+	o.cancelCreate()
 	o.setStatus("")
 }
 
@@ -147,6 +147,11 @@ func (o *Media) exitEditMode() {
 //
 // handleEditKey 处理歌单编辑模式的一次按键。
 func (o *Media) handleEditKey(key rune) {
+	if o.createActive {
+		o.handleCreateKey(key)
+		o.redraw()
+		return
+	}
 	edit := GlobalConfig.Keymap.Media.Edit
 	switch {
 	case IsKey(key, edit.Exit):
@@ -163,6 +168,8 @@ func (o *Media) handleEditKey(key rune) {
 		o.editToggleSelectAll()
 	case IsKey(key, edit.Delete):
 		o.editDelete()
+	case IsKey(key, edit.Create):
+		o.editCreate()
 	case IsKey(key, GlobalConfig.Keymap.Media.NavUp):
 		o.moveCursor(-1)
 	case IsKey(key, GlobalConfig.Keymap.Media.NavDown):
@@ -171,8 +178,144 @@ func (o *Media) handleEditKey(key rune) {
 		o.enterLayer()
 	case IsKey(key, GlobalConfig.Keymap.Media.NavExitDir):
 		o.editBack()
+	case IsKey(key, GlobalConfig.Keymap.Media.Search):
+		o.startEditModeSearch()
 	}
 	o.redraw()
+}
+
+// cancelCreate closes the new-row name input and forgets its text, so the
+// next open starts from an empty name.
+//
+// cancelCreate 关闭新建命名输入并忘掉其中文字，下次打开从空名字开始。
+func (o *Media) cancelCreate() {
+	o.createActive = false
+	o.createName = ""
+	o.createPos = 0
+	o.createDir = ""
+}
+
+// editCreate opens the name input for one new row: a folder on a local
+// directory level or under a local directory row, and a playlist on the
+// account playlist list. Every other place refuses it, the root and the song
+// levels included, so nothing grows where the logic forbids it.
+//
+// editCreate 打开新建命名输入：本地目录层或本地目录行下建文件夹，
+// 账号歌单列表层建歌单。其余地方一律拒绝，根层与歌曲层在内，
+// 逻辑不允许处不长新行。
+func (o *Media) editCreate() {
+	level := o.currentLevel()
+	o.createDir = ""
+	if entry, ok := entryAtCursor(level); ok && (entry.kind == mediaEntryLocalDir || entry.kind == mediaEntryLocalRoot) {
+		o.createFolder = true
+		o.createDir = entry.path
+		o.createActive = true
+		o.createName = ""
+		o.createPos = 0
+		return
+	}
+	switch {
+	case level.dirPath != "":
+		o.createFolder = true
+		o.createDir = level.dirPath
+	case level.accountList:
+		o.createFolder = false
+	default:
+		o.setStatus(uiText("Cannot create here", "此处不能新建"))
+		return
+	}
+	o.createActive = true
+	o.createName = ""
+	o.createPos = 0
+}
+
+// handleCreateKey types the name of the new row: enter creates it and esc
+// cancels the input without touching anything.
+//
+// handleCreateKey 输入新行的名字：回车创建，esc 取消，不碰任何东西。
+func (o *Media) handleCreateKey(key rune) {
+	runes := []rune(o.createName)
+	if o.createPos > len(runes) {
+		o.createPos = len(runes)
+	}
+	switch {
+	case IsKey(key, GlobalConfig.Keymap.Media.SearchMode.ConfirmSearch):
+		name := strings.TrimSpace(o.createName)
+		o.createActive = false
+		if name != "" {
+			o.createFinish(name)
+		}
+		return
+	case IsKey(key, GlobalConfig.Keymap.Media.SearchMode.EscapeSearch):
+		o.cancelCreate()
+		return
+	case IsKey(key, GlobalConfig.Keymap.Media.SearchMode.SearchBackspace):
+		if o.createPos > 0 {
+			o.createName = string(runes[:o.createPos-1]) + string(runes[o.createPos:])
+			o.createPos--
+		}
+	case key == KeyDelete:
+		if o.createPos < len(runes) {
+			o.createName = string(runes[:o.createPos]) + string(runes[o.createPos+1:])
+		}
+	case key == KeyArrowLeft:
+		if o.createPos > 0 {
+			o.createPos--
+		}
+		return
+	case key == KeyArrowRight:
+		if o.createPos < len(runes) {
+			o.createPos++
+		}
+		return
+	case key == KeyHome:
+		o.createPos = 0
+		return
+	case key == KeyEnd:
+		o.createPos = len(runes)
+		return
+	default:
+		if key < 32 || key >= KeyArrowUp {
+			return
+		}
+		o.createName = string(runes[:o.createPos]) + string(key) + string(runes[o.createPos:])
+		o.createPos++
+	}
+}
+
+// createFinish makes the new folder or playlist under the current level and
+// refreshes the level so the new row appears at once.
+//
+// createFinish 在当前层下建新文件夹或歌单，并刷新该层让新行立刻出现。
+func (o *Media) createFinish(name string) {
+	level := o.currentLevel()
+	if o.createFolder {
+		dir := o.createDir
+		if dir == "" {
+			dir = level.dirPath
+		}
+		folder := filepath.Join(dir, ncm.SanitizeFileName(name))
+		if err := os.Mkdir(folder, 0755); err != nil {
+			o.app.sendErrorNotification(uiText("Failed to create: ", "新建失败：") + err.Error())
+			return
+		}
+		o.refreshLocalLevels()
+		o.setStatus(fmt.Sprintf(uiText("Created folder %s", "已新建文件夹 %s"), name))
+		return
+	}
+	go func() {
+		id, err := o.client.PlaylistCreate(name, true)
+		o.app.enqueueAction(func() {
+			if err != nil {
+				o.app.sendErrorNotification(uiText("Failed to create: ", "新建失败：") + err.Error())
+				return
+			}
+			_ = id
+			o.refreshUser()
+			o.setStatus(fmt.Sprintf(uiText("Created playlist %s", "已新建歌单 %s"), name))
+			o.redraw()
+		})
+	}()
 }
 
 // editBack steps one level outward inside the playlist edit mode. At the
@@ -282,6 +425,8 @@ func (o *Media) editMark(cut bool) {
 			clip = append(clip, entry)
 		case entry.kind == mediaEntryLocalFile, entry.kind == mediaEntryLocalDir:
 			clip = append(clip, entry)
+		case entry.kind == mediaEntryAlbum, entry.kind == mediaEntryArtist:
+			clip = append(clip, entry)
 		}
 	}
 	if len(clip) == 0 {
@@ -302,11 +447,14 @@ func (o *Media) editMark(cut bool) {
 
 // editPaste writes the clipboard into the current level. Songs join the
 // playlist of the level and a cut also removes them from the source playlist.
-// Playlists only paste into Local Music, which is the download module, and no
-// level outside a playlist accepts a paste.
+// An album or an artist row brings its songs into the playlist or creates a
+// playlist of its own name on the account playlist list. Playlists only paste
+// into Local Music, which is the download module, and no other level accepts
+// a paste without a reason.
 //
 // editPaste 把剪贴板写入当前层。歌曲加入该层的歌单，剪切同时从源歌单移除。
-// 歌单只粘贴进「本地音乐」，那是下载模块。歌单以外的层不接受粘贴。
+// 专辑行或歌手行把它的歌曲带进歌单，或在账号歌单列表上建一个同名歌单。
+// 歌单只粘贴进「本地音乐」，那是下载模块。其余层不接受粘贴时都会给出理由。
 func (o *Media) editPaste() {
 	if len(o.editClip.entries) == 0 {
 		o.setStatus(uiText("Clipboard is empty", "剪贴板为空"))
@@ -327,19 +475,48 @@ func (o *Media) editPaste() {
 	}
 	clip := o.editClip
 	songs := make([]mediaEntry, 0, len(clip.entries))
+	folders := make([]mediaEntry, 0, len(clip.entries))
 	playlists := 0
 	localRows := 0
 	for _, entry := range clip.entries {
 		switch entry.kind {
 		case mediaEntrySong:
 			songs = append(songs, entry)
+		case mediaEntryAlbum, mediaEntryArtist:
+			folders = append(folders, entry)
 		case mediaEntryPlaylist:
 			playlists++
 		case mediaEntryLocalFile, mediaEntryLocalDir:
 			localRows++
 		}
 	}
+	if level.accountList {
+		if playlists > 0 {
+			o.setStatus(uiText("A playlist can only paste into Local Music", "歌单只能粘贴进「本地音乐」"))
+			return
+		}
+		if localRows > 0 {
+			o.setStatus(uiText("Local rows only paste into Local Music", "本地行只能粘贴进「本地音乐」"))
+			return
+		}
+		if len(songs) > 0 {
+			o.setStatus(uiText("Songs paste into a playlist", "歌曲只能粘贴进歌单"))
+			return
+		}
+		if len(folders) == 0 {
+			o.setStatus(uiText("Nothing to paste here", "此处没有可粘贴的内容"))
+			return
+		}
+		for _, entry := range folders {
+			o.editPasteNewPlaylist(entry)
+		}
+		return
+	}
 	if level.playlistID == 0 {
+		if len(folders) > 0 {
+			o.setStatus(uiText("An album or an artist pastes into a playlist, the playlist list or Local Music", "专辑或歌手只能粘贴进歌单、歌单列表或「本地音乐」"))
+			return
+		}
 		if playlists > 0 {
 			o.setStatus(uiText("A playlist can only paste into Local Music", "歌单只能粘贴进「本地音乐」"))
 			return
@@ -351,17 +528,48 @@ func (o *Media) editPaste() {
 		o.setStatus(uiText("Paste only works inside a playlist", "只能粘贴到歌单内"))
 		return
 	}
-	if len(songs) == 0 {
+	if len(songs) == 0 && len(folders) == 0 {
 		if localRows > 0 {
 			o.setStatus(uiText("Local rows cannot paste into a playlist", "本地行不能粘贴进歌单"))
 			return
 		}
 		if playlists > 0 {
 			o.setStatus(uiText("A playlist cannot paste into a playlist", "歌单不能粘贴进歌单"))
+			return
 		}
+		o.setStatus(uiText("Nothing to paste here", "此处没有可粘贴的内容"))
 		return
 	}
-	if clip.cut && clip.sourceID == level.playlistID {
+	if len(folders) == 0 {
+		o.editPasteSongs(level.playlistID, clip, songs)
+		return
+	}
+	pending := len(folders)
+	for _, entry := range folders {
+		take := func(rows []mediaEntry) {
+			songs = append(songs, rows...)
+			pending--
+			if pending == 0 {
+				o.editPasteSongs(level.playlistID, clip, songs)
+			}
+		}
+		switch entry.kind {
+		case mediaEntryAlbum:
+			o.pickFetchAlbum(entry, take)
+		case mediaEntryArtist:
+			o.pickFetchArtist(entry, take)
+		}
+	}
+}
+
+// editPasteSongs writes song rows into one playlist. A cut also removes them
+// from the source playlist when the source is another playlist. It runs on
+// the main thread and the network work runs in the background.
+//
+// editPasteSongs 把歌曲行写入一个歌单。剪切且源是另一个歌单时同时从源移除。
+// 在主线程运行，网络工作在后台。
+func (o *Media) editPasteSongs(target int64, clip editClipboard, songs []mediaEntry) {
+	if clip.cut && clip.sourceID == target {
 		o.editClip = editClipboard{}
 		o.setStatus(uiText("Already in this playlist", "已在该歌单"))
 		return
@@ -370,7 +578,6 @@ func (o *Media) editPaste() {
 	for _, entry := range songs {
 		ids = append(ids, entry.trackID)
 	}
-	target := level.playlistID
 	moving := clip.cut && clip.sourceID != 0
 	o.setStatus(uiText("Pasting…", "粘贴中…"))
 	go func() {
@@ -382,6 +589,7 @@ func (o *Media) editPaste() {
 		o.app.enqueueAction(func() {
 			if addErr != nil {
 				o.app.sendErrorNotification(uiText("Failed to paste: ", "粘贴失败：") + addErr.Error())
+				o.setStatus(uiText("Failed to paste: ", "粘贴失败：") + addErr.Error())
 				return
 			}
 			o.editAddSongRows(target, songs)
@@ -406,21 +614,57 @@ func (o *Media) editPaste() {
 	}()
 }
 
-// editPasteLocal handles a paste on a local level. Local rows move or copy on
-// disk and online songs and playlists download into the level: a song joins
-// the directory and a playlist gets a folder of its own name. A cut paste of
-// online rows asks whether to copy instead, because a cut move into Local
-// Music never exists.
+// editPasteNewPlaylist pastes one album or artist row on the account
+// playlist list: a playlist of the row's own name is created there and filled
+// with its songs.
 //
-// editPasteLocal 处理本地层上的粘贴。本地行在磁盘上移动或复制，在线歌曲与
-// 歌单下载进该层：歌曲进目录，歌单进同名文件夹。在线行的剪切粘贴询问是否
-// 改为复制，因为剪切挪进「本地音乐」不存在。
+// editPasteNewPlaylist 把一个专辑行或歌手行粘贴到账号歌单列表上：
+// 建一个该行同名的歌单并放入它的歌曲。
+func (o *Media) editPasteNewPlaylist(entry mediaEntry) {
+	take := func(songs []mediaEntry) {
+		ids := make([]int64, 0, len(songs))
+		for _, song := range songs {
+			ids = append(ids, song.trackID)
+		}
+		if len(ids) == 0 {
+			o.setStatus(uiText("Nothing to add", "没有可加入的内容"))
+			return
+		}
+		o.setStatus(uiText("Creating playlist…", "新建歌单中…"))
+		o.createPlaylistWithSongs(entry.name, ids, func(err error) {
+			if err != nil {
+				o.app.sendErrorNotification(uiText("Failed to add: ", "加入失败：") + err.Error())
+				o.setStatus(uiText("Failed to add: ", "加入失败：") + err.Error())
+				return
+			}
+			o.setStatus(fmt.Sprintf(uiText("Created playlist %s with %d songs", "已新建歌单 %s，加入 %d 首"), entry.name, len(ids)))
+			o.redraw()
+		})
+	}
+	switch entry.kind {
+	case mediaEntryAlbum:
+		o.pickFetchAlbum(entry, take)
+	case mediaEntryArtist:
+		o.pickFetchArtist(entry, take)
+	}
+}
+
+// editPasteLocal handles a paste on a local level. Local rows move or copy on
+// disk and online songs, playlists, albums and artists download into the
+// level: a song joins the directory and a playlist, an album or an artist
+// gets a folder of its own name. A cut paste of online rows asks whether to
+// copy instead, because a cut move into Local Music never exists.
+//
+// editPasteLocal 处理本地层上的粘贴。本地行在磁盘上移动或复制，在线歌曲、
+// 歌单、专辑与歌手下载进该层：歌曲进目录，歌单、专辑或歌手进同名文件夹。
+// 在线行的剪切粘贴询问是否改为复制，因为剪切挪进「本地音乐」不存在。
 func (o *Media) editPasteLocal() {
 	clip := o.editClip
 	level := o.currentLevel()
 	localRows := make([]mediaEntry, 0, len(clip.entries))
 	songs := make([]mediaEntry, 0, len(clip.entries))
 	playlists := make([]mediaEntry, 0, len(clip.entries))
+	folders := make([]mediaEntry, 0, len(clip.entries))
 	for _, entry := range clip.entries {
 		switch entry.kind {
 		case mediaEntryLocalFile, mediaEntryLocalDir:
@@ -429,16 +673,21 @@ func (o *Media) editPasteLocal() {
 			songs = append(songs, entry)
 		case mediaEntryPlaylist:
 			playlists = append(playlists, entry)
+		case mediaEntryAlbum, mediaEntryArtist:
+			folders = append(folders, entry)
 		}
 	}
 	if len(localRows) > 0 {
 		o.editPasteLocalRows(localRows)
 	}
-	if len(songs) == 0 && len(playlists) == 0 {
+	if len(songs) == 0 && len(playlists) == 0 && len(folders) == 0 {
+		if len(localRows) == 0 {
+			o.setStatus(uiText("Nothing to paste here", "此处没有可粘贴的内容"))
+		}
 		return
 	}
 	download := func() {
-		o.editDownloadRows(level.dirPath, songs, playlists)
+		o.editDownloadRows(level.dirPath, songs, playlists, folders)
 		if clip.cut {
 			o.editClip = editClipboard{}
 			o.editSel = make(map[string]bool)
@@ -451,13 +700,15 @@ func (o *Media) editPasteLocal() {
 	download()
 }
 
-// editDownloadRows queues online songs and playlists for download into one
-// local directory. A playlist downloads into a folder of its own name and
-// loads its songs first when they are not in the index yet.
+// editDownloadRows queues online rows for download into one local directory.
+// A song joins the directory and a playlist, an album or an artist gets a
+// folder of its own name filled with its songs. A playlist, an album or an
+// artist loads its songs first when they are not in the index yet.
 //
-// editDownloadRows 把在线歌曲与歌单排进一个本地目录的下载队列。
-// 歌单下载进同名文件夹，歌曲不在索引里时先加载。
-func (o *Media) editDownloadRows(dstDir string, songs []mediaEntry, playlists []mediaEntry) {
+// editDownloadRows 把在线行排进一个本地目录的下载队列。歌曲进目录，
+// 歌单、专辑或歌手进同名文件夹，里面是它的歌曲。歌单、专辑或歌手的歌曲
+// 不在索引里时先加载。
+func (o *Media) editDownloadRows(dstDir string, songs []mediaEntry, playlists []mediaEntry, folders []mediaEntry) {
 	tasks := make([]downloadTask, 0, len(songs))
 	for _, entry := range songs {
 		tasks = append(tasks, downloadTask{track: entry.track, folder: dstDir})
@@ -479,6 +730,7 @@ func (o *Media) editDownloadRows(dstDir string, songs []mediaEntry, playlists []
 			o.app.enqueueAction(func() {
 				if err != nil {
 					o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
+					o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 					return
 				}
 				queued := make([]downloadTask, 0, len(pl.tracks))
@@ -488,6 +740,27 @@ func (o *Media) editDownloadRows(dstDir string, songs []mediaEntry, playlists []
 				o.download.start(queued)
 			})
 		})
+	}
+	for _, entry := range folders {
+		folder := filepath.Join(dstDir, ncm.SanitizeFileName(entry.name))
+		if filepath.Base(folder) == "." || filepath.Base(folder) == "" {
+			folder = filepath.Join(dstDir, fmt.Sprintf("album-%d", entry.trackID))
+		}
+		take := func(rows []mediaEntry) {
+			queued := make([]downloadTask, 0, len(rows))
+			for _, row := range rows {
+				queued = append(queued, downloadTask{track: row.track, folder: folder})
+			}
+			if len(queued) > 0 {
+				o.download.start(queued)
+			}
+		}
+		switch entry.kind {
+		case mediaEntryAlbum:
+			o.pickFetchAlbum(entry, take)
+		case mediaEntryArtist:
+			o.pickFetchArtist(entry, take)
+		}
 	}
 	o.download.start(tasks)
 	o.setStatus(fmt.Sprintf(uiText("Downloading %d songs to %s", "开始下载 %d 首到 %s"), len(tasks), dstDir))

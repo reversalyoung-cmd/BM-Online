@@ -30,6 +30,13 @@ import (
 // 1 至 49 毫秒之间的配置值提升为该下限。
 const minLibraryRefreshMs = 50
 
+// redrawCoalesce is the quiet window a burst of background batches collapses
+// one repaint into, so streaming results repaint at most ten times a second.
+//
+// redrawCoalesce 是一阵后台批次合并进一次重绘的静默窗口，
+// 流式结果每秒最多重绘十次。
+const redrawCoalesce = 100 * time.Millisecond
+
 // songExistsInPlaylist checks if a song exists in the current playlist.
 //
 // songExistsInPlaylist 检查歌曲是否存在于当前播放列表中。
@@ -131,6 +138,14 @@ type App struct {
 	notifyMu         sync.Mutex
 	notifyPending    [3]string
 	notifyTimer      *time.Timer
+	// notifySeq numbers the song change notifications and notifyPendingID is
+	// the number of the pending one, so a slow cover wait never lets an older
+	// song overwrite a newer pending entry.
+	//
+	// notifySeq 给切歌通知编号，notifyPendingID 是待发通知的编号，
+	// 慢的封面等待因此不会让旧歌覆盖新歌的待发条目。
+	notifyPendingID  uint64
+	notifySeq        atomic.Uint64
 	errNotifyMu      sync.Mutex
 	errNotifyTimer   *time.Timer
 	errNotifyPending string
@@ -153,11 +168,20 @@ type App struct {
 	confirmOpen   bool
 	confirmText   string
 	confirmAction func()
-	// offlineMode marks that the startup connectivity check found no network,
-	// so the session runs as the offline-only player.
+	// offlineMode marks that the connectivity probe found the NetEase service
+	// unreachable, so the session runs as the offline-only player.
 	//
-	// offlineMode 表示启动连通性检查发现无网络，会话按纯离线播放器运行。
+	// offlineMode 表示连通性探测发现网易云服务不可达，会话按纯离线播放器运行。
 	offlineMode bool
+	// netHint carries reachability hints into the connectivity watcher: true
+	// when something saw the network work and false when something saw it
+	// fail. netGoOnline carries the user's confirmation about returning to
+	// online mode.
+	//
+	// netHint 向连通性观察者投可达性提示：有东西看到网络可用时为 true，
+	// 看到失败时为 false。netGoOnline 承载用户对回到联网模式的确认。
+	netHint     chan bool
+	netGoOnline chan struct{}
 	// frameDepth tracks nested atomic screen updates.
 	//
 	// frameDepth 跟踪原子屏幕更新的嵌套深度。
@@ -216,6 +240,8 @@ type App struct {
 
 	// Corrupted file tracking. / 损坏文件跟踪。
 	corruptedFiles map[string]bool // Records corrupted FLAC files. / 记录损坏的FLAC文件。
+	corruptedAt    map[string]time.Time
+	redrawSoon     atomic.Bool
 
 	// Random mode transition tracking. / 随机模式切换跟踪。
 	switchedToRandom bool // True if just switched to random mode and haven't played yet. / 如果刚切换到随机模式且尚未播放。
@@ -230,6 +256,24 @@ type App struct {
 	pendingPreparing bool
 	pendingToken     uint64
 	advancing        atomic.Bool
+
+	// stallPos and stallTicks watch the playback position across ticks: a
+	// position that does not move while the stream should be playing marks a
+	// stalled chain, and after enough ticks the recovery nudges the playback
+	// back instead of leaving it silent forever.
+	//
+	// stallPos 与 stallTicks 跨 tick 监视播放位置：该出声时位置不动就标记
+	// 停摆，满足够多 tick 后触发恢复推动播放，而不是永远留在静音。
+	stallPos   int
+	stallTicks int
+
+	// stallRecoveries counts consecutive recovery nudges for one stalled spot:
+	// the first one seeks again, a later one rebuilds the whole chain of the
+	// song, so a decoder that no seek can revive still comes back.
+	//
+	// stallRecoveries 记录同一个停摆位置上的连续恢复次数：第一次重新定位，
+	// 之后的就重建整条歌曲链，seek 救不回来的解码器也能回来。
+	stallRecoveries int
 
 	// notificationsEnabled mirrors enable_notifications at startup and can be
 	// toggled at runtime with the player key; it is never written back to
@@ -450,6 +494,22 @@ func (a *App) playlistPage() (*PlayList, bool) {
 		}
 	}
 	return nil, false
+}
+
+// requestRedraw marks the interface dirty and schedules one repaint within
+// the coalesce window, so a burst of background batches repaints once instead
+// of once per batch and the screen keeps up with streaming results.
+//
+// requestRedraw 标记界面脏，并在合并窗口内安排一次重绘，
+// 一阵后台批次只重绘一次而不是每批一次，画面跟得上流式结果。
+func (a *App) requestRedraw() {
+	if !a.redrawSoon.CompareAndSwap(false, true) {
+		return
+	}
+	time.AfterFunc(redrawCoalesce, func() {
+		a.redrawSoon.Store(false)
+		a.enqueueAction(a.refreshCurrentView)
+	})
 }
 
 // refreshCurrentView redraws the current page after background data changed,
@@ -1674,7 +1734,7 @@ func runApplication(dirPath string, songPath string) error {
 
 	offlineCh := make(chan bool, 1)
 	go func() {
-		offlineCh <- detectOffline(offlineProbeAddress, offlineProbeTimeout)
+		offlineCh <- offlineNow()
 	}()
 
 	cellW, cellH, _ := getCellSize()
@@ -1723,13 +1783,19 @@ func runApplication(dirPath string, songPath string) error {
 		corruptedFiles:      make(map[string]bool),
 		switchedToRandom:    false,
 		quitChan:            make(chan struct{}),
+		netHint:             make(chan bool, 8),
+		netGoOnline:         make(chan struct{}, 1),
 	}
 	app.notificationsEnabled.Store(GlobalConfig.App.EnableNotifications)
 	app.setPlaylist(playlist)
 	app.offlineMode = <-offlineCh
 	if app.offlineMode {
-		l.Warn("No network at startup, running as the offline-only player\n\n启动时无网络，按纯离线播放器运行")
+		l.Warn("NetEase unreachable at startup, running as the offline-only player\n\n启动时网易云不可达，按纯离线播放器运行")
 	}
+	ncm.SetRequestObserver(app.reportRequestOutcome)
+	streamHTTPClient.Transport = reportingTransport{base: streamHTTPClient.Transport, report: app.reportRequestOutcome}
+	go app.watchConnectivity()
+	go app.watchLinkTriggers()
 
 	// Repaint the current page after every log write so wrapped log text never
 	// lingers over the interface.
@@ -1867,10 +1933,19 @@ func (a *App) MarkFileAsCorrupted(filePath string) {
 	a.corruptedFiles[filePath] = true
 }
 
-// IsFileCorrupted checks if a file is marked as corrupted.
+// IsFileCorrupted checks if a file is marked as corrupted. A mark that came
+// from repeated online failures expires after fetchRetryAfter and clears its
+// attempt count, so a rate limited burst recovers on its own.
 //
-// IsFileCorrupted 检查一个文件是否被标记为已损坏。
+// IsFileCorrupted 检查一个文件是否被标记为已损坏。在线连败留下的标记在
+// fetchRetryAfter 后过期并清空失败计数，被限流的一阵请求能自行恢复。
 func (a *App) IsFileCorrupted(filePath string) bool {
+	if at, ok := a.corruptedAt[filePath]; ok && time.Since(at) > fetchRetryAfter {
+		delete(a.corruptedAt, filePath)
+		delete(a.corruptedFiles, filePath)
+		delete(a.onlineAttempts, filePath)
+		return false
+	}
 	return a.corruptedFiles[filePath]
 }
 

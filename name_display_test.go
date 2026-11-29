@@ -6,21 +6,25 @@ import (
 	"testing"
 )
 
-// TestAlignSeparatorColHugsShorterField checks that the separator hugs the
-// shorter name field so the longer one takes the remaining space, and that a
-// side never drops below half of the available space.
+// TestAlignSeparatorColStaysClose checks that the separator sits right after
+// the widest first field so the two fields stay close together, and that a
+// first field wider than half of the available space stops at half so the
+// second field keeps its room.
 //
-// TestAlignSeparatorColHugsShorterField 检查分隔符贴靠较短的名称字段，
-// 较长的字段占满剩余空间，且任一侧不低于可用空间的一半。
-func TestAlignSeparatorColHugsShorterField(t *testing.T) {
-	if got := alignSeparatorCol(nameWidths{first: 10, second: 4}, 2, 30); got != 24 {
-		t.Fatalf("short second field puts the separator at %d, want 24", got)
+// TestAlignSeparatorColStaysClose 检查分隔符紧跟最宽第一字段，两个字段保持
+// 靠近，且第一字段超过可用空间一半时止于一半，第二字段保有其空间。
+func TestAlignSeparatorColStaysClose(t *testing.T) {
+	if got := alignSeparatorCol(nameWidths{first: 10, second: 4}, 2, 30); got != 13 {
+		t.Fatalf("short second field puts the separator at %d, want 13", got)
 	}
 	if got := alignSeparatorCol(nameWidths{first: 4, second: 10}, 2, 30); got != 7 {
 		t.Fatalf("short first field puts the separator at %d, want 7", got)
 	}
-	if got := alignSeparatorCol(nameWidths{first: 8, second: 8}, 2, 30); got != 15 {
-		t.Fatalf("equal fields split the space at %d, want 15", got)
+	if got := alignSeparatorCol(nameWidths{first: 8, second: 8}, 2, 30); got != 11 {
+		t.Fatalf("equal fields put the separator at %d, want 11", got)
+	}
+	if got := alignSeparatorCol(nameWidths{first: 40, second: 2}, 2, 30); got != 15 {
+		t.Fatalf("an overwide first field puts the separator at %d, want 15", got)
 	}
 }
 

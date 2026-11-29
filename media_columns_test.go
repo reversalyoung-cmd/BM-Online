@@ -31,25 +31,32 @@ func TestColumnWidthsFollowConfig(t *testing.T) {
 	}
 }
 
-// TestFitNavColumnsDropsLeftmostFirst checks the drop order at the fixed
-// widths: the leftmost columns give up their slot first and the current
-// column keeps its slot, narrowing only when the terminal cannot hold it.
+// TestFitNavColumnsYieldOrder checks that the columns leave in the given
+// yield order and the current column never leaves, so the picker can protect
+// the searched rows by yielding its root column first.
 //
-// TestFitNavColumnsDropsLeftmostFirst 检查固定宽度下的让位顺序：
-// 最左的列先让位，当前列留位，只有放不下时才收窄。
-func TestFitNavColumnsDropsLeftmostFirst(t *testing.T) {
+// TestFitNavColumnsYieldOrder 检查各列按给定顺序让位，当前列永不离开，
+// 选择器因此能先让根列来保住搜出的行。
+func TestFitNavColumnsYieldOrder(t *testing.T) {
 	widths := []int{20, 36, 36}
-	if first, span := fitNavColumns(widths, 0, 2, 94); first != 0 || span != 94 {
-		t.Fatalf("room 94 keeps from %d spanning %d, want from 0 spanning 94", first, span)
+	yield := []int{0, 1}
+	kept, span := fitNavColumns(widths, 0, 2, 94, yield)
+	if !kept[0] || !kept[1] || !kept[2] || span != 94 {
+		t.Fatalf("room 94 keeps %v spanning %d, want all three spanning 94", kept, span)
 	}
-	if first, span := fitNavColumns(widths, 0, 2, 79); first != 1 || span != 73 {
-		t.Fatalf("room 79 keeps from %d spanning %d, want from 1 spanning 73", first, span)
+	kept, span = fitNavColumns(widths, 0, 2, 79, yield)
+	if kept[0] || !kept[1] || !kept[2] || span != 73 {
+		t.Fatalf("room 79 keeps %v spanning %d, want the leftmost gone spanning 73", kept, span)
 	}
-	if first, span := fitNavColumns(widths, 0, 2, 30); first != 2 || span != 30 {
-		t.Fatalf("room 30 keeps from %d spanning %d, want only the current column at 30", first, span)
+	kept, span = fitNavColumns(widths, 0, 2, 30, yield)
+	if !kept[2] || span != 30 {
+		t.Fatalf("room 30 keeps %v spanning %d, want only the current column at 30", kept, span)
 	}
-	if first, span := fitNavColumns(widths, 1, 0, 30); first != 1 || span != 0 {
-		t.Fatalf("no navigation column keeps from %d spanning %d, want none", first, span)
+
+	pickWidths := []int{36, 20, 36}
+	kept, span = fitNavColumns(pickWidths, 0, 2, 75, []int{1, 0})
+	if kept[1] || !kept[0] || !kept[2] || span != 73 {
+		t.Fatalf("the picker yield keeps %v spanning %d, want the root gone and the content kept", kept, span)
 	}
 }
 
@@ -117,5 +124,50 @@ func TestRenderColumnsHidesDividerWithoutPreview(t *testing.T) {
 	media.levels[0].cursor = 1
 	if out := media.renderColumns(80, 5, nil); !strings.Contains(out, "│") {
 		t.Fatalf("divider missing next to the preview: %q", out)
+	}
+}
+
+// TestPreviewColumnKeepsScrollbarMargin checks that the preview column stops
+// one blank column before the scrollbar, so its names never touch the
+// scrollbar line.
+//
+// TestPreviewColumnKeepsScrollbarMargin 检查预览列在滚动条前留一列空白，
+// 名字永不碰到滚动条线。
+func TestPreviewColumnKeepsScrollbarMargin(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	root := &media.levels[0]
+	root.setLevelEntries([]mediaEntry{{name: "pl", kind: mediaEntryPlaylist, trackID: 9}})
+
+	for _, w := range []int{43, 60, 120} {
+		_, preview := media.planColumns(w)
+		if preview == nil {
+			t.Fatalf("w %d: the preview column is missing", w)
+		}
+		if end := preview.x + preview.width - 1; end >= w-1 {
+			t.Fatalf("w %d: the preview column ends at %d, want before %d", w, end, w-1)
+		}
+	}
+}
+
+// TestLocalDirRowsCarryNoIcon checks that the folder rows of the offline mode
+// and the local music branch render without a type icon and without leading
+// spaces while the song rows keep their icon.
+//
+// TestLocalDirRowsCarryNoIcon 检查离线模式与本地音乐分支的文件夹行不带类型图标
+// 也不带前缀空格，歌曲行保留自己的图标。
+func TestLocalDirRowsCarryNoIcon(t *testing.T) {
+	o := &Media{}
+	row, _ := o.entryLine(mediaLevel{}, mediaEntry{name: "folder", kind: mediaEntryLocalDir, path: "/m/folder"}, false, nil)
+	if row.prefix != "" {
+		t.Fatalf("local folder prefix %q, want no icon and no padding", row.prefix)
+	}
+	row, _ = o.entryLine(mediaLevel{}, mediaEntry{name: "a.mp3", kind: mediaEntryLocalFile, path: "/m/a.mp3"}, false, nil)
+	if row.prefix != "♪ " {
+		t.Fatalf("local song prefix %q, want the song icon", row.prefix)
+	}
+	row, _ = o.entryLine(mediaLevel{}, mediaEntry{name: "My Music", kind: mediaEntryFolder}, false, nil)
+	if row.prefix != "● " {
+		t.Fatalf("online folder prefix %q, want the folder icon", row.prefix)
 	}
 }

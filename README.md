@@ -22,7 +22,8 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 ![](images/image2.png)
 
 - One tree holds the online catalog and the local music browsing, with a preview column
-- Every row starts with a type icon: `●` liked songs, `●` daily recommendations, `●` personal radar, `●` my music and folders, `☰` playlist, `●` a playlist the account cannot modify, `☰` album, `●` local music, `♪` song, `●` search category, `●` QR code login, `✕` log out. Every glyph has display width one and the same visual weight
+- Rows start with a type icon: `●` liked songs, `●` daily recommendations, `●` personal radar, `●` my music, folders and artists, `☰` playlist, `●` a playlist the account cannot modify, `☰` album, `●` local music, `♪` song, `●` search category, `●` QR code login, `✕` log out. Every glyph has display width one and the same visual weight. Folder rows in the offline mode and Local Music carry no icon and no leading spaces: the name starts at the row edge, like the folders of the original BM
+- Back out one level and enter again and the cursor lands on the same row, like the original BM
 - QR code login, session stored in `~/.config/BM-online/ncm_cookie.json`
 - Playlist info lives in flat text indexes: the tree and the previews read them without a network wait
 - `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing without opening the song list. In shuffle mode the starting song is picked at random
@@ -37,14 +38,20 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Desktop notifications collapse to the last song of a burst, so a long press notifies once
 - Removing songs from the playlist mutes at once and one switch answers the whole cancel burst. The shuffle pick runs after the burst
 - A network failure keeps loading the same song and resumes where it stopped: no error popup, no skip, the request restarts 3 seconds later
+- A playback stall revives itself: a position that does not move for 10 seconds seeks again, and if it still stays it rebuilds the whole song, so playback never stays silent forever
 - Error notifications collapse like the song changes, so a skip storm pops one notification with the count and the last message
 - `/` searches: on the root level it opens the online search screen; on every other level it filters that level in place and only the matching rows stay visible
 - The filter box sits on the last row and matches while you type. `left` and `right` move the caret inside the input. `enter` and `esc` both close it and keep the filter; the next `esc` clears the filter
 - The online search screen takes a query on `enter`. The left column lists the five scopes: songs, artists, albums, playlists and lyrics. The right column follows the cursor with that scope's results, with no row limit
-- Results appear group by group as they land and each group first takes one page, fetching the next when the cursor nears the end. The same query reuses the results at once
+- One search fetches the scope under the cursor alone, one request at a time and 30 rows per page, and the cursor near the end fetches the next page. Moving the scope cursor searches that group. The same query reuses the results at once
+- A query that is a NetEase share link or a plain numeric ID opens its entity at once: an album opens its tracks, an artist opens its album list, and everything else searches by ID
+- A failed fetch retries every 3 seconds and the status bar reports the failure only after 20 seconds of trying. The first landed rows repaint the preview at once
 - On the online search screen `/` and `f` reopen the input with the current query. The back keys only step out of a result category and stop at the scope column
 - On the online search screen `ctrl+e`, `shift+e`, `alt+x` or `ctrl+y` opens the media library tree. The tree sits to the right of the results and the picker selects the result under the cursor
-- `enter` lands the selection on the target under the cursor. A playlist row or level takes it in and a local directory row or level downloads it, while a playlist or an album opens a folder of its own name there
+- `enter` lands the selection on the target under the cursor. A playlist row or level takes it in and a local directory row or level downloads it, while a playlist, an album or an artist opens a folder of its own name there
+- An artist result is editable too: its hot songs take part in adding, downloading and playlist creation like album tracks
+- An album or an artist landing on the account playlist list creates a playlist of its own name there and fills it with its songs
+- `e` creates a new row in the edit mode: on a local directory row the folder lands in that directory, on a local level in that level, and on the playlist list a playlist
 - `esc` closes the tree and puts the cursor back on the search result. The left key on the picker root closes it too
 - `ctrl+c` force closes the search page and `tab` closes it before it switches away, leaving no search state behind
 - The first program start after a boot caches every daily recommend cover
@@ -52,6 +59,8 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - A lyric panel on the player page, toggled with `Y` and remembered across runs. Synced lines follow the playback position. The current line keeps its translation first and the surrounding lines fill the rest by importance. Rows follow a fixed brightness ladder scaled from the cover color: the current original, its translation at 75 percent, the context originals at 40 percent and the context translations at 30 percent, so the pair of the current line highlights together and the tiers stay apart on every terminal. Translations can be hidden with `T`, appear in the Chinese interface only, and lyrics are cached under the index directory
 
 ### Terminal UI
+
+- Logs land in `~/.cache/BM-online/bm-online.log`, written to both the terminal and the file
 
 - Responsive layout that adapts to the terminal size
 - Column dividers and a scrollbar in the yazi border style

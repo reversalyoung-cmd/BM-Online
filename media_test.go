@@ -81,10 +81,10 @@ func TestMediaEmptyLevelKeepsDividers(t *testing.T) {
 	}
 }
 
-// TestMediaSelectAdvance checks that the select key toggles the row and moves
-// the cursor down one row without wrapping.
+// TestMediaSelectAdvance checks that the select key moves the cursor down
+// one row and wraps back to the top at the end of the level.
 //
-// TestMediaSelectAdvance 检查选择键切换行选中且光标下移一行不循环。
+// TestMediaSelectAdvance 检查选择键把光标下移一行，到层尾绕回顶部。
 func TestMediaSelectAdvance(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	o := &Media{}
@@ -95,8 +95,8 @@ func TestMediaSelectAdvance(t *testing.T) {
 		t.Fatalf("cursor %d, want 1", o.currentLevel().cursor)
 	}
 	o.selectAdvance()
-	if o.currentLevel().cursor != 1 {
-		t.Fatalf("cursor wrapped to %d, want 1", o.currentLevel().cursor)
+	if o.currentLevel().cursor != 0 {
+		t.Fatalf("cursor %d, want the wrap back to 0", o.currentLevel().cursor)
 	}
 }
 
@@ -265,6 +265,75 @@ func TestKeepMediaCursor(t *testing.T) {
 	}
 }
 
+// TestBrowsePositionReturnsOnReentry checks that leaving a local level
+// records its cursor and scroll window and that entering the directory again
+// lands on the same rows, the browse position memory of the original BM.
+//
+// TestBrowsePositionReturnsOnReentry 检查离开本地层时记下光标与滚动窗口，
+// 再次进入同一目录落在同一位置，即原版 BM 的浏览位置记忆。
+func TestBrowsePositionReturnsOnReentry(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	quietStdout(t)
+	old := GlobalConfig
+	GlobalConfig = &Config{}
+	defer func() { GlobalConfig = old }()
+
+	dir := t.TempDir()
+	for _, name := range []string{"a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	media := newMediaTestPage(t)
+	entry := mediaEntry{name: "lib", kind: mediaEntryLocalDir, path: dir}
+	media.pushLocalLevel(entry)
+	drainActions(t, media.app)
+	level := media.currentLevel()
+	level.cursor = 3
+	level.offset = 2
+	if !media.escapeBack() {
+		t.Fatal("escape reported nothing to back out")
+	}
+
+	media.pushLocalLevel(entry)
+	drainActions(t, media.app)
+	level = media.currentLevel()
+	if level.cursor != 3 || level.offset != 2 {
+		t.Fatalf("re-entered at cursor %d offset %d, want 3 and 2", level.cursor, level.offset)
+	}
+}
+
+// TestBrowsePositionClampsToShrunkLevel checks that a remembered position
+// lands inside the rows a level holds now and lands only once, so a later
+// refresh never pulls the cursor back.
+//
+// TestBrowsePositionClampsToShrunkLevel 检查记忆位置落在层现有的行内且只落一次，
+// 后续刷新不会把光标拽回去。
+func TestBrowsePositionClampsToShrunkLevel(t *testing.T) {
+	o := &Media{}
+	level := mediaLevel{title: "songs", playlistID: 7}
+	level.setLevelEntries([]mediaEntry{{name: "a"}, {name: "b"}, {name: "c"}, {name: "d"}, {name: "e"}})
+	level.cursor = 4
+	level.offset = 3
+	o.levels = []mediaLevel{{title: "root"}, level}
+	if !o.popLevel() {
+		t.Fatal("popLevel reported no level to drop")
+	}
+
+	shrunk := mediaLevel{title: "songs", playlistID: 7}
+	shrunk.setLevelEntries([]mediaEntry{{name: "a"}, {name: "b"}})
+	o.restoreBrowse(&shrunk)
+	if shrunk.cursor != 1 || shrunk.offset != 1 {
+		t.Fatalf("shrunk level landed at cursor %d offset %d, want 1 and 1", shrunk.cursor, shrunk.offset)
+	}
+
+	shrunk.cursor = 0
+	applyBrowse(&shrunk)
+	if shrunk.cursor != 0 {
+		t.Fatalf("a second apply moved the cursor to %d, want it left alone", shrunk.cursor)
+	}
+}
+
 // TestPauseForSwitchSettles checks that every switch press is accepted and
 // that only the newest one decides whether the pause is undone. A superseded
 // press, for example one stuck behind a dead network, never blocks that
@@ -338,8 +407,8 @@ func TestMediaCurrentLevelBeforeInit(t *testing.T) {
 func TestSendNotificationKeepsLast(t *testing.T) {
 	app := &App{}
 	app.notificationsEnabled.Store(true)
-	app.sendNotification("first", "one", "")
-	app.sendNotification("last", "two", "")
+	app.sendNotification(1, "first", "one", "")
+	app.sendNotification(2, "last", "two", "")
 	defer app.notifyTimer.Stop()
 	app.notifyMu.Lock()
 	defer app.notifyMu.Unlock()
@@ -670,6 +739,7 @@ func TestSearchFiltersSongLevelInPlace(t *testing.T) {
 	for _, r := range "alp" {
 		media.HandleKey(r)
 	}
+	time.Sleep(2 * filterSettle)
 	drainActions(t, media.app)
 	level := media.currentLevel()
 	if len(level.entries) != 1 || level.entries[0].name != "alpha" {
@@ -713,6 +783,7 @@ func TestFilterInputEscapeKeepsQuery(t *testing.T) {
 	for _, r := range "bet" {
 		media.HandleKey(r)
 	}
+	time.Sleep(2 * filterSettle)
 	drainActions(t, media.app)
 	media.HandleKey('\x1b')
 	if media.searchMode != searchNone {
@@ -755,6 +826,7 @@ func TestSearchFiltersLocalLevelInPlace(t *testing.T) {
 	for _, r := range "bet" {
 		media.HandleKey(r)
 	}
+	time.Sleep(2 * filterSettle)
 	drainActions(t, media.app)
 	level := media.currentLevel()
 	if len(level.entries) != 1 || level.entries[0].name != "beta.mp3" {
@@ -1362,11 +1434,13 @@ func TestPlaylistRecoveryFollowsPlayingSong(t *testing.T) {
 	}
 }
 
-// TestSelectAddOnlyAdds checks that the select key adds missing songs and
-// keeps the songs that are already inside.
+// TestToggleSelectRemovesSelectedSong checks that the select key adds a
+// missing song and removes one that is already in the playlist, so the media
+// page can drop rows like the playlist page does.
 //
-// TestSelectAddOnlyAdds 检查选择键加入缺失的歌，已在列表的歌保持不动。
-func TestSelectAddOnlyAdds(t *testing.T) {
+// TestToggleSelectRemovesSelectedSong 检查选择键加入缺失的歌并移出已在列表的歌，
+// 媒体库页因此能像播放列表页一样删行。
+func TestToggleSelectRemovesSelectedSong(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	old := GlobalConfig
 	GlobalConfig = &Config{App: AppConfig{Storage: filepath.Join(t.TempDir(), "storage.json")}}
@@ -1379,13 +1453,16 @@ func TestSelectAddOnlyAdds(t *testing.T) {
 	media := &Media{app: app}
 	app.pages = []Page{media}
 	app.currentPageIndex = 0
-	media.selectAdd("a.mp3")
+	song := mediaEntry{name: "a", kind: mediaEntrySong, track: idxTrack{path: "a.mp3"}}
+	media.levels = []mediaLevel{{entries: []mediaEntry{song}}}
+
+	media.toggleCursor()
 	if !slices.Contains(app.Playlist, "a.mp3") {
-		t.Fatal("select did not add the song")
+		t.Fatal("the select key did not add the song")
 	}
-	media.selectAdd("a.mp3")
-	if len(app.Playlist) != 1 {
-		t.Fatalf("playlist has %d entries, want 1", len(app.Playlist))
+	media.toggleCursor()
+	if slices.Contains(app.Playlist, "a.mp3") {
+		t.Fatal("the select key did not remove the selected song")
 	}
 }
 
@@ -1475,7 +1552,7 @@ func TestSearchScopeColumnStaysLeftAndWide(t *testing.T) {
 // TestCursorRowHighlightExtendsPastName 检查光标行的白色框在名字右侧
 // 延伸 cursorRowPad 列。
 func TestCursorRowHighlightExtendsPastName(t *testing.T) {
-	out := drawColumnCell(1, 12, 1, rowText{prefix: "● ", first: "歌曲"}, "\x1b[7m", true, false, nameWidths{})
+	out := drawColumnCell(1, 12, 1, rowText{prefix: "● ", first: "歌曲"}, "\x1b[7m", true, false, nameWidths{}, 0)
 	if !strings.Contains(out, "● 歌曲  \x1b[0m") {
 		t.Fatalf("cursor box does not extend past the name: %q", out)
 	}
@@ -1490,7 +1567,7 @@ func TestSearchScopeRowBoxExtendsLeft(t *testing.T) {
 	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient()}
 	media := NewMedia(app)
 	geom := mediaGeometry{x: 1, width: 12, col: searchScopeLevel("搜索: q"), nameWidths: nameWidths{}}
-	out := media.drawMediaRow(geom, 0, false, true, nil, 10)
+	out := media.drawMediaRow(geom, 0, false, true, nil, 10, 0)
 	if !strings.Contains(out, "\x1b[7m  ● 歌曲") {
 		t.Fatalf("scope row box does not extend left: %q", out)
 	}
@@ -1517,7 +1594,7 @@ func TestRootCursorBoxExtendsLeft(t *testing.T) {
 	if geoms[0].width < full {
 		t.Fatalf("root column width %d, want at least the content width %d", geoms[0].width, full)
 	}
-	out := media.drawMediaRow(geoms[0], 0, false, true, nil, 10)
+	out := media.drawMediaRow(geoms[0], 0, false, true, nil, 10, 0)
 	if !strings.Contains(out, "\x1b[7m  ") {
 		t.Fatalf("root cursor box does not extend left: %q", out)
 	}
@@ -1707,6 +1784,7 @@ func TestSearchPageNext(t *testing.T) {
 		t.Fatalf("a fetch in flight still asks for page %d, want -1", got)
 	}
 	data.paging[searchCatSongs] = false
+	data.totals[searchCatSongs] = 90
 	data.pages[searchCatSongs] = 3
 	if got := searchPageNext(data, searchCatSongs); got != -1 {
 		t.Fatalf("every result loaded still asks for page %d, want -1", got)
@@ -1721,23 +1799,137 @@ func TestSearchPageNext(t *testing.T) {
 	}
 }
 
-// TestEditModeOpensAtRoot checks that the playlist edit mode lands the cursor
-// on the root level however deep the tree was when it opened.
+// TestParseSearchInputRecognizesDirect checks the direct query recognition
+// the FNE parseInput does: a share link carries its kind, a plain numeric id
+// takes the search type and a keyword reports no hit.
 //
-// TestEditModeOpensAtRoot 检查歌单编辑模式把光标落在根目录下，
-// 不论打开时树有多深。
-func TestEditModeOpensAtRoot(t *testing.T) {
+// TestParseSearchInputRecognizesDirect 检查 FNE 的 parseInput 直指查询识别：
+// 分享链接自带类型，纯数字 id 取搜索类型，关键词不报命中。
+func TestParseSearchInputRecognizesDirect(t *testing.T) {
+	cases := []struct {
+		text string
+		kind int
+		id   int64
+	}{
+		{"https://music.163.com/song?id=347230", searchCatSongs, 347230},
+		{"https://music.163.com/album?id=32311", searchCatAlbums, 32311},
+		{"http://music.163.com/playlist?id=7001", searchCatPlaylists, 7001},
+		{"https://music.163.com/artist?id=10559", searchCatArtists, 10559},
+		{"347230", searchCatLyrics, 347230},
+	}
+	for _, c := range cases {
+		direct := parseSearchInput(c.text, searchCatLyrics)
+		if direct == nil || direct.kind != c.kind || direct.id != c.id {
+			t.Fatalf("parseSearchInput(%q) = %+v, want kind %d id %d", c.text, direct, c.kind, c.id)
+		}
+	}
+	for _, text := range []string{"", "hello", "song 123", "-347230", "12a"} {
+		if direct := parseSearchInput(text, searchCatSongs); direct != nil {
+			t.Fatalf("parseSearchInput(%q) = %+v, want no hit", text, direct)
+		}
+	}
+}
+
+// TestSubmitSearchFetchesOneScope checks that one submit fetches the scope
+// under the cursor alone, one request at a time like the FNE search, and
+// records the fetch word.
+//
+// TestSubmitSearchFetchesOneScope 检查一次提交只抓光标处的范围，
+// 与 FNE 搜索一样一次一个请求，并记下抓取词。
+func TestSubmitSearchFetchesOneScope(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchType = searchCatSongs
+	media.submitOnlineSearch("hello")
+	data := media.searchData
+	if data == nil || data.kw != "hello" {
+		t.Fatal("the submit did not record the fetch word")
+	}
+	if !data.paging[searchCatSongs] {
+		t.Fatal("the scope under the cursor did not start its fetch")
+	}
+	for _, searchType := range [...]int{searchCatArtists, searchCatAlbums, searchCatPlaylists, searchCatLyrics} {
+		if data.paging[searchType] || data.pages[searchType] != 0 {
+			t.Fatalf("scope %d fetched along with the songs scope", searchType)
+		}
+	}
+}
+
+// TestSubmitSearchDirectLinkSkipsKeywordFetch checks that a direct link
+// opens its entity at once and records the fetch word of the FNE doSearch
+// without starting a keyword fetch: no scope fetches until the cursor asks
+// for one.
+//
+// TestSubmitSearchDirectLinkSkipsKeywordFetch 检查直指链接立即打开其实体，
+// 并记下 FNE 的 doSearch 的抓取词，但不开关键词抓取：光标要之前
+// 任何范围都不抓。
+func TestSubmitSearchDirectLinkSkipsKeywordFetch(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchType = searchCatSongs
+	media.submitOnlineSearch("https://music.163.com/album?id=32311")
+	data := media.searchData
+	if data == nil || data.kw != "32311" {
+		t.Fatalf("the direct link search record is %+v, want the fetch word 32311", data)
+	}
+	for _, searchType := range [...]int{searchCatSongs, searchCatArtists, searchCatAlbums, searchCatPlaylists, searchCatLyrics} {
+		if data.paging[searchType] || data.pages[searchType] != 0 {
+			t.Fatalf("scope %d started a keyword fetch on a direct link", searchType)
+		}
+	}
+	if len(media.levels) == 0 || !media.levels[0].isSearch {
+		t.Fatal("a direct link lost the search scope level")
+	}
+}
+
+// TestScopeCursorSwitchesSearchGroup checks that moving the scope cursor to
+// another result group starts its search at once, one request at a time.
+//
+// TestScopeCursorSwitchesSearchGroup 检查范围光标移到另一个结果组立即
+// 开搜该组，一次一个请求。
+func TestScopeCursorSwitchesSearchGroup(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchType = searchCatSongs
+	media.submitOnlineSearch("hello")
+	media.levels = []mediaLevel{searchScopeLevel("Search: hello")}
+	media.moveCursor(2)
+	if media.searchType != searchCatAlbums {
+		t.Fatalf("search type %d, want albums", media.searchType)
+	}
+	if !media.searchData.paging[searchCatAlbums] {
+		t.Fatal("the scope under the cursor did not start its fetch")
+	}
+}
+
+// TestEditModeKeepsTheCursor checks that entering the playlist edit mode
+// keeps the cursor at the position it was browsing, so the screen never
+// bounces back to the root.
+//
+// TestEditModeKeepsTheCursor 检查进入歌单编辑模式时把光标留在浏览处，
+// 画面不弹回根目录。
+func TestEditModeKeepsTheCursor(t *testing.T) {
 	useEditTestConfig(t)
 	quietStdout(t)
 	media := newMediaTestPage(t, "song")
 	media.levels = append(media.levels, mediaLevel{title: "more"})
+	before := len(media.levels)
 
 	media.enterEditMode()
 	if !media.editMode {
 		t.Fatal("the edit mode did not open")
 	}
-	if len(media.levels) != 1 {
-		t.Fatalf("the edit mode kept %d levels, want only the root", len(media.levels))
+	if len(media.levels) != before {
+		t.Fatalf("the edit mode kept %d levels, want the browse position %d", len(media.levels), before)
+	}
+	if media.currentLevel().title != "more" {
+		t.Fatalf("the cursor sits on %q, want the level it was browsing", media.currentLevel().title)
 	}
 }
 
@@ -1965,6 +2157,33 @@ func TestPickerRootMatchesTreeRoot(t *testing.T) {
 	if !withGutter.MatchString(screen) {
 		t.Fatal("the picker root rows lost their 2 column gutter")
 	}
+
+	group := mediaLevel{title: "songs", searchGroup: true, searchType: searchCatSongs}
+	group.setLevelEntries([]mediaEntry{{name: "hit.mp3", kind: mediaEntrySong}})
+	target := mediaLevel{title: "我的歌单"}
+	target.setLevelEntries([]mediaEntry{{name: "pl1", kind: mediaEntryPlaylist, trackID: 5}})
+	media.levels = []mediaLevel{media.levels[0], group, media.levels[1], target}
+	media.pickBaseLevels = 2
+
+	geoms, _ = media.planColumns(120)
+	if len(geoms) != 4 {
+		t.Fatalf("the deep picker shows %d columns, want 4", len(geoms))
+	}
+	if geoms[1].width != 36 {
+		t.Fatalf("the searched rows column is %d wide, want the navigation width 36", geoms[1].width)
+	}
+	if geoms[2].width != 20 || !geoms[2].root {
+		t.Fatalf("the pick root column is %d wide root %v, want the tree root style", geoms[2].width, geoms[2].root)
+	}
+
+	narrow, _ := media.planColumns(80)
+	names := make([]string, 0, len(narrow))
+	for _, geom := range narrow {
+		names = append(names, geom.col.title)
+	}
+	if len(narrow) != 2 || names[0] != "songs" || names[1] != "我的歌单" {
+		t.Fatalf("the narrow picker keeps %v, want the searched rows and the target column", names)
+	}
 }
 
 // TestForceLeaveSearchKeys checks that ctrl+c force closes the online search
@@ -1996,5 +2215,499 @@ func TestForceLeaveSearchKeys(t *testing.T) {
 	}
 	if media.view != onlineViewTree {
 		t.Fatal("tab kept the search page open")
+	}
+}
+
+// TestOnlineFailureMarkExpires checks that the corrupted mark of an online
+// path expires after the cooldown and clears its attempt count, so a rate
+// limited burst recovers on a later visit.
+//
+// TestOnlineFailureMarkExpires 检查在线路径的损坏标记在冷却后过期并清空失败
+// 计数，被限流的一阵请求在之后的访问里恢复。
+func TestOnlineFailureMarkExpires(t *testing.T) {
+	a := &App{
+		corruptedFiles: make(map[string]bool),
+		corruptedAt:    make(map[string]time.Time),
+		onlineAttempts: make(map[string]int),
+	}
+	a.corruptedFiles["p"] = true
+	a.corruptedAt["p"] = time.Now().Add(-2 * fetchRetryAfter)
+	a.onlineAttempts["p"] = 2
+	if a.IsFileCorrupted("p") {
+		t.Fatal("an expired mark still reports corrupted")
+	}
+	if a.corruptedFiles["p"] || a.onlineAttempts["p"] != 0 {
+		t.Fatal("the expired mark or its attempts survived")
+	}
+}
+
+// TestPickerNarrowKeepsResultsAndRoot checks that the narrowest picker rows
+// keep the searched rows and the pick root: the searched rows shrink to the
+// scope width instead of giving way.
+//
+// TestPickerNarrowKeepsResultsAndRoot 检查最窄的选择器保留搜出的行与根层：
+// 搜出的行缩到范围列宽度而不是让位。
+func TestPickerNarrowKeepsResultsAndRoot(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchQuery = "q"
+	group := mediaLevel{title: "songs", searchGroup: true, searchType: searchCatSongs}
+	group.setLevelEntries([]mediaEntry{{name: "hit.mp3", kind: mediaEntrySong}})
+	media.levels = []mediaLevel{searchScopeLevel("搜索: q"), group}
+	media.pickMode = true
+	media.pickBaseLevels = 2
+	root := media.buildPickRootLevel()
+	root.setLevelEntries([]mediaEntry{{name: "我的歌单", kind: mediaEntryFolder}})
+	media.levels = append(media.levels, root)
+
+	geoms, _ := media.planColumns(35)
+	if len(geoms) != 2 {
+		t.Fatalf("the narrowest picker keeps %d columns, want the results and the root", len(geoms))
+	}
+	if geoms[0].col.title != "songs" || geoms[0].width != 12 {
+		t.Fatalf("the searched rows column is %q wide %d, want the scope width 12", geoms[0].col.title, geoms[0].width)
+	}
+	if geoms[1].col.title != "" || geoms[1].width != 20 || !geoms[1].root {
+		t.Fatalf("the pick root column is %q wide %d root %v, want the tree root style", geoms[1].col.title, geoms[1].width, geoms[1].root)
+	}
+}
+
+// TestRequestRedrawCoalescesBursts checks that a burst of background batches
+// queues one repaint inside the coalesce window, so streaming results keep the
+// screen responsive.
+//
+// TestRequestRedrawCoalescesBursts 检查一阵后台批次在合并窗口内只排一次重绘，
+// 流式结果不压垮画面。
+func TestRequestRedrawCoalescesBursts(t *testing.T) {
+	app := &App{actionQueue: make(chan func(), 8)}
+	app.requestRedraw()
+	app.requestRedraw()
+	app.requestRedraw()
+	time.Sleep(3 * redrawCoalesce)
+	count := 0
+	for len(app.actionQueue) > 0 {
+		<-app.actionQueue
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("the burst queued %d repaints, want 1", count)
+	}
+}
+
+// TestPickAddSongsReportsExisting checks that songs already in the target
+// playlist are reported as already there and never sent to the server.
+//
+// TestPickAddSongsReportsExisting 检查目标歌单已有的歌报告为已有，不送服务端。
+func TestPickAddSongsReportsExisting(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.pickMode = true
+	media.pickBaseLevels = len(media.levels)
+	media.index.storeTracks(5, "我的歌单", []ncm.SongItem{{ID: 1, Name: "s", Artists: "a"}})
+
+	media.pickAddSongs(5, "s", []mediaEntry{{name: "s", kind: mediaEntrySong, trackID: 1}})
+	if media.status != "已有" {
+		t.Fatalf("the existing song reported %q, want 已有", media.status)
+	}
+	if media.pickMode {
+		t.Fatal("the picker stayed open after the feedback")
+	}
+}
+
+// TestRowSpillsIntoEmptySpace checks that a name runs past the column edge
+// only where no divider stands: the lone column without a preview shows the
+// name in full and every name beside a divider stops before it, in the browse
+// mode and in the playlist edit mode alike.
+//
+// TestRowSpillsIntoEmptySpace 检查名字只在没有分隔线处越过列边：
+// 无预览的独列完整显示，分隔线旁的名字停在线前，
+// 浏览模式与歌单编辑模式一致。
+func TestRowSpillsIntoEmptySpace(t *testing.T) {
+	useEditTestConfig(t)
+	long := strings.Repeat("A", 36)
+	media := newMediaTestPage(t)
+	root := &media.levels[0]
+	root.setLevelEntries([]mediaEntry{{name: long, kind: mediaEntryFolder}})
+
+	screen := captureMediaView(t, media)
+	if !strings.Contains(screen, long) {
+		t.Fatal("the lone row did not spill into the empty space")
+	}
+
+	child := mediaLevel{title: "child"}
+	child.setLevelEntries([]mediaEntry{{name: "x", kind: mediaEntrySong}})
+	media.levels = append(media.levels, child)
+	screen = captureMediaView(t, media)
+	if strings.Contains(screen, long) {
+		t.Fatal("the row with a neighbour crossed the divider")
+	}
+
+	media.levels = []mediaLevel{*root, {title: "empty"}}
+	screen = captureMediaView(t, media)
+	if strings.Contains(screen, long) {
+		t.Fatal("the row beside a blank column crossed the divider")
+	}
+
+	media.editMode = true
+	media.editSel = make(map[string]bool)
+	screen = captureMediaView(t, media)
+	if strings.Contains(screen, long) {
+		t.Fatal("the edit mode crossed the divider")
+	}
+
+	media.levels = media.levels[:1]
+	screen = captureMediaView(t, media)
+	if !strings.Contains(screen, long) {
+		t.Fatal("the edit mode truncated a row without a divider")
+	}
+}
+
+// TestSearchAlignedRowsWidenIntoBlankSpace checks that the aligned rows of
+// the search results show both name fields in full while the right side holds
+// no content: the overflow budget widens the whole aligned layout.
+//
+// TestSearchAlignedRowsWidenIntoBlankSpace 检查搜索结果的对齐行在右侧没有
+// 内容时两个名称字段都完整显示：溢出预算加宽整个对齐版面。
+func TestSearchAlignedRowsWidenIntoBlankSpace(t *testing.T) {
+	useEditTestConfig(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchQuery = "zhouyang"
+	media.nameDisplayMode = nameDisplayAlign
+	media.levels = []mediaLevel{
+		searchScopeLevel("搜索: zhouyang"),
+		{title: "歌曲"},
+	}
+	media.levels[1].setLevelEntries([]mediaEntry{
+		{name: "宣子,包子Musasada - The Way I Still Love You.mp3", kind: mediaEntrySong, trackID: 1},
+	})
+
+	screen := captureMediaView(t, media)
+	if !strings.Contains(screen, "宣子,包子Musasada") {
+		t.Fatal("the first name field did not widen into the blank space")
+	}
+	if !strings.Contains(screen, "The Way I Still Love You") {
+		t.Fatal("the second name field did not widen into the blank space")
+	}
+}
+
+// TestEditCreateRefusesRoot checks that the create input never opens on the
+// root level or anywhere the logic forbids a new row.
+//
+// TestEditCreateRefusesRoot 检查根层与逻辑不允许处不打开新建输入。
+func TestEditCreateRefusesRoot(t *testing.T) {
+	useMediaSearchKeys(t)
+	media := newMediaTestPage(t)
+	media.editMode = true
+
+	media.editCreate()
+	if media.createActive {
+		t.Fatal("the root level opened the create input")
+	}
+	if !strings.Contains(media.status, "不能新建") {
+		t.Fatalf("the refusal reported %q, want the reason", media.status)
+	}
+}
+
+// TestEditCreateFolderOnLocalDir checks that a local directory level takes the
+// input and that the confirmed name becomes one folder in that directory.
+//
+// TestEditCreateFolderOnLocalDir 检查本地目录层收下输入，
+// 确认的名字在该目录下变成一个文件夹。
+func TestEditCreateFolderOnLocalDir(t *testing.T) {
+	useMediaSearchKeys(t)
+	dir := t.TempDir()
+	media := newMediaTestPage(t)
+	media.editMode = true
+	media.levels = append(media.levels, mediaLevel{title: "local", dirPath: dir})
+
+	media.editCreate()
+	if !media.createActive || !media.createFolder {
+		t.Fatal("the local directory level did not open the folder input")
+	}
+	for _, r := range "new folder" {
+		if r == ' ' {
+			r = ' '
+		}
+		media.handleCreateKey(r)
+	}
+	media.handleCreateKey(KeyEnter)
+	if media.createActive {
+		t.Fatal("the input stayed open after the confirmation")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new folder")); err != nil {
+		t.Fatalf("the new folder is missing: %v", err)
+	}
+}
+
+// TestEditCreatePlaylistOnAccountList checks that the account playlist list
+// takes the input for a new playlist and nothing else does.
+//
+// TestEditCreatePlaylistOnAccountList 检查账号歌单列表层收下新建歌单的输入，
+// 其余层级不收。
+func TestEditCreatePlaylistOnAccountList(t *testing.T) {
+	useMediaSearchKeys(t)
+	media := newMediaTestPage(t)
+	media.editMode = true
+	media.levels = append(media.levels, mediaLevel{title: "我的歌单", accountList: true})
+
+	media.editCreate()
+	if !media.createActive || media.createFolder {
+		t.Fatal("the account playlist list did not open the playlist input")
+	}
+	media.handleCreateKey('\x1b')
+	if media.createActive {
+		t.Fatal("esc did not close the input")
+	}
+}
+
+// TestRebuildRootFollowsSessionMode checks that the media root rebuilds around
+// the session mode: the music directory in the offline-only player and the
+// account tree in the full one.
+//
+// TestRebuildRootFollowsSessionMode 检查媒体库根层跟随会话模式重建：
+// 纯离线播放器是音乐目录，完整模式是带账号的树。
+func TestRebuildRootFollowsSessionMode(t *testing.T) {
+	useEditTestConfig(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.mp3"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	media := newMediaTestPage(t)
+	media.app.LibraryPath = dir
+
+	media.app.offlineMode = true
+	media.rebuildRoot()
+	if len(media.levels) != 1 || media.levels[0].dirPath != dir {
+		t.Fatalf("the offline root is %+v, want the music directory", media.levels)
+	}
+	if got := len(media.levels[0].entries); got != 1 {
+		t.Fatalf("the offline root holds %d rows, want the one song", got)
+	}
+
+	media.app.offlineMode = false
+	media.rebuildRoot()
+	if len(media.levels) != 1 || media.levels[0].dirPath != "" {
+		t.Fatalf("the online root is %+v, want the account tree", media.levels)
+	}
+}
+
+// TestPickAcceptsArtistResults checks that an artist result opens the tree
+// picker like a song, a playlist and an album do.
+//
+// TestPickAcceptsArtistResults 检查歌手结果像歌、歌单与专辑一样打开树选择器。
+func TestPickAcceptsArtistResults(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	level := mediaLevel{title: "artists"}
+	level.setLevelEntries([]mediaEntry{{name: "a", kind: mediaEntryArtist, trackID: 1}})
+	media.levels = []mediaLevel{level}
+
+	media.enterPickMode()
+	if !media.pickMode {
+		t.Fatalf("the artist result reported %q, want the picker open", media.status)
+	}
+}
+
+// TestPickCommitCreatesPlaylistOnList checks that an album or an artist
+// result on the account playlist list creates a playlist of its own name
+// there, while a song result still reports that the target is wrong.
+//
+// TestPickCommitCreatesPlaylistOnList 检查专辑或歌手结果落在账号歌单列表上时
+// 在该处建同名歌单，歌曲结果仍报告目标不对。
+func TestPickCommitCreatesPlaylistOnList(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.pickMode = true
+	level := mediaLevel{title: "playlists", accountList: true}
+	level.setLevelEntries([]mediaEntry{{name: "f", kind: mediaEntryFolder}})
+	media.levels = []mediaLevel{level}
+
+	media.pickEntry = mediaEntry{name: "a", kind: mediaEntryArtist, trackID: 1}
+	media.pickCommit()
+	if strings.Contains(media.status, "歌单或本地目录") {
+		t.Fatalf("the artist result reported %q on the playlist list", media.status)
+	}
+
+	media.pickEntry = mediaEntry{name: "al", kind: mediaEntryAlbum, trackID: 2}
+	media.pickCommit()
+	if strings.Contains(media.status, "歌单或本地目录") {
+		t.Fatalf("the album result reported %q on the playlist list", media.status)
+	}
+
+	media.pickEntry = mediaEntry{name: "s", kind: mediaEntrySong, trackID: 3}
+	media.pickCommit()
+	if !strings.Contains(media.status, "歌单或本地目录") {
+		t.Fatalf("the song result reported %q, want the wrong target message", media.status)
+	}
+}
+
+// TestEditCreateUnderLocalDirRow checks that the create key opens the name
+// input under a local directory row and the new folder lands in that
+// directory.
+//
+// TestEditCreateUnderLocalDirRow 检查新建键在本地目录行下打开命名输入框，
+// 新文件夹落在该目录里。
+func TestEditCreateUnderLocalDirRow(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	dir := t.TempDir()
+	media := newMediaTestPage(t)
+	level := mediaLevel{}
+	level.setLevelEntries([]mediaEntry{{name: "d", kind: mediaEntryLocalDir, path: dir}})
+	media.levels = []mediaLevel{level}
+
+	media.editCreate()
+	if !media.createActive {
+		t.Fatal("the create input did not open under a local directory row")
+	}
+	if media.createDir != dir {
+		t.Fatalf("the create directory is %q, want %q", media.createDir, dir)
+	}
+	media.createFinish("new folder")
+	if _, err := os.Stat(filepath.Join(dir, "new folder")); err != nil {
+		t.Fatalf("the new folder did not land in the directory: %v", err)
+	}
+}
+
+// TestEditPasteReportsRejectedRows checks that a paste no level accepts
+// reports why instead of staying silent.
+//
+// TestEditPasteReportsRejectedRows 检查任何层都不接受的粘贴报告理由，
+// 而不是保持沉默。
+func TestEditPasteReportsRejectedRows(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	level := mediaLevel{}
+	level.setLevelEntries([]mediaEntry{{name: "root", kind: mediaEntryFolder}})
+	media.levels = []mediaLevel{level}
+
+	media.editClip = editClipboard{entries: []mediaEntry{{name: "al", kind: mediaEntryAlbum, trackID: 1}}}
+	media.editPaste()
+	if media.status == "" {
+		t.Fatal("a rejected album paste stayed silent")
+	}
+}
+
+// TestDirectLinkScopeStillSearches checks that after a direct link opens its
+// entity the scope rows still fetch their groups: the search record of the
+// query lives on, so entering a scope opens its result level and starts its
+// search like any keyword search does.
+//
+// TestDirectLinkScopeStillSearches 检查直指链接打开实体后范围行仍抓取各自的
+// 结果组：该查询的搜索记录继续存活，进入一个范围像任何关键词搜索一样打开
+// 它的结果层并开搜。
+func TestDirectLinkScopeStillSearches(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	media.searchType = searchCatSongs
+	media.submitOnlineSearch("https://music.163.com/album?id=32311")
+	media.levels = media.levels[:1]
+
+	media.pushSearchCategory(searchCatSongs)
+	if len(media.levels) != 2 {
+		t.Fatalf("the scope opened %d levels, want the result level", len(media.levels))
+	}
+	if !media.searchData.paging[searchCatSongs] && media.searchData.pages[searchCatSongs] == 0 {
+		t.Fatal("the scope did not start its search after a direct link")
+	}
+}
+
+// TestSearchFailureQuietThenNotices checks the failure streak of one result
+// group: the first failure stays silent and records its time and the status
+// bar reports the failure only once the streak runs the notice length, so
+// the screen keeps retrying quietly before it complains.
+//
+// TestSearchFailureQuietThenNotices 检查一个结果组的连续失败：首次失败保持
+// 沉默并记下时间，连续失败满提示时长后状态栏才报告失败，屏幕先安静重试。
+func TestSearchFailureQuietThenNotices(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	data := &onlineSearch{query: "q", kw: "q"}
+	media.searchData = data
+
+	media.failSearchGroup(data, searchCatSongs, 0)
+	if media.status != "" {
+		t.Fatalf("the first failure reported %q before the notice time", media.status)
+	}
+	if data.failedAt[searchCatSongs].IsZero() {
+		t.Fatal("the first failure did not record its time")
+	}
+	data.failedAt[searchCatSongs] = time.Now().Add(-searchFailNotice)
+	media.failSearchGroup(data, searchCatSongs, 0)
+	if media.status == "" {
+		t.Fatal("a long failure streak stayed silent")
+	}
+}
+
+// TestEntityRowsCacheReused checks that the rows behind one album or artist
+// row load through one shared cache: a hit hands the cached rows at once and
+// a revisit of the level opens without a fetch.
+//
+// TestEntityRowsCacheReused 检查一个专辑行或歌手行背后的曲目走一份共享缓存：
+// 命中时立即交出缓存行，再访该层不抓取就打开。
+func TestEntityRowsCacheReused(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	rows := []mediaEntry{{name: "s", kind: mediaEntrySong, trackID: 1}}
+	media.previewLoads = map[previewKey]*previewLoad{
+		{kind: mediaEntryArtist, trackID: 7}: {name: "singer", rows: rows, loaded: true},
+	}
+
+	entry := mediaEntry{name: "singer", kind: mediaEntryArtist, trackID: 7}
+	calls := 0
+	var got []mediaEntry
+	media.loadEntityRows(entry, func(name string, r []mediaEntry, ok bool) {
+		calls++
+		got = r
+	})
+	if calls != 1 {
+		t.Fatalf("the cache hit ran %d callbacks, want 1", calls)
+	}
+	if len(got) != 1 || got[0].trackID != 1 {
+		t.Fatalf("the cache hit handed %+v, want the cached row", got)
+	}
+
+	media.levels = []mediaLevel{{title: "root"}}
+	media.openArtist(entry)
+	if len(media.levels) != 2 {
+		t.Fatalf("the revisit opened %d levels, want the level at once", len(media.levels))
+	}
+}
+
+// TestLevelStampDropsLateResponse checks that the level stamp records the
+// stack identity and that a stack that changed no longer matches, so a late
+// response never pushes a level onto the wrong parent.
+//
+// TestLevelStampDropsLateResponse 检查层栈印记记录栈身份，栈已变后不再匹配，
+// 迟到的响应永远不会把层压到错误的父层上。
+func TestLevelStampDropsLateResponse(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.levels = append(media.levels, mediaLevel{title: "singer"})
+	stamp := media.levelStamp()
+	if !media.levelStampMatch(stamp) {
+		t.Fatal("the unchanged stack did not match its stamp")
+	}
+	media.popLevel()
+	if media.levelStampMatch(stamp) {
+		t.Fatal("a popped stack still matched the stamp")
+	}
+	media.levels = append(media.levels, mediaLevel{title: "other"})
+	if media.levelStampMatch(stamp) {
+		t.Fatal("a swapped stack still matched the stamp")
 	}
 }

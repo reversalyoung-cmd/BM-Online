@@ -71,7 +71,13 @@ func drawAlignedColumnCell(x, width, y int, row rowText, style string, isCursor 
 	prefixW := cellWidth(row.prefix)
 	sepCol := alignSeparatorCol(widths, prefixW, width)
 	head := row.prefix + truncateWithEllipsis(row.first, sepCol-prefixW-1)
+	if budget := max(sepCol-1, 0); cellWidth(head) > budget {
+		head = truncateToWidthFromStart(head, budget)
+	}
 	tail := truncateWithEllipsis(row.second, width-sepCol-2)
+	if budget := max(width-sepCol-2, 0); cellWidth(tail) > budget {
+		tail = truncateToWidthFromStart(tail, budget)
+	}
 	var buf strings.Builder
 	fmt.Fprintf(&buf, "\x1b[%d;%dH%s%s", y, x, style, head)
 	if gap := sepCol - cellWidth(head); gap > 0 {
@@ -92,22 +98,28 @@ func drawAlignedColumnCell(x, width, y int, row rowText, style string, isCursor 
 // drawColumnCell draws one cell inside a column, padding it with spaces so no
 // stale content survives without touching neighbouring columns. Aligned rows
 // draw the separator at the fixed column and cut both name fields with a tail
-// ellipsis; other rows keep whole-line drawing. The cursor highlight extends
-// cursorRowPad columns past the name, capped at the column width.
+// ellipsis that never touches the separator; other rows keep whole-line
+// drawing. The cursor highlight extends cursorRowPad columns past the name,
+// capped at the column width. The overflow budget widens the cut at a
+// divider-free column edge, so a name never hides behind blank space and
+// never covers a divider; it widens the whole aligned layout around its
+// fixed separator the same way.
 //
 // drawColumnCell 绘制列内单元，用空格补齐避免残留旧内容且不碰相邻列。
-// 对齐行把分隔符画在固定列，两个名称字段尾部省略号截断；
-// 其他行保持整行绘制。光标高亮在名字右侧延伸 cursorRowPad 列，不超过列宽。
-func drawColumnCell(x, width, y int, row rowText, style string, isCursor, dim bool, widths nameWidths) string {
+// 对齐行把分隔符画在固定列，两个名称字段尾部省略号截断，省略号永不贴上
+// 分隔符；其他行保持整行绘制。光标高亮在名字右侧延伸 cursorRowPad 列，
+// 不超过列宽。没有分隔线的列边用溢出预算放宽截断，名字不藏在空白之后、
+// 也永不盖分隔线；对齐行的整个版面也按同样方式围绕固定分隔符放宽。
+func drawColumnCell(x, width, y int, row rowText, style string, isCursor, dim bool, widths nameWidths, overflow int) string {
 	if dim {
 		style += "\x1b[2m"
 	}
 	if row.aligned && width >= alignMinColumns {
-		return drawAlignedColumnCell(x, width, y, row, style, isCursor, widths)
+		return drawAlignedColumnCell(x, width+overflow, y, row, style, isCursor, widths)
 	}
-	line := truncateWithEllipsis(row.prefix+row.first, width)
+	line := truncateWithEllipsis(row.prefix+row.first, width+overflow)
 	if isCursor {
-		line += strings.Repeat(" ", min(cursorRowPad, width-cellWidth(line)))
+		line += strings.Repeat(" ", min(cursorRowPad, max(width-cellWidth(line), 0)))
 	}
 	padRight := max(width-cellWidth(line), 0)
 	return fmt.Sprintf("\x1b[%d;%dH%s%s\x1b[0m%s", y, x, style, line, strings.Repeat(" ", padRight))

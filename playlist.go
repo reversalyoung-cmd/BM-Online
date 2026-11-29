@@ -483,7 +483,7 @@ func (p *PlayList) drawTrackListRow(buf *strings.Builder, w, screenRow, trackInd
 	if p.app.IsFileCorrupted(trackPath) {
 		row.prefix = "⚠ "
 	}
-	buf.WriteString(drawColumnCell(1, w-2, y, row, style, trackIndex == p.cursor, false, p.nameWidths))
+	buf.WriteString(drawColumnCell(1, w-2, y, row, style, trackIndex == p.cursor, false, p.nameWidths, 0))
 }
 
 // tryFastCursorMove redraws only the old and new cursor rows after a cursor move

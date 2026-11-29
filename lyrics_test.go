@@ -147,3 +147,57 @@ func TestLyricCacheRoundTrip(t *testing.T) {
 		t.Fatalf("lyric cache dir missing: %v", err)
 	}
 }
+
+// TestLocalSongIdentityFallsBackToName checks that a local song without tags
+// takes its identity from the file name split.
+//
+// TestLocalSongIdentityFallsBackToName 检查无标签的本地歌从文件名拆出身份。
+func TestLocalSongIdentityFallsBackToName(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Versutus - fuzzy wuzzy +3.mp3")
+	if err := os.WriteFile(path, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	meta := localSongIdentity(path, 132)
+	if meta.artist != "Versutus" || meta.title != "fuzzy wuzzy +3" {
+		t.Fatalf("identity %q %q, want the name split", meta.artist, meta.title)
+	}
+	if meta.seconds != 132 {
+		t.Fatalf("seconds %d, want 132", meta.seconds)
+	}
+}
+
+// TestScoreLyricMatchRatesIdentity checks the candidate scoring: the artist
+// and the title carry two points each, the album one and a close length one.
+//
+// TestScoreLyricMatchRatesIdentity 检查候选打分：歌手与歌名各两分，
+// 专辑一分，秒长接近加一分。
+func TestScoreLyricMatchRatesIdentity(t *testing.T) {
+	meta := localSongMeta{artist: "versutus", title: "fuzzy wuzzy +3", album: "fuzzy wuzzy", seconds: 132}
+	song := ncm.SongItem{Name: "fuzzy wuzzy +3", Artists: "Versutus", Album: "fuzzy wuzzy", Duration: 132000}
+	if got := scoreLyricMatch(meta, song); got != 6 {
+		t.Fatalf("full match scored %d, want 6", got)
+	}
+	other := ncm.SongItem{Name: "something else", Artists: "someone"}
+	if got := scoreLyricMatch(meta, other); got != 0 {
+		t.Fatalf("a stranger scored %d, want 0", got)
+	}
+}
+
+// TestLocalLyricMapRoundTrip checks that a matched song id survives a restart
+// so the next play reads the cache without a new search.
+//
+// TestLocalLyricMapRoundTrip 检查命中的歌曲 id 活过重启，
+// 下次播放直接读缓存不再重搜。
+func TestLocalLyricMapRoundTrip(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	path := "/music/artist - title.mp3"
+	if _, ok := loadLocalLyricID(path); ok {
+		t.Fatal("an unknown path reported a match")
+	}
+	saveLocalLyricID(path, 42)
+	id, ok := loadLocalLyricID(path)
+	if !ok || id != 42 {
+		t.Fatalf("the remembered match is %d %v, want 42", id, ok)
+	}
+}

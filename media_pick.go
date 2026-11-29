@@ -34,9 +34,9 @@ func (o *Media) enterPickMode() {
 		return
 	}
 	switch entry.kind {
-	case mediaEntrySong, mediaEntryPlaylist, mediaEntryAlbum:
+	case mediaEntrySong, mediaEntryPlaylist, mediaEntryAlbum, mediaEntryArtist:
 	default:
-		o.setStatus(uiText("Pick a song, a playlist or an album first", "请先选中一首歌、一个歌单或一个专辑"))
+		o.setStatus(uiText("Pick a song, a playlist, an album or an artist first", "请先选中一首歌、一个歌单、一个专辑或一个歌手"))
 		return
 	}
 	o.pickEntry = entry
@@ -84,6 +84,7 @@ func (o *Media) exitPickMode() {
 	o.pickBaseLevels = 0
 	o.editSel = nil
 	o.editClip = editClipboard{}
+	o.cancelCreate()
 	o.setStatus("")
 	o.redraw()
 }
@@ -92,6 +93,11 @@ func (o *Media) exitPickMode() {
 //
 // handlePickKey 处理树选择器打开时的一次按键。
 func (o *Media) handlePickKey(key rune) {
+	if o.createActive {
+		o.handleCreateKey(key)
+		o.redraw()
+		return
+	}
 	edit := GlobalConfig.Keymap.Media.Edit
 	switch {
 	case IsKey(key, edit.Exit):
@@ -108,6 +114,8 @@ func (o *Media) handlePickKey(key rune) {
 		o.editToggleSelectAll()
 	case IsKey(key, edit.Delete):
 		o.editDelete()
+	case IsKey(key, edit.Create):
+		o.editCreate()
 	case IsKey(key, GlobalConfig.Keymap.Media.NavUp):
 		o.moveCursor(-1)
 	case IsKey(key, GlobalConfig.Keymap.Media.NavDown):
@@ -165,6 +173,16 @@ func (o *Media) pickFinish(feedback string) {
 // pickCommit 把选中的搜索结果落到光标处的目标上：歌单行或歌单层把结果加进
 // 该歌单，本地目录行或目录层把结果下到该目录。直接落在文件夹行上即可提交，
 // 不需要先进一层再确认。
+// pickCommit lands the selected search result on the target under the cursor:
+// a playlist row or a playlist level takes the result into that playlist, a
+// local directory row or a local level takes it down to that directory, and
+// an album or an artist result on the account playlist list creates a
+// playlist of its own name there. The commit works on the folder row directly,
+// so the target never needs an extra level before it is confirmed.
+//
+// pickCommit 把选中的搜索结果落到光标处的目标上：歌单行或歌单层把结果加进
+// 该歌单，本地目录行或目录层把结果下到该目录，专辑或歌手结果落在账号歌单
+// 列表上时建一个同名歌单。直接落在文件夹行上即可提交，不需要先进一层再确认。
 func (o *Media) pickCommit() {
 	level := o.currentLevel()
 	entry, hasEntry := entryAtCursor(level)
@@ -185,17 +203,20 @@ func (o *Media) pickCommit() {
 		o.pickDownload(entry.path)
 	case hasEntry && entry.kind == mediaEntryPlaylist:
 		o.pickAddToPlaylist(entry.trackID)
+	case level.accountList && (o.pickEntry.kind == mediaEntryAlbum || o.pickEntry.kind == mediaEntryArtist):
+		o.pickCreatePlaylist()
 	default:
 		o.setStatus(uiText("Land on a playlist or a local directory", "请停在歌单或本地目录上"))
 	}
 }
 
 // pickDownload queues the selected result for download into one directory. A
-// playlist or an album result opens a folder of its own name and fills it with
-// the songs of that result; a song result is downloaded on its own.
+// playlist, an album or an artist result opens a folder of its own name and
+// fills it with the songs of that result; a song result is downloaded on its
+// own.
 //
-// pickDownload 把选中的结果排进下载队列，落到一个目录。歌单或专辑结果建一个
-// 同名文件夹，里面是该结果的全部歌曲；歌曲结果单独下载。
+// pickDownload 把选中的结果排进下载队列，落到一个目录。歌单、专辑或歌手
+// 结果建一个同名文件夹，里面是该结果的全部歌曲；歌曲结果单独下载。
 func (o *Media) pickDownload(dstDir string) {
 	entry := o.pickEntry
 	switch entry.kind {
@@ -208,6 +229,10 @@ func (o *Media) pickDownload(dstDir string) {
 		})
 	case mediaEntryAlbum:
 		o.pickFetchAlbum(entry, func(songs []mediaEntry) {
+			o.pickDownloadSongs(dstDir, entry.name, songs)
+		})
+	case mediaEntryArtist:
+		o.pickFetchArtist(entry, func(songs []mediaEntry) {
 			o.pickDownloadSongs(dstDir, entry.name, songs)
 		})
 	}
@@ -233,10 +258,11 @@ func (o *Media) pickDownloadSongs(dstDir, name string, songs []mediaEntry) {
 }
 
 // pickAddToPlaylist adds the selected result to one playlist. A song result
-// is added on its own; a playlist or an album result brings all of its songs.
+// is added on its own; a playlist, an album or an artist result brings its
+// songs.
 //
 // pickAddToPlaylist 把选中的结果加入一个歌单。歌曲结果单独加入；
-// 歌单或专辑结果带上它的全部歌曲。
+// 歌单、专辑或歌手结果带上它的歌曲。
 func (o *Media) pickAddToPlaylist(target int64) {
 	entry := o.pickEntry
 	name := entry.name
@@ -251,6 +277,10 @@ func (o *Media) pickAddToPlaylist(target int64) {
 		o.pickFetchAlbum(entry, func(songs []mediaEntry) {
 			o.pickAddSongs(target, name, songs)
 		})
+	case mediaEntryArtist:
+		o.pickFetchArtist(entry, func(songs []mediaEntry) {
+			o.pickAddSongs(target, name, songs)
+		})
 	}
 }
 
@@ -258,12 +288,35 @@ func (o *Media) pickAddToPlaylist(target int64) {
 // level of that playlist. It runs on the main thread.
 //
 // pickAddSongs 把给定歌曲写入一个歌单，并重画该歌单的每一层。在主线程运行。
+// pickAddSongs writes the given songs into one playlist and repaints every
+// level of that playlist. Songs already in the playlist are reported as
+// already there and never sent to the server. It runs on the main thread.
+//
+// pickAddSongs 把给定歌曲写入一个歌单，并重画该歌单的每一层。已在歌单里的
+// 歌报告为已有，不再送服务端。在主线程运行。
 func (o *Media) pickAddSongs(target int64, name string, songs []mediaEntry) {
 	ids := make([]int64, 0, len(songs))
+	added := make([]mediaEntry, 0, len(songs))
+	dupes := 0
+	inside := make(map[int64]bool)
+	if pl := o.index.Playlist(target); pl != nil && pl.loaded {
+		for _, track := range pl.tracks {
+			inside[track.id] = true
+		}
+	}
 	for _, song := range songs {
+		if inside[song.trackID] {
+			dupes++
+			continue
+		}
 		ids = append(ids, song.trackID)
+		added = append(added, song)
 	}
 	if len(ids) == 0 {
+		if dupes > 0 {
+			o.pickFinish(uiText("Already in the playlist", "已有"))
+			return
+		}
 		o.setStatus(uiText("Nothing to add", "没有可加入的内容"))
 		return
 	}
@@ -272,10 +325,15 @@ func (o *Media) pickAddSongs(target int64, name string, songs []mediaEntry) {
 		o.app.enqueueAction(func() {
 			if err != nil {
 				o.app.sendErrorNotification(uiText("Failed to add: ", "加入失败：") + err.Error())
+				o.setStatus(uiText("Failed to add: ", "加入失败：") + err.Error())
 				return
 			}
-			o.editAddSongRows(target, songs)
+			o.editAddSongRows(target, added)
 			o.editRefreshPlaylist(target)
+			if dupes > 0 {
+				o.pickFinish(fmt.Sprintf(uiText("Added %d songs, %d already there", "已加入 %d 首，%d 首已有"), len(ids), dupes))
+				return
+			}
 			o.pickFinish(fmt.Sprintf(uiText("Added %d songs from %s", "已加入 %d 首，来自 %s"), len(ids), name))
 		})
 	}()
@@ -296,6 +354,7 @@ func (o *Media) pickFetchPlaylist(entry mediaEntry, take func([]mediaEntry)) {
 		o.app.enqueueAction(func() {
 			if err != nil {
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
+				o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 				return
 			}
 			take(songEntries(pl))
@@ -315,9 +374,95 @@ func (o *Media) pickFetchAlbum(entry mediaEntry, take func([]mediaEntry)) {
 		o.app.enqueueAction(func() {
 			if err != nil {
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
+				o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 				return
 			}
 			take(o.searchSongEntries(songs))
+		})
+	}()
+}
+
+// pickFetchArtist hands the hot songs of one artist result to the callback.
+// The callback runs on the main thread.
+//
+// pickFetchArtist 把一个歌手结果的热门歌曲交给回调。回调在主线程运行。
+func (o *Media) pickFetchArtist(entry mediaEntry, take func([]mediaEntry)) {
+	go func() {
+		songs, err := o.client.ArtistHotSongs(entry.trackID)
+		o.app.enqueueAction(func() {
+			if err != nil {
+				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
+				o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
+				return
+			}
+			take(o.searchSongEntries(songs))
+		})
+	}()
+}
+
+// pickCreatePlaylist lands an album or an artist result on the account
+// playlist list: a playlist of the result's own name is created there and
+// filled with its songs, the hot songs of an artist and the tracks of an
+// album.
+//
+// pickCreatePlaylist 把专辑或歌手结果落到账号歌单列表上：在该处建一个结果
+// 同名的歌单并放入它的歌曲，歌手是热门歌曲，专辑是曲目。
+func (o *Media) pickCreatePlaylist() {
+	entry := o.pickEntry
+	take := func(songs []mediaEntry) {
+		o.pickCreatePlaylistRun(entry.name, songs)
+	}
+	switch entry.kind {
+	case mediaEntryAlbum:
+		o.pickFetchAlbum(entry, take)
+	case mediaEntryArtist:
+		o.pickFetchArtist(entry, take)
+	}
+}
+
+// pickCreatePlaylistRun creates one playlist of the given name and writes the
+// songs into it. It runs on the main thread and the network work runs in the
+// background.
+//
+// pickCreatePlaylistRun 用给定名字建一个歌单并把歌曲写进去。在主线程运行，
+// 网络工作在后台。
+func (o *Media) pickCreatePlaylistRun(name string, songs []mediaEntry) {
+	ids := make([]int64, 0, len(songs))
+	for _, song := range songs {
+		ids = append(ids, song.trackID)
+	}
+	if len(ids) == 0 {
+		o.setStatus(uiText("Nothing to add", "没有可加入的内容"))
+		return
+	}
+	o.setStatus(uiText("Creating playlist…", "新建歌单中…"))
+	o.createPlaylistWithSongs(name, ids, func(err error) {
+		if err != nil {
+			o.app.sendErrorNotification(uiText("Failed to add: ", "加入失败：") + err.Error())
+			o.setStatus(uiText("Failed to add: ", "加入失败：") + err.Error())
+			return
+		}
+		o.pickFinish(fmt.Sprintf(uiText("Created playlist %s with %d songs", "已新建歌单 %s，加入 %d 首"), name, len(ids)))
+	})
+}
+
+// createPlaylistWithSongs creates one playlist of the given name and writes
+// the song ids into it in the background. done runs on the main thread with
+// the write result, nil on success.
+//
+// createPlaylistWithSongs 在后台用给定名字建一个歌单并把歌曲 id 写进去。
+// done 在主线程运行，带写入结果，成功时为 nil。
+func (o *Media) createPlaylistWithSongs(name string, ids []int64, done func(error)) {
+	go func() {
+		id, err := o.client.PlaylistCreate(name, true)
+		if err == nil {
+			err = o.client.PlaylistTracksAdd(id, ids)
+		}
+		o.app.enqueueAction(func() {
+			if err == nil {
+				o.refreshUser()
+			}
+			done(err)
 		})
 	}()
 }

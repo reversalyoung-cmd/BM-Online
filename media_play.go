@@ -309,11 +309,29 @@ func (a *App) decodeLocalAsync(songPath string, switchToPlayer, forceRender, rec
 	}()
 }
 
-// markOnlineFailure records one failed stream attempt of an online path; after
-// two failures the path is marked corrupted so the advance stops retrying it.
+// onSongCached returns the hook that fires when the cache of one song holds
+// every remaining byte: while that song still plays, the next song starts
+// preparing at once, its cover and its stream alike.
 //
-// markOnlineFailure 记录一次在线路径的串流失败；连续两次后标记为损坏，
-// 推进流程不再重试。
+// onSongCached 返回一首歌的缓存装满剩余字节时的钩子：该歌仍在播就立刻准备
+// 下一首，封面与串流一并预热。
+func (a *App) onSongCached(path string) func() {
+	return func() {
+		a.enqueueAction(func() {
+			if a.currentSongPath != path {
+				return
+			}
+			a.prepNextSongEarly()
+		})
+	}
+}
+
+// markOnlineFailure records one failed stream attempt of an online path; after
+// two failures the path is marked corrupted for fetchRetryAfter, so the
+// advance stops retrying it for a while and a later pass tries again.
+//
+// markOnlineFailure 记录一次在线路径的串流失败；连续两次后把它标记为损坏
+// fetchRetryAfter 时长，推进流程暂停重试，之后再试。
 func (a *App) markOnlineFailure(path string) {
 	if a.onlineAttempts == nil {
 		a.onlineAttempts = make(map[string]int)
@@ -321,6 +339,10 @@ func (a *App) markOnlineFailure(path string) {
 	a.onlineAttempts[path]++
 	if a.onlineAttempts[path] >= 2 {
 		a.corruptedFiles[path] = true
+		if a.corruptedAt == nil {
+			a.corruptedAt = make(map[string]time.Time)
+		}
+		a.corruptedAt[path] = time.Now()
 	}
 }
 
@@ -493,7 +515,7 @@ func (w *streamWarmer) warm(path string) {
 		return
 	}
 	w.app.covers.request(song, path, coverPriUpcoming)
-	streamer, format, err := openSongStream(song, w.client, true)
+	streamer, format, err := openSongStream(song, w.client, true, w.app.onSongCached(path))
 	if err != nil {
 		return
 	}
@@ -646,7 +668,7 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 		dec, format, ok := a.takeWarmedStream(placeholder)
 		var err error
 		if !ok {
-			dec, format, err = openSongStream(song, a.ncmClient, false)
+			dec, format, err = openSongStream(song, a.ncmClient, false, a.onSongCached(placeholder))
 		}
 		a.enqueueAction(func() {
 			delete(a.onlinePending, placeholder)
@@ -689,6 +711,7 @@ func (a *App) startOnlineAdvance(path string) {
 		return
 	}
 	if !a.markOnlinePending(path) {
+		l.Warnf("在线推进被跳过：%q 已在推进中", path)
 		return
 	}
 	gen := a.playGen
@@ -706,7 +729,7 @@ func (a *App) startOnlineAdvance(path string) {
 		dec, format, ok := a.takeWarmedStream(path)
 		var err error
 		if !ok {
-			dec, format, err = openSongStream(song, a.ncmClient, true)
+			dec, format, err = openSongStream(song, a.ncmClient, true, a.onSongCached(path))
 		}
 		a.enqueueAction(func() {
 			delete(a.onlinePending, path)
@@ -729,6 +752,7 @@ func (a *App) startOnlineAdvance(path string) {
 				return
 			}
 			if a.player == nil || a.player.queue == nil {
+				l.Warnf("在线推进被丢弃：播放器或队列已消失")
 				dec.Close()
 				return
 			}

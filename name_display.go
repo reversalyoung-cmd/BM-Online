@@ -191,27 +191,21 @@ func nameDisplayWidths(mode int, names []string) nameWidths {
 }
 
 // alignSeparatorCol returns the content column of the "-" separator in an
-// aligned row. The separator hugs the shorter name field so the longer field
-// takes all the remaining space: the second field reaches the right edge when
-// it is shorter, the first field hugs the separator when it is shorter, and
-// an equal pair splits the space evenly. A side that would fall below half of
-// the available space is kept at half so both fields stay visible. prefixW is
-// the display width of the row prefix.
+// aligned row. The separator sits right after the widest first field of the
+// group, so the two fields stay close together while every row keeps the
+// same separator column. A first field wider than half of the available
+// space stops at half, so the second field keeps at least half of the space
+// and both fields stay visible. prefixW is the display width of the row
+// prefix.
 //
-// alignSeparatorCol 返回对齐行 "-" 分隔符所在的内容列。分隔符贴靠较短的名称
-// 字段，把剩余空间全给较长的字段：第二字段较短时贴右缘，第一字段较短时紧贴
-// 分隔符，两者等长时对半。任一侧不足可用空间一半时保留一半，保证两个字段
-// 都可见。prefixW 是行前缀显示宽度。
+// alignSeparatorCol 返回对齐行 "-" 分隔符所在的内容列。分隔符紧跟组内最宽的
+// 第一字段，两个字段因此保持靠近，且每行的分隔符列相同。第一字段超过可用
+// 空间一半时止于一半，第二字段至少保留一半空间，两个字段都可见。
+// prefixW 是行前缀显示宽度。
 func alignSeparatorCol(widths nameWidths, prefixW, contentW int) int {
 	available := contentW - prefixW - 3
 	halfBudget := available / 2
-	firstBudget := halfBudget
-	switch {
-	case widths.second < widths.first:
-		firstBudget = max(available-widths.second, halfBudget)
-	case widths.second > widths.first:
-		firstBudget = min(widths.first, available-halfBudget)
-	}
+	firstBudget := min(widths.first, halfBudget)
 	return prefixW + firstBudget + 1
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,14 @@ import (
 //
 // predecodeWindow 是当前歌曲剩余多少播放时间时触发后台预解码下一首。
 const predecodeWindow = 15 * time.Second
+
+// stallRecoverTicks is how many UI ticks a playback position may stay put
+// while it should be playing before the recovery nudge runs. One tick is half
+// a second, so a silent deadlock never outlives ten seconds.
+//
+// stallRecoverTicks 是播放位置本该前进却原地不动的 UI tick 上限，超过后触发
+// 恢复推动。一个 tick 半秒，静音死锁因此最多活十秒。
+const stallRecoverTicks = 5
 
 // queuedSong is a decoder prepared to start right after the current one.
 //
@@ -101,8 +110,10 @@ func (q *gaplessQueue) Stream(samples [][2]float64) (int, bool) {
 				q.next = nil
 			}
 			first := !q.exhausted.Swap(true)
+			dryPath := q.currentPath
 			q.mu.Unlock()
 			if first {
+				l.Warnf("队列耗尽静音：next 为空，当前 %q", dryPath)
 				q.fireExhausted()
 			}
 			clear(samples[n:])
@@ -270,8 +281,84 @@ func (a *App) tickPlayback() {
 	a.prepareNextIfNeeded(pos, total)
 
 	if total > 0 && pos >= total {
+		a.stallTicks = 0
 		a.handleAutoAdvance()
+		return
 	}
+	a.watchStall(pos)
+}
+
+// watchStall tracks the playback position across ticks and recovers a chain
+// that stays silent while it should play: after stallRecoverTicks ticks at
+// one position it advances the dry queue or seeks to that position again, so
+// a silent deadlock never outlives a few seconds. A paused player and a
+// moving position reset the watch.
+//
+// watchStall 跨 tick 跟踪播放位置并恢复本该出声却静止的链：同一位置满
+// stallRecoverTicks 个 tick 后推进耗尽的队列或重新跳到该位置，静音死锁
+// 最多活几秒。暂停与位置变化都会重置监视。
+func (a *App) watchStall(pos int) {
+	speaker.Lock()
+	paused := a.player.ctrl.Paused
+	speaker.Unlock()
+	if paused || pos != a.stallPos {
+		a.stallPos = pos
+		a.stallTicks = 0
+		return
+	}
+	a.stallTicks++
+	if a.stallTicks < stallRecoverTicks {
+		return
+	}
+	a.stallTicks = 0
+	if a.player.queue != nil && a.player.queue.exhausted.Load() {
+		l.Warnf("播放停摆：队列耗尽未推进，强制推进")
+		a.handleAutoAdvance()
+		return
+	}
+	if a.stallRecoveries > 0 {
+		a.stallRecoveries = 0
+		l.Warnf("播放停摆：重新定位无效，重建当前歌曲")
+		a.reloadCurrentSong()
+		return
+	}
+	a.stallRecoveries = 1
+	l.Warnf("播放停摆：位置 %d 不动，重新定位恢复", pos)
+	speaker.Lock()
+	if err := a.player.streamer.Seek(pos); err != nil {
+		l.Warnf("恢复跳转失败：%v", err)
+	}
+	a.player.resampler.Reset()
+	speaker.Unlock()
+	if a.player.queue != nil {
+		a.player.queue.exhausted.Store(false)
+	}
+}
+
+// reloadCurrentSong reopens the current song through the normal play path, so
+// a chain no seek can revive is rebuilt once. The decode runs in the
+// background and the install runs on the main thread.
+//
+// reloadCurrentSong 经由正常播放路径重新打开当前歌曲，seek 救不回来的链因此
+// 重建一次。解码在后台，安装回主线程。
+func (a *App) reloadCurrentSong() {
+	path := a.currentSongPath
+	if path == "" {
+		return
+	}
+	a.onlineStatus(uiText("Reloading: ", "重新加载：") + filepath.Base(path))
+	go func() {
+		dec, format, err := a.decodeAudioSource(path)
+		a.enqueueAction(func() {
+			if err != nil {
+				l.Warnf("重新加载失败：%v", err)
+				return
+			}
+			if err := a.playDecodedSong(path, dec, format, true, true, false, true); err != nil {
+				l.Warnf("重新安装失败：%v", err)
+			}
+		})
+	}()
 }
 
 // computeNextPath determines which song follows currentPath under the active
@@ -297,6 +384,21 @@ func (a *App) computeNextPath(currentPath string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// prepNextSongEarly prepares the song that follows the current one the moment
+// the current song finished caching: the warmer takes the cover at the
+// upcoming priority and opens the stream early, so the handoff never waits on
+// the network.
+//
+// prepNextSongEarly 在当前歌曲缓存完的那一刻准备下一首：预热器以即将播放的
+// 优先级取封面并提前开串流，切换不等网络。
+func (a *App) prepNextSongEarly() {
+	path, ok := a.computeNextPath(a.currentSongPath)
+	if !ok {
+		return
+	}
+	a.warmStream(path)
 }
 
 // prepareNextIfNeeded decodes the next song in the background once the current
@@ -424,6 +526,9 @@ func (a *App) handleAutoAdvance() {
 	}
 	q := a.player.queue
 	if !q.exhausted.Load() || q.path() != a.currentSongPath {
+		if q.exhausted.Load() {
+			l.Warnf("推进被跳过：队列路径 %q 与当前 %q 不一致", q.path(), a.currentSongPath)
+		}
 		return
 	}
 	if ep, epErr := q.takeErrored(); ep != "" {

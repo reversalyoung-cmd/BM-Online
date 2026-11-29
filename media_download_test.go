@@ -64,7 +64,7 @@ func TestEditDownloadRowsFolders(t *testing.T) {
 
 	songs := []mediaEntry{{name: "s", kind: mediaEntrySong, trackID: 2, track: idxTrack{id: 2}}}
 	playlists := []mediaEntry{{name: "我的歌单", kind: mediaEntryPlaylist, trackID: 5}}
-	media.editDownloadRows("/dst", songs, playlists)
+	media.editDownloadRows("/dst", songs, playlists, nil)
 
 	if got := <-done; got != 2 {
 		t.Fatalf("the queue reported %d finished songs, want 2", got)

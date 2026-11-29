@@ -134,7 +134,7 @@ type httpStatusError struct {
 //
 // Error 返回上层展示的双语文案。
 func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("stream failed: http %d\n\n流失败: http %d", e.code, e.code)
+	return "the server refused the stream\n\n服务繁忙，请稍后再试"
 }
 
 // isServerError reports whether a fetch failure is a server answer that may
@@ -193,7 +193,9 @@ type httpRangeStream struct {
 	closed       bool
 	cancels      map[int]context.CancelFunc
 	thinReported bool
+	stallSince   atomic.Int64
 	waitSince    atomic.Int64
+	onCached     func()
 }
 
 // newHTTPRangeStream opens a range stream over the given URL. total is the
@@ -242,12 +244,14 @@ func (s *httpRangeStream) Read(p []byte) (int, error) {
 		if ok && int64(len(chunk)) > off {
 			n := copy(p, chunk[off:])
 			s.pos += int64(n)
+			s.stallSince.Store(0)
 			s.evictLocked()
 			s.refreshPriorityLocked()
 			s.cond.Broadcast()
 			return n, nil
 		}
 		s.cond.Broadcast()
+		s.noteStall()
 		s.cond.Wait()
 	}
 }
@@ -295,6 +299,7 @@ func (s *httpRangeStream) Close() error {
 	defer s.mu.Unlock()
 	s.closed = true
 	s.chunks = nil
+	s.stallSince.Store(0)
 	s.cancelFetchersLocked()
 	if s.thinReported {
 		s.thinReported = false
@@ -462,11 +467,15 @@ func (s *httpRangeStream) claimSegmentLocked(lane int) (int64, int64, bool) {
 }
 
 // storeLocked appends streamed bytes into the chunk cache at the given
-// offset. One chunk may be filled by several appends when a stream resumes.
-// The caller must hold s.mu.
+// offset. One chunk may be filled by several appends when a stream resumes,
+// but only contiguously from the chunk start: a write that would leave a gap
+// is dropped instead of zero filling the hole, because a zero padded chunk
+// reports complete while carrying garbage that stalls the decoder. The
+// caller must hold s.mu.
 //
 // storeLocked 把流式字节追加到块缓存的指定偏移。流恢复后同一块可由多次追加
-// 填满。调用方必须持有 s.mu。
+// 填满，但只接受从块首开始的连续追加：会留洞的写入直接丢弃而不用零填充，
+// 因为补零的块会报告完成却携带垃圾数据，使解码器停摆。调用方必须持有 s.mu。
 func (s *httpRangeStream) storeLocked(at int64, data []byte) {
 	if s.closed || s.chunks == nil {
 		return
@@ -476,7 +485,10 @@ func (s *httpRangeStream) storeLocked(at int64, data []byte) {
 		off := at - idx*streamChunkSize
 		chunk := s.chunks[idx]
 		if int64(len(chunk)) < off {
-			chunk = append(chunk, make([]byte, off-int64(len(chunk)))...)
+			skip := min(int64(len(data)), streamChunkSize-off)
+			at += skip
+			data = data[skip:]
+			continue
 		}
 		take := min(int64(len(data)), streamChunkSize-off)
 		need := int(off + take)
@@ -487,6 +499,11 @@ func (s *httpRangeStream) storeLocked(at int64, data []byte) {
 		s.chunks[idx] = chunk
 		at += take
 		data = data[take:]
+	}
+	if s.onCached != nil && s.bufferedAheadLocked() >= s.size-s.pos {
+		hook := s.onCached
+		s.onCached = nil
+		go hook()
 	}
 }
 
@@ -575,16 +592,52 @@ func (s *httpRangeStream) streamRange(ctx context.Context, from, to int64, epoch
 	}
 }
 
-// noteWait records that the fetcher began waiting for the network or the
-// server and reports the wait to the desktop once per episode. The episode
-// ends when the next byte reaches the cache.
+// stallGrace is how long the playing stream may miss its chunk before the
+// desktop hears about it. A gap shorter than this never pings: the listener
+// waits a beat and goes on.
 //
-// noteWait 记录抓取器开始等待网络或服务端，并在每个回合向桌面报告一次。
-// 下一个字节进入缓存时回合结束。
-func (s *httpRangeStream) noteWait() {
-	if s.waitSince.CompareAndSwap(0, time.Now().UnixNano()) {
-		notifyNetworkWait()
+// stallGrace 是播放串流读空到桌面获知之间的宽限期。短于它的缺口不弹：
+// 听者稍等一下就继续。
+const stallGrace = 600 * time.Millisecond
+
+// noteStall records that the playing stream ran dry and starts the grace
+// period: the desktop hears about the wait only when it lasts past
+// stallGrace, so a momentary gap never pings. The episode ends when the next
+// byte reaches the listener and a later miss starts a new one.
+//
+// noteStall 记录播放中的串流已干并启动宽限期：等待超过 stallGrace 桌面才知道，
+// 瞬时缺口不弹。下一个字节抵达听者时回合结束，之后的读空另起一回。
+func (s *httpRangeStream) noteStall() bool {
+	if !s.stallSince.CompareAndSwap(0, time.Now().UnixNano()) {
+		return false
 	}
+	time.AfterFunc(stallGrace, func() { s.notifyStallIfStillWaiting() })
+	return true
+}
+
+// notifyStallIfStillWaiting reports the wait to the desktop when the episode
+// is still open at the end of the grace period, and reports nothing when a
+// byte already ended it.
+//
+// notifyStallIfStillWaiting 在宽限期结束时回合仍开着才向桌面报告，
+// 已有字节结束回合则什么都不发。
+func (s *httpRangeStream) notifyStallIfStillWaiting() bool {
+	if s.stallSince.Load() == 0 {
+		return false
+	}
+	notifyNetworkWait()
+	return true
+}
+
+// noteWait records that the fetcher began waiting for the network or the
+// server, so the server failure budget measures the episode. The wait itself
+// never pings the desktop: a fetcher waiting behind a healthy buffer is not
+// the listener stalling.
+//
+// noteWait 记录抓取器开始等待网络或服务端，服务端故障预算据此计量回合。
+// 等待本身不发桌面通知：抓取器在健康缓冲后面等待不是听者停顿。
+func (s *httpRangeStream) noteWait() {
+	s.waitSince.CompareAndSwap(0, time.Now().UnixNano())
 }
 
 // waitExpired reports whether this wait episode has already run past the
@@ -611,6 +664,7 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch 
 		return from, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", from, to-1))
+	ncm.NetEaseHeaders(req)
 	resp, err := streamHTTPClient.Do(req)
 	if err != nil {
 		return from, err
@@ -728,6 +782,8 @@ type bufferedStream struct {
 	quit      chan struct{}
 	done      chan struct{}
 	wantPos   int
+	fillPos   int
+	finishMu  sync.Mutex
 	stopped   bool
 	srcMu     sync.Mutex
 }
@@ -881,24 +937,22 @@ func (s *bufferedStream) Position() int {
 	return s.passed
 }
 
-// Seek repositions the stream and never blocks the caller. A background hand
-// finishes the reposition once the fill goroutine let go of the source, and the
-// stream plays silence until the new position is in place, so a seek held
-// inside the speaker lock costs microseconds even on a dead network. The last
-// requested position wins.
+// Seek repositions the stream and never blocks the caller. The background
+// hand repositions the source and restarts the fill, and the stream plays
+// silence until the new position is in place, so a seek held inside the
+// speaker lock costs microseconds even on a dead network. The last requested
+// position wins: the finishing hand rechecks the wanted position before it
+// restarts the fill and runs another round when the position moved again.
 //
-// Seek 重定位流，绝不阻塞调用方。填充协程放开源之后，后台交接完成重定位，
-// 落地之前流输出静音。因此在 speaker 锁内跳转只花微秒，网络断开也一样。
-// 最后一次请求的位置生效。
+// Seek 重定位流，绝不阻塞调用方。后台交接重定位源并重启填充，落地之前流
+// 输出静音，因此在 speaker 锁内跳转只花微秒，网络断开也一样。最后一次请求的
+// 位置生效：收尾在重启填充前复查目标位置，位置又变时再跑一轮。
 func (s *bufferedStream) Seek(p int) error {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
 		return fmt.Errorf("stream is closed\n\n流已关闭")
 	}
-	quit := s.quit
-	done := s.done
-	s.quit = nil
 	s.ch = nil
 	s.cur = nil
 	s.curOff = 0
@@ -907,43 +961,76 @@ func (s *bufferedStream) Seek(p int) error {
 	s.wantPos = p
 	s.mu.Unlock()
 
-	if quit != nil {
-		close(quit)
-	}
-	if done == nil {
-		s.finishSeek()
-		return nil
-	}
-	go func() {
-		<-done
-		s.finishSeek()
-	}()
+	go s.finishSeek()
 	return nil
 }
 
-// finishSeek repositions the source and restarts the fill. Source access is
-// serialized with the fill goroutine and it always targets the newest
-// requested position.
+// finishSeek repositions the source and restarts the fill. The rounds run
+// serialized with each other and with the fill goroutine, and each round
+// stops the fill of a stale position first, so a burst of seeks leaves the
+// source at the newest position with exactly one fill running.
 //
-// finishSeek 重定位源并重启填充。源访问与填充协程串行化，
-// 目标始终是最新请求的位置。
+// finishSeek 重定位源并重启填充。各轮相互串行，并与填充协程串行，每轮先停掉
+// 旧位置的填充，因此一阵跳转后源停在最新位置且只有一个填充在跑。
 func (s *bufferedStream) finishSeek() {
-	s.mu.Lock()
-	pos := s.wantPos
-	s.mu.Unlock()
-	s.srcMu.Lock()
-	err := s.src.Seek(pos)
-	s.srcMu.Unlock()
-	if err != nil {
+	s.finishMu.Lock()
+	defer s.finishMu.Unlock()
+	for {
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			return
+		}
+		pos := s.wantPos
+		if s.ch != nil && s.fillPos == pos {
+			s.mu.Unlock()
+			return
+		}
+		quit := s.quit
+		done := s.done
+		s.quit = nil
+		s.done = nil
+		s.ch = nil
+		s.mu.Unlock()
+
+		if quit != nil {
+			close(quit)
+		}
+		if done != nil {
+			<-done
+		}
+		s.srcMu.Lock()
+		err := s.src.Seek(pos)
+		s.srcMu.Unlock()
+		if err != nil {
+			l.Warnf("跳转失败 pos=%d: %v", pos, err)
+			s.mu.Lock()
+			if s.stopped || s.ch != nil {
+				s.mu.Unlock()
+				return
+			}
+			s.queued.Store(0)
+			s.fillPos = pos
+			s.startFillLocked()
+			s.mu.Unlock()
+			return
+		}
+
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			return
+		}
+		if s.wantPos != pos {
+			s.mu.Unlock()
+			continue
+		}
+		s.queued.Store(0)
+		s.fillPos = pos
+		s.startFillLocked()
+		s.mu.Unlock()
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stopped || s.ch != nil {
-		return
-	}
-	s.queued.Store(0)
-	s.startFillLocked()
 }
 
 // Err reports the last decode error of the source.
@@ -993,34 +1080,47 @@ func waitDone(done <-chan struct{}, timeout time.Duration) bool {
 }
 
 // openSongStream resolves the playable URL of one online song and decodes it
-// through the in-memory range stream, so the audio never touches the disk.
-// The caller must run off the main thread: resolving the URL and opening the
-// decoder both hit the network.
+// through the in-memory range stream, so the audio never touches the disk. It
+// opens the best level the account may play and falls level by level to
+// standard when a host refuses the bytes, so a master quality URL that
+// rejects the fetch never keeps the song silent. The onCached hook runs once
+// when the cache holds every remaining byte of the song. The caller must run
+// off the main thread: resolving the URL and opening the decoder both hit the
+// network.
 //
 // openSongStream 解析一首在线歌曲的可播放地址，经由内存范围流解码，
-// 音频不落盘。调用方不能在主线程上：解析地址与打开解码器都要访问网络。
-func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool) (beep.StreamSeekCloser, beep.Format, error) {
-	level := ncm.BestLevel(client, song.ID)
-	info, err := client.SongURL(song.ID, level)
-	if err != nil {
-		return nil, beep.Format{}, err
+// 音频不落盘。它先开账号可播的最佳音质，主机拒给字节时逐级降到
+// standard，母带地址拒绝抓取不再让歌哑掉。调用方不能在主线程上：
+// 解析地址与打开解码器都要访问网络。
+func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool, onCached func()) (beep.StreamSeekCloser, beep.Format, error) {
+	var lastErr error
+	for _, level := range ncm.QualityLevelsBelow(ncm.BestLevel(client, song.ID)) {
+		info, err := client.SongURL(song.ID, level)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if info.URL == "" || info.Size <= 0 {
+			lastErr = fmt.Errorf("song %d has no streamable url\n\n歌曲 %d 没有可串流的地址", song.ID, song.ID)
+			continue
+		}
+		raw := newHTTPRangeStream(info.URL, info.Size, upcoming)
+		raw.onCached = onCached
+		var streamer beep.StreamSeekCloser
+		var format beep.Format
+		if strings.ToLower(info.Type) == "flac" {
+			streamer, format, err = flac.Decode(raw)
+		} else {
+			streamer, format, err = decodeMP3Gapless(raw)
+		}
+		if err != nil {
+			raw.Close()
+			lastErr = err
+			continue
+		}
+		return newBufferedStream(streamer, format.SampleRate), format, nil
 	}
-	if info.URL == "" || info.Size <= 0 {
-		return nil, beep.Format{}, fmt.Errorf("song %d has no streamable url\n\n歌曲 %d 没有可串流的地址", song.ID, song.ID)
-	}
-	raw := newHTTPRangeStream(info.URL, info.Size, upcoming)
-	var streamer beep.StreamSeekCloser
-	var format beep.Format
-	if strings.ToLower(info.Type) == "flac" {
-		streamer, format, err = flac.Decode(raw)
-	} else {
-		streamer, format, err = decodeMP3Gapless(raw)
-	}
-	if err != nil {
-		raw.Close()
-		return nil, beep.Format{}, err
-	}
-	return newBufferedStream(streamer, format.SampleRate), format, nil
+	return nil, beep.Format{}, lastErr
 }
 
 // rateStream resamples a decoder to the device sample rate and translates the
@@ -1128,7 +1228,7 @@ func (r *rateStream) unscale(n int) int {
 func (a *App) decodeAudioSource(path string) (beep.StreamSeekCloser, beep.Format, error) {
 	if !fileExists(path) {
 		if song, ok := a.onlineSongFor(path); ok {
-			return openSongStream(song, a.ncmClient, true)
+			return openSongStream(song, a.ncmClient, true, nil)
 		}
 	}
 	return decodeAudioFile(path)

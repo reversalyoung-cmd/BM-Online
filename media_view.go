@@ -22,6 +22,15 @@ const mediaBorderColor = "\x1b[38;2;128;135;162m"
 // 页脚与状态消息都用这一种青色，不可配置。
 const editThemeColor = "\x1b[38;2;0;255;255m"
 
+// editMarkColor is the selection mark color inside the playlist edit mode.
+// The yellow contrasts with the cyan theme, so a marked row stands out and
+// its mark also wins over the accent on the cursor row. Every other mode
+// keeps the green marks.
+//
+// editMarkColor 是歌单编辑模式内选中标记的颜色。黄色与青色主题对比强，
+// 标记行醒目，标记也压过光标行上的主题色。其他模式的标记保持绿色。
+const editMarkColor = "\x1b[33m"
+
 // pickThemeColor is the accent color of the search picker: the same set of
 // elements as the edit mode theme wears this one orange tone. It is not
 // configurable.
@@ -73,6 +82,11 @@ func (o *Media) pathTitle() string {
 // 并在切换后短时显示排序方式或歌曲名显示模式。
 func (o *Media) footerText(set map[string]bool) string {
 	if o.editMode || o.pickMode {
+		if o.createActive {
+			runes := []rune(o.createName)
+			pos := min(o.createPos, len(runes))
+			return uiText("Create: ", "新建: ") + string(runes[:pos]) + "█" + string(runes[pos:])
+		}
 		if o.status != "" {
 			return o.status + " | " + o.editFooterText()
 		}
@@ -194,8 +208,11 @@ func (o *Media) View() {
 	}
 	footer := truncateToWidth(o.footerText(set), footerWidth)
 	searchPrefix := uiText("Search: ", "搜索: ")
-	if o.searchMode != searchNone || o.searchQuery != "" {
+	switch {
+	case o.searchMode != searchNone:
 		footer = truncateToWidth(searchPrefix+o.searchQuery, footerWidth)
+	case o.searchQuery != "":
+		footer = truncateToWidth(searchPrefix+o.searchQuery+" | "+o.footerText(set), footerWidth)
 	}
 	if o.searchMode != searchNone && o.status != "" {
 		status := truncateToWidthFromStart(o.status, w-2)
@@ -207,7 +224,7 @@ func (o *Media) View() {
 	if progress != "" {
 		progress = truncateToWidth(progress, max(w-1, 1))
 		progressX := max(w-cellWidth(progress), 0) + 1
-		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[90m%s\x1b[0m", h, progressX, progress)
+		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[38;2;200;200;200m%s\x1b[0m", h, progressX, progress)
 	}
 	if o.searchMode != searchNone {
 		runes := []rune(o.searchQuery)

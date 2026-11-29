@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -53,8 +54,8 @@ func DownloadTrackNamed(client *Client, song SongItem, level, folder, nameFormat
 }
 
 // DownloadTrackBase downloads a track to base plus the extension the server
-// returns. The caller picks base, so two songs with one display name can still
-// get two files. The second result reports whether the cover stayed missing:
+// returns, in parallel parts that yield to the playing song. The caller picks
+// base, so two songs with one display name can still get two files. The second result reports whether the cover stayed missing:
 // the cover comes from the local cache, the song URL and finally the song
 // detail, and a fetched cover is written back into the local cache.
 //
@@ -71,7 +72,7 @@ func DownloadTrackBase(client *Client, song SongItem, level, base string) (strin
 	}
 	finalPath := base + "." + info.Type
 	partPath := finalPath + ".part"
-	if err := FetchToFile(info.URL, partPath); err != nil {
+	if err := FetchToFile(info.URL, partPath, info.Size); err != nil {
 		os.Remove(partPath)
 		return "", true, err
 	}
@@ -101,15 +102,112 @@ func DownloadTrackBase(client *Client, song SongItem, level, base string) (strin
 	return finalPath, !hasCover, nil
 }
 
-// FetchToFile downloads a URL into the given file path
-func FetchToFile(rawURL, path string) error {
-	resp, err := http.Get(rawURL)
+// NetEaseHeaders sets the browser identity every NetEase media host expects.
+// The master quality hosts check the request headers and refuse bare client
+// requests with a 403, so every media fetch wears them.
+//
+// NetEaseHeaders 设置各网易云媒体主机要求的浏览器身份。母带音质的主机校验
+// 请求头，裸客户端请求被 403 拒绝，因此所有媒体抓取都带上它们。
+func NetEaseHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+	req.Header.Set("Referer", "https://music.126.net/")
+}
+
+// QualityLevelsBelow returns the quality levels at or below the given one,
+// best first, so a refused stream falls level by level to standard.
+//
+// QualityLevelsBelow 返回给定级别及以下的音质级别，最好的在前，
+// 被拒的串流逐级降到 standard。
+func QualityLevelsBelow(level string) []string {
+	start := -1
+	for i, candidate := range qualityLevels {
+		if candidate == level {
+			start = i
+		}
+	}
+	if start < 0 {
+		return []string{level}
+	}
+	out := make([]string, 0, start+1)
+	for i := start; i >= 0; i-- {
+		out = append(out, qualityLevels[i])
+	}
+	return out
+}
+
+// downloadParallelParts is how many ranged requests fill one download file at
+// once, the same split the playback cache uses.
+//
+// downloadParallelParts 是一个下载文件同时填充的范围请求数，与播放缓存的分片一致。
+const downloadParallelParts = 4
+
+// YieldToPlayback pauses the caller while the playing song reports a thin
+// buffer. The program installs it so a large download never starves the
+// listener.
+//
+// YieldToPlayback 在正在播的歌报告缓冲不足时让调用方等待。程序安装它，
+// 大下载不饿听者。
+var YieldToPlayback func()
+
+// FetchToFile downloads a URL into the given file path with several ranged
+// requests in flight at once and yielding to the playing song, so a large file
+// lands quickly and never stalls the listener. Without a size it falls back to
+// one request.
+//
+// FetchToFile 把一个地址下载进给定文件，多条范围请求并行并给正在播的歌让路，
+// 大文件落得快且不卡听者。没有大小时退为单请求。
+func FetchToFile(rawURL, path string, size int64) error {
+	if size <= 0 {
+		return fetchWholeFile(rawURL, path)
+	}
+	out, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	seg := (size + downloadParallelParts - 1) / downloadParallelParts
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for part := range downloadParallelParts {
+		from := int64(part) * seg
+		to := min(from+seg, size)
+		if from >= to {
+			break
+		}
+		wg.Add(1)
+		go func(from, to int64) {
+			defer wg.Done()
+			if err := fetchRangeToFile(rawURL, out, from, to); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+			}
+		}(from, to)
+	}
+	wg.Wait()
+	return firstErr
+}
+
+// fetchWholeFile downloads a URL into one file with a single request, the
+// fallback for answers that report no size.
+//
+// fetchWholeFile 用一条请求把地址下载进文件，供不报大小的应答使用。
+func fetchWholeFile(rawURL, path string) error {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	NetEaseHeaders(req)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
+		return fmt.Errorf("the server refused the download\n\n服务繁忙，请稍后再试")
 	}
 	out, err := os.Create(path)
 	if err != nil {
@@ -118,6 +216,48 @@ func FetchToFile(rawURL, path string) error {
 	defer out.Close()
 	_, err = io.Copy(out, resp.Body)
 	return err
+}
+
+// fetchRangeToFile writes one segment of a remote file into the open file at
+// its own offset, pausing while the playing song needs the bandwidth.
+//
+// fetchRangeToFile 把远程文件的一段按自己的偏移写进打开的文件，
+// 正在播的歌要带宽时让路。
+func fetchRangeToFile(rawURL string, out *os.File, from, to int64) error {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	NetEaseHeaders(req)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", from, to-1))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("the server refused the download\n\n服务繁忙，请稍后再试")
+	}
+	buf := make([]byte, 64*1024)
+	at := from
+	for {
+		if YieldToPlayback != nil {
+			YieldToPlayback()
+		}
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := out.WriteAt(buf[:n], at); werr != nil {
+				return werr
+			}
+			at += int64(n)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // MaxCoverBytes caps a download at 5 MB. An oversized response is dropped

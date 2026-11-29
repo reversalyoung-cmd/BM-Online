@@ -97,12 +97,31 @@ func TestAlignedCursorRowHighlightHasNoBreak(t *testing.T) {
 // 旧代码把该图标少测 1 格，行渲染越过列右界，盖住分隔线或滚动条。
 func TestDrawColumnCellDoesNotOverflow(t *testing.T) {
 	row := rowText{prefix: "☰ ", first: strings.Repeat("名", 10)}
-	out := drawColumnCell(1, 12, 1, row, "", true, false, nameWidths{})
+	out := drawColumnCell(1, 12, 1, row, "", true, false, nameWidths{}, 0)
 	cells, _ := renderRowCells(12, out)
 	for i := 12; i < len(cells); i++ {
 		if cells[i] != 0 {
 			t.Fatalf("row wrote past column end at cell %d: %q", i, out)
 		}
+	}
+}
+
+// TestDrawColumnCellWidensAlignedRowWithOverflow checks that the overflow
+// budget widens both name fields of an aligned row around the fixed
+// separator, so a name shows in full whenever the empty space holds it.
+//
+// TestDrawColumnCellWidensAlignedRowWithOverflow 检查溢出预算围绕固定分隔符
+// 放宽对齐行的两个名称字段，空白放得下时名字完整显示。
+func TestDrawColumnCellWidensAlignedRowWithOverflow(t *testing.T) {
+	widths := nameWidths{first: 5, second: 5}
+	row := rowText{prefix: "♪ ", first: "AAAAA", second: "BBBBB", aligned: true}
+	out := drawColumnCell(1, 10, 1, row, "", false, false, widths, 0)
+	if strings.Contains(out, "AAAAA") {
+		t.Fatalf("the row without overflow budget showed the full name: %q", out)
+	}
+	out = drawColumnCell(1, 10, 1, row, "", false, false, widths, 20)
+	if !strings.Contains(out, "AAAAA") || !strings.Contains(out, "BBBBB") {
+		t.Fatalf("the overflow budget did not widen the fields: %q", out)
 	}
 }
 
@@ -119,6 +138,28 @@ func TestDrawAlignedColumnCellDoesNotOverflow(t *testing.T) {
 	for i := 12; i < len(cells); i++ {
 		if cells[i] != 0 {
 			t.Fatalf("aligned row wrote past column end at cell %d: %q", i, out)
+		}
+	}
+}
+
+// TestDrawAlignedColumnCellHeadNeverTouchesSeparator checks that a first
+// field far longer than its budget always shows an ellipsis and never runs
+// into the separator column, so the left text never covers the right field.
+//
+// TestDrawAlignedColumnCellHeadNeverTouchesSeparator 检查远超预算的第一字段
+// 总是显示省略号且永不顶到分隔符列，左边文本永不盖住右段。
+func TestDrawAlignedColumnCellHeadNeverTouchesSeparator(t *testing.T) {
+	widths := nameWidths{first: 3, second: 3}
+	row := rowText{prefix: "♪ ", first: strings.Repeat("A", 40), second: "BBBB", aligned: true}
+	out := drawAlignedColumnCell(1, 20, 1, row, "", false, widths)
+	sepCol := alignSeparatorCol(widths, 2, 20)
+	cells, _ := renderRowCells(20, out)
+	if cells[sepCol] != '-' {
+		t.Fatalf("the separator is not at its column %d: %q", sepCol, out)
+	}
+	for i := range sepCol {
+		if cells[i] == '-' {
+			t.Fatalf("the first field ran into the separator at cell %d: %q", i, out)
 		}
 	}
 }

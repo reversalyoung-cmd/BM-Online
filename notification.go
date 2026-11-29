@@ -24,31 +24,89 @@ func init() {
 // 连续变更只有最后那首发出通知。
 const notifyDebounce = 600 * time.Millisecond
 
+// notifyCoverWait bounds how long a song change notification waits for the
+// cover download before it resolves its icon. A cached cover resolves at once
+// and a failed download gives up early.
+//
+// notifyCoverWait 限制切歌通知等封面下载的时长，超时后才解析图标。
+// 缓存有封面立即解析，下载失败提前放弃。
+const notifyCoverWait = 3 * time.Second
+
+// notifyCoverPoll is how often the notification re-checks the cover cache
+// while it waits for a cover download.
+//
+// notifyCoverPoll 是通知等封面下载时重查封面缓存的间隔。
+const notifyCoverPoll = 50 * time.Millisecond
+
 // notifySongChange sends the song change notification for one path. The
 // metadata read and the cover build run off the calling thread, so the
-// interface never waits on the disk.
+// interface never waits on the disk. An online song whose cover is not
+// cached yet waits for the cover download before the icon resolves, so the
+// notification carries the real cover instead of the default one.
 //
 // notifySongChange 为一个路径发送歌曲变更通知。元数据读取与封面生成在调用
-// 线程之外运行，界面不等磁盘。
+// 线程之外运行，界面不等磁盘。封面未缓存的在线歌曲先等封面下载再解析图标，
+// 通知因此带真封面而不是默认封面。
 func (a *App) notifySongChange(songPath string) {
+	seq := a.notifySeq.Add(1)
 	go func() {
 		title, artist, _ := getSongMetadata(songPath)
+		a.waitForOnlineCover(songPath, notifyCoverWait)
 		coverPath := saveCoverArt(songPath)
-		a.sendNotification(artist, title, coverPath)
+		a.sendNotification(seq, artist, title, coverPath)
 	}()
+}
+
+// waitForOnlineCover blocks until the cover of an online song lands in the
+// cover cache. It gives up early when the song carries no cover address or
+// when a failed download blocks the retries, and it always stops at the
+// timeout, so the notification never waits on a cover that cannot arrive.
+//
+// waitForOnlineCover 阻塞到在线歌曲的封面进入封面缓存。歌曲没有封面地址、
+// 或失败的下载挡住重试时提前放弃，并且总在超时处停下，
+// 通知不会为不可能到达的封面一直等待。
+func (a *App) waitForOnlineCover(songPath string, timeout time.Duration) {
+	if a.offlineMode || a.covers == nil || a.onlineIndex == nil {
+		return
+	}
+	song, ok := a.onlineSongFor(songPath)
+	if !ok || song.CoverURL == "" {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, cached := a.onlineIndex.CoverPath(song.ID); cached {
+			return
+		}
+		if a.covers.blocked(song.ID) {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(notifyCoverPoll)
+	}
 }
 
 // sendNotification queues a desktop notification for a song change. Rapid
 // changes collapse into one notification for the last song, so holding the
-// next key never spams the desktop.
+// next key never spams the desktop. The sequence keeps the order of the song
+// changes: a slow cover wait never lets an older song overwrite a newer
+// pending entry.
 //
 // sendNotification 排队一次歌曲变更的桌面通知。连续变更合并为对最后那首的
-// 一次通知，长按切歌不会刷屏。
-func (a *App) sendNotification(artist, title, coverPath string) {
+// 一次通知，长按切歌不会刷屏。序号保持切歌顺序：慢的封面等待不会让旧歌
+// 覆盖新歌的待发条目。
+func (a *App) sendNotification(seq uint64, artist, title, coverPath string) {
 	if a == nil {
 		return
 	}
 	a.notifyMu.Lock()
+	if seq < a.notifyPendingID {
+		a.notifyMu.Unlock()
+		return
+	}
+	a.notifyPendingID = seq
 	a.notifyPending = [3]string{artist, title, coverPath}
 	if a.notifyTimer == nil {
 		a.notifyTimer = time.AfterFunc(notifyDebounce, a.flushNotification)
@@ -154,18 +212,32 @@ func (a *App) flushErrorNotification() {
 }
 
 // networkWaitDebounce is the quiet window a repeated network wait collapses
-// into, so a flapping link or several fetchers at once never stack
-// notifications.
+// into, so one shaky stretch of the link reports once instead of once per
+// stall.
 //
 // networkWaitDebounce 是重复的网络等待合并进的静默窗口，
-// 链路抖动或多抓取器同时等待时通知不会堆叠。
-const networkWaitDebounce = time.Minute
+// 一段不稳的链路只报告一次，而不是每次停顿都报告。
+const networkWaitDebounce = 5 * time.Minute
 
 // networkWaitLast records the nano time of the last network wait
 // notification, so the debounce window can compare against it.
 //
 // networkWaitLast 记录上一次网络等待通知的纳秒时刻，供合并窗口比对。
 var networkWaitLast atomic.Int64
+
+// networkWaitDue reports whether a network wait report may go out now: the
+// first one and every one outside the quiet window wins the token, the rest
+// stay silent.
+//
+// networkWaitDue 报告一次网络等待通知现在是否可以发出：窗口外的报告
+// 拿到令牌，其余保持静默。
+func networkWaitDue(now int64) bool {
+	last := networkWaitLast.Load()
+	if now-last < int64(networkWaitDebounce) {
+		return false
+	}
+	return networkWaitLast.CompareAndSwap(last, now)
+}
 
 // notifyNetworkWait tells the desktop once that playback is waiting for the
 // network, so a silent player never looks like a hang. Waits that follow
@@ -181,12 +253,7 @@ func notifyNetworkWait() {
 	if !notifySendAvailable {
 		return
 	}
-	now := time.Now().UnixNano()
-	last := networkWaitLast.Load()
-	if now-last < int64(networkWaitDebounce) {
-		return
-	}
-	if !networkWaitLast.CompareAndSwap(last, now) {
+	if !networkWaitDue(time.Now().UnixNano()) {
 		return
 	}
 	go func() {

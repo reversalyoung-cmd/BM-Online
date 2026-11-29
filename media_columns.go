@@ -11,6 +11,7 @@ import (
 type mediaGeometry struct {
 	x          int
 	width      int
+	root       bool
 	col        mediaLevel
 	nameWidths nameWidths
 }
@@ -54,12 +55,21 @@ func (o *Media) columnContentWidth(col mediaLevel, widths nameWidths) int {
 }
 
 // entryLine builds the row text and style of one entry. Marker widths are
-// fixed, so the column width never depends on the selection state.
+// fixed, so the column width never depends on the selection state. An entry
+// without an icon starts its name at the row edge. The playlist edit mode
+// paints its marks over the cursor accent, so a marked row keeps its yellow
+// whatever stands under it; the other modes keep the marks under the cursor
+// highlight.
 //
 // entryLine 生成一个条目的行文本与样式。标记宽度固定，列宽与选中状态无关。
+// 没有图标的条目从行首开始。歌单编辑模式把标记画在光标主题色之上，
+// 标记行无论光标与否都保持黄色；其他模式的标记在光标高亮之下。
 func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set map[string]bool) (rowText, string) {
 	icon := o.iconFor(entry)
-	row := rowText{prefix: icon + " "}
+	row := rowText{}
+	if icon != "" {
+		row.prefix = icon + " "
+	}
 	if entry.kind == mediaEntrySong || entry.kind == mediaEntryLocalFile {
 		row.first, row.second, row.aligned = nameDisplayRow(entry.name, o.nameDisplayMode)
 	} else {
@@ -69,12 +79,14 @@ func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set m
 	if isDirEntry(entry.kind) && entry.kind != mediaEntryAccount {
 		row.first += " ›"
 	}
-	if o.rowMarked(col, entry, set) {
+	marked := o.rowMarked(col, entry, set)
+	if marked && !o.editMode {
 		style += "\x1b[32m"
 	}
 	if entry.kind == mediaEntryLoading {
 		row = rowText{prefix: "  ", first: entry.name}
 		style = "\x1b[0m\x1b[90m"
+		marked = false
 	}
 	if isCursor {
 		if accent := o.themeColor(); accent != "" {
@@ -82,15 +94,20 @@ func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set m
 		}
 		style += "\x1b[7m"
 	}
+	if marked && o.editMode {
+		style += editMarkColor
+	}
 	return row, style
 }
 
 // iconFor returns the type icon of an entry from the active icon set. Every
 // built-in icon has display width one, so columns stay aligned whatever mix of
-// entries a level holds.
+// entries a level holds. Local directory rows carry no icon and no padding,
+// like the folders of the original BM.
 //
 // iconFor 从当前图标集返回条目的类型图标。内置图标的显示宽度都是 1，
-// 任何条目组合下列都对齐。
+// 任何条目组合下列都对齐。本地目录行不带图标也不带前缀空格，
+// 与原版 BM 的文件夹一致。
 func (o *Media) iconFor(entry mediaEntry) string {
 	icons := activeIcons()
 	switch entry.kind {
@@ -110,7 +127,9 @@ func (o *Media) iconFor(entry mediaEntry) string {
 		default:
 			return icons.MediaPlaylist
 		}
-	case mediaEntryFolder, mediaEntryLocalDir, mediaEntryArtist:
+	case mediaEntryLocalDir:
+		return ""
+	case mediaEntryFolder, mediaEntryArtist:
 		return icons.MediaFolder
 	case mediaEntryAlbum:
 		return icons.MediaAlbum
@@ -172,6 +191,9 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 	case mediaEntrySearchCat:
 		_, entries := o.searchCategoryEntries(entry.searchType)
 		if len(entries) == 0 {
+			if o.searchData != nil && o.searchData.pages[entry.searchType] == 0 {
+				return []mediaEntry{{name: uiText("Loading...", "加载中..."), kind: mediaEntryLoading}}, true
+			}
 			return nil, false
 		}
 		return entries, true
@@ -255,9 +277,9 @@ func columnWidths() (root, nav, previewMin int) {
 // preview column. The tree root column keeps its narrow configured width and
 // every other navigation column keeps the one shared configured width, so no
 // column resizes while the cursor moves or while the user switches between
-// categories and playlists. The preview column takes the rest of the row and
-// exists only when the folder under the cursor previews something into at
-// least min_column_width columns. The leftmost columns give up their slot
+// categories and playlists. The preview column takes the rest of the row up
+// to one blank column before the scrollbar and exists only when the folder
+// under the cursor previews something into at least min_column_width columns. The leftmost columns give up their slot
 // first when the fixed widths do not all fit. On the search screen the scope
 // column keeps its padded content width on the left edge and the tree columns
 // beside it take the same fixed widths; while the query is being typed the
@@ -265,8 +287,8 @@ func columnWidths() (root, nav, previewMin int) {
 //
 // planColumns 计算可见树列与预览列的几何位置。树根列保持配置的窄宽度，
 // 其余导航列共用同一个配置宽度，因此光标移动或在分类与歌单间切换时
-// 任何列都不变形。预览列占剩余空间，且只有光标处文件夹有预览内容、
-// 分到的宽度不小于 min_column_width 时才存在。固定宽度放不下时
+// 任何列都不变形。预览列占剩余空间，右缘在滚动条前留一列空白，且只有
+// 光标处文件夹有预览内容、分到的宽度不小于 min_column_width 时才存在。固定宽度放不下时
 // 最左的列先让出位置。搜索屏的范围列保持加宽后的内容宽度固定在左边缘，
 // 旁边树列取同样的固定宽度；输入查询期间该列单独显示。
 func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
@@ -325,35 +347,69 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 
 	rootIdx := 0
 	if searchScope && o.pickMode {
-		rootIdx = 1
+		rootIdx = o.pickBaseLevels
 	}
 	widths := make([]int, len(cols))
 	for i := range cols {
 		widths[i] = navW
 	}
-	if rootIdx < len(widths) {
+	if rootIdx >= 0 && rootIdx < len(widths) {
 		widths[rootIdx] = rootW
 	}
 
-	// The leftmost columns give up their slot first when the fixed widths do
-	// not all fit; the current column never gives up its slot.
+	// The picker row prefers the searched rows and the tree content: the pick
+	// root gives way before the columns to its left and the search scope goes
+	// with it, so the flow of adding one song to one playlist keeps the song
+	// list and the target column on screen. Every other row drops the leftmost
+	// navigation columns first. The current column never gives up its slot.
 	//
-	// 固定宽度放不下时最左的列先让出位置，当前列永不相让。
-	first, span := fitNavColumns(widths, firstNav, last, room)
+	// 选择器优先保住搜出的行与树内容：选择器根列先于它左侧的列让位，
+	// 搜索范围列也一并让出，把某首歌加进某个歌单时歌单列与目标列留在屏上。
+	// 其余场合最左的导航列先让位。当前列永不相让。
+	yield := make([]int, 0, len(cols))
+	for i := firstNav; i < last; i++ {
+		yield = append(yield, i)
+	}
+	kept, _ := fitNavColumns(widths, firstNav, last, room, yield)
+	colWidths := widths
+	scopeShown := searchScope
+	if o.pickMode {
+		groupIdx := -1
+		if o.pickBaseLevels >= 2 && o.pickBaseLevels-1 <= last {
+			groupIdx = o.pickBaseLevels - 1
+		}
+		kept, colWidths = pickKeptColumns(widths, firstNav, last, avail, rootIdx, groupIdx, catWidth)
+		span := 0
+		seen := false
+		for i := firstNav; i <= last; i++ {
+			if !kept[i] {
+				continue
+			}
+			if seen {
+				span++
+			}
+			span += colWidths[i]
+			seen = true
+		}
+		scopeShown = searchScope && span+catWidth+1 <= avail
+	}
 
-	geoms := make([]mediaGeometry, 0, last-first+2)
+	geoms := make([]mediaGeometry, 0, last-firstNav+2)
 	x := 1
-	if searchScope {
+	if scopeShown {
 		geoms = append(geoms, mediaGeometry{x: 1, width: catWidth, col: cols[0], nameWidths: pads[0]})
 		x = 1 + catWidth + 1
 	}
-	for i := first; i <= last; i++ {
-		geoms = append(geoms, mediaGeometry{x: x, width: widths[i], col: cols[i], nameWidths: pads[i]})
-		x += widths[i] + 1
+	for i := firstNav; i <= last; i++ {
+		if !kept[i] {
+			continue
+		}
+		geoms = append(geoms, mediaGeometry{x: x, width: colWidths[i], root: i == rootIdx, col: cols[i], nameWidths: pads[i]})
+		x += colWidths[i] + 1
 	}
 	var preview *mediaGeometry
 	if pcol != nil {
-		previewWidth := room - span - 1
+		previewWidth := avail - x
 		if previewWidth >= previewMin {
 			preview = &mediaGeometry{x: x, width: previewWidth, col: *pcol, nameWidths: ppad}
 		}
@@ -361,29 +417,109 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	return geoms, preview
 }
 
-// fitNavColumns decides how many navigation columns stay on screen at their
-// fixed widths. It returns the index of the first kept column and the width
-// the kept columns span including the gaps between them. The leftmost columns
-// give up their slot first; the current column never gives up its slot and
-// narrows only when the terminal cannot hold its fixed width.
+// pickKeptColumns decides which columns the tree picker keeps. The current
+// column always stays; beyond it the searched rows come first and the pick
+// root second, while the deeper target columns only take what is left. The
+// searched rows shrink to the scope width before they give way, so the flow of
+// adding one song to one playlist keeps its two ends on the narrowest screens.
 //
-// fitNavColumns 决定导航列按固定宽度留在屏上的列数：返回首列下标与这些列
-// 连同列间隔占据的总宽度。最左的列先让出位置，当前列永不相让，
-// 只有终端放不下固定宽度时才收窄。
-func fitNavColumns(widths []int, firstNav, last, room int) (int, int) {
-	if last < firstNav {
-		return firstNav, 0
+// pickKeptColumns 决定树选择器保留哪些列。当前列永远在；其余先保搜出的行、
+// 再保根层，更深的目标列只拿剩下的空间。搜出的行放不下时缩到范围列的宽度
+// 再让位，把某首歌加进某个歌单时两端留在最窄的屏上。
+func pickKeptColumns(widths []int, firstNav, last, room, rootIdx, groupIdx, groupMin int) ([]bool, []int) {
+	kept := make([]bool, last+1)
+	out := append([]int(nil), widths...)
+	span := func() int {
+		total := 0
+		seen := false
+		for i := firstNav; i <= last; i++ {
+			if !kept[i] {
+				continue
+			}
+			if seen {
+				total++
+			}
+			total += out[i]
+			seen = true
+		}
+		return total
 	}
-	span := min(widths[last], room)
-	first := last
-	for first > firstNav {
-		if span+1+widths[first-1] > room {
+	add := func(i int) bool {
+		if i < firstNav || i > last || kept[i] {
+			return false
+		}
+		kept[i] = true
+		if span() > room {
+			kept[i] = false
+			return false
+		}
+		return true
+	}
+	if last >= firstNav {
+		kept[last] = true
+	}
+	if groupIdx >= firstNav && groupIdx < last {
+		if !add(groupIdx) && groupMin > 0 {
+			out[groupIdx] = groupMin
+			add(groupIdx)
+		}
+	}
+	if rootIdx >= firstNav && rootIdx < last {
+		add(rootIdx)
+	}
+	for i := last - 1; i >= firstNav; i-- {
+		add(i)
+	}
+	if span() > room {
+		kept = make([]bool, last+1)
+		kept[last] = true
+		out[last] = min(out[last], room)
+	}
+	return kept, out
+}
+
+// fitNavColumns decides which navigation columns stay visible. Columns
+// leave in the given yield order and the ones left keep their widths; the
+// current column never leaves. It reports the kept columns and the width they
+// span with the gaps between them. When even the current column alone is too
+// wide it narrows to the room.
+//
+// fitNavColumns 决定哪些导航列留在屏上。列按给定的让位顺序离开，留下的保持
+// 各自宽度，当前列永不离开。返回保留列与它们连同间隔的总宽。
+// 当前列单独也放不下时收窄到剩余空间。
+func fitNavColumns(widths []int, firstNav, last, room int, yield []int) ([]bool, int) {
+	kept := make([]bool, last+1)
+	for i := firstNav; i <= last; i++ {
+		kept[i] = true
+	}
+	span := func() int {
+		total := 0
+		seen := false
+		for i := firstNav; i <= last; i++ {
+			if !kept[i] {
+				continue
+			}
+			if seen {
+				total++
+			}
+			total += widths[i]
+			seen = true
+		}
+		return total
+	}
+	for _, drop := range yield {
+		if span() <= room {
 			break
 		}
-		span += 1 + widths[first-1]
-		first--
+		if drop != last {
+			kept[drop] = false
+		}
 	}
-	return first, span
+	if span() > room {
+		kept = make([]bool, last+1)
+		kept[last] = true
+	}
+	return kept, min(span(), room)
 }
 
 // renderColumns draws the tree columns: the current column at the right end,
@@ -432,14 +568,23 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 	for row := range listHeight {
 		y := row + mediaListTop
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
-		for i := range geoms {
-			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, i == 0 || (o.pickMode && i == 1), set, listHeight))
-		}
-		if preview != nil {
-			buf.WriteString(o.drawMediaRow(*preview, row, true, false, set, listHeight))
-		}
 		for _, x := range gaps {
 			fmt.Fprintf(&buf, "\x1b[%d;%dH%s│\x1b[0m", y, x, border)
+		}
+		spills := make([]int, len(geoms))
+		previewSpill := 0
+		if !o.pickMode {
+			if preview == nil {
+				spills[last] = max(w-1-geoms[last].x-geoms[last].width, 0)
+			} else {
+				previewSpill = max(w-1-preview.x-preview.width, 0)
+			}
+		}
+		for i := range geoms {
+			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, i == 0 || geoms[i].root, set, listHeight, spills[i]))
+		}
+		if preview != nil {
+			buf.WriteString(o.drawMediaRow(*preview, row, true, false, set, listHeight, previewSpill))
 		}
 	}
 	return buf.String()
@@ -485,12 +630,18 @@ func mediaEntryRow(col mediaLevel, row, listHeight int) int {
 // keep a blank gutter on their left, so the cursor box reaches left of the
 // icon: the tree root on the tree screen and the picker root next to the
 // search scope. The gutter never changes columns, so no row shifts while the
-// cursor walks the tree.
+// cursor walks the tree. The overflow budget lets a name run past the column
+// edge wherever no divider stands: the rightmost column without a preview
+// and the right edge of the preview itself. A name never covers a divider,
+// in the browse mode and in the playlist edit mode alike. The picker keeps
+// the column edge.
 //
 // drawMediaRow 绘制列中的一个可见行。根列的行在左侧留出空白，
 // 使白色框向左盖过图标：树屏是树根列，搜索范围列旁是选择器根列。
-// 留白不随光标换列，光标在树里移动时行不平移。
-func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim, gutter bool, set map[string]bool, listHeight int) string {
+// 留白不随光标换列，光标在树里移动时行不平移。溢出预算让名字在没有
+// 分隔线的列边越过列边：无预览的最右列与预览列本身的右缘。
+// 名字永不盖分隔线，浏览模式与歌单编辑模式一致。选择器守住列边。
+func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim, gutter bool, set map[string]bool, listHeight, overflow int) string {
 	col := geom.col
 	idx := mediaEntryRow(col, row, listHeight)
 	if idx < 0 || idx >= len(col.entries) {
@@ -500,5 +651,5 @@ func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim, gutter bool, set 
 	if gutter {
 		line.prefix = strings.Repeat(" ", leftColumnGutter) + line.prefix
 	}
-	return drawColumnCell(geom.x, geom.width, row+mediaListTop, line, style, idx == col.cursor, dim, geom.nameWidths)
+	return drawColumnCell(geom.x, geom.width, row+mediaListTop, line, style, idx == col.cursor, dim, geom.nameWidths, overflow)
 }
