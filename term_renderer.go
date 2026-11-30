@@ -120,21 +120,33 @@ func DetectTerminalProtocol() Protocol {
 }
 
 func RenderImage(img image.Image, widthChars, heightChars int) error {
+	return renderImageTo(os.Stdout, img, widthChars, heightChars, false)
+}
+
+// renderImageTo encodes one image for the detected protocol into w. It is the
+// buffered variant of RenderImage used when the sequence is cached instead of
+// written straight to the terminal. uniform selects the shared uniform
+// palette for sixel output; other protocols ignore it.
+//
+// renderImageTo 把一个图像按检测到的协议编码进 w。它是 RenderImage 的缓冲变体，
+// 用于缓存序列而非直接写入终端。uniform 为 sixel 输出选择共享均匀色表，
+// 其他协议忽略该参数。
+func renderImageTo(w io.Writer, img image.Image, widthChars, heightChars int, uniform bool) error {
 	protocol := DetectTerminalProtocol()
 
 	switch protocol {
 	case ProtocolKitty:
-		return renderKittyImage(img, widthChars, heightChars)
+		return renderKittyImage(w, img, widthChars, heightChars)
 	case ProtocolITerm2:
-		return renderITerm2Image(img, widthChars, heightChars)
+		return renderITerm2Image(w, img, widthChars, heightChars)
 	case ProtocolSixel:
-		return renderSixelImage(img)
+		return renderSixelImage(w, img, uniform)
 	default:
-		return renderSixelImage(img)
+		return renderSixelImage(w, img, uniform)
 	}
 }
 
-func renderKittyImage(img image.Image, widthChars, heightChars int) error {
+func renderKittyImage(w io.Writer, img image.Image, widthChars, heightChars int) error {
 	bounds := img.Bounds()
 	pixelWidth := bounds.Dx()
 	pixelHeight := bounds.Dy()
@@ -213,7 +225,7 @@ func renderKittyImage(img image.Image, widthChars, heightChars int) error {
 			chunkSequence = "\x1bPtmux;" + strings.ReplaceAll(chunkSequence, "\x1b", "\x1b\x1b") + "\x1b\\"
 		}
 
-		if _, err := io.WriteString(os.Stdout, chunkSequence); err != nil {
+		if _, err := io.WriteString(w, chunkSequence); err != nil {
 			kittyBase64Pool.Put(base64RawPtr)
 			return fmt.Errorf("failed to write kitty image data: %v\n\n无法写入 kitty 图像数据: %v", err, err)
 		}
@@ -223,7 +235,7 @@ func renderKittyImage(img image.Image, widthChars, heightChars int) error {
 	return nil
 }
 
-func renderITerm2Image(img image.Image, widthChars, heightChars int) error {
+func renderITerm2Image(w io.Writer, img image.Image, widthChars, heightChars int) error {
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		return fmt.Errorf("failed to encode PNG: %v\n\n无法编码 PNG: %v", err, err)
@@ -238,13 +250,15 @@ func renderITerm2Image(img image.Image, widthChars, heightChars int) error {
 		sequence = "\x1bPtmux;" + strings.ReplaceAll(sequence, "\x1b", "\x1b\x1b") + "\x1b\\"
 	}
 
-	if _, err := io.WriteString(os.Stdout, sequence); err != nil {
+	if _, err := io.WriteString(w, sequence); err != nil {
 		return fmt.Errorf("failed to write iTerm2 image data: %v\n\n无法写入 iTerm2 图像数据: %v", err, err)
 	}
 
 	return nil
 }
 
-func renderSixelImage(img image.Image) error {
-	return NewEncoder(os.Stdout).Encode(img)
+func renderSixelImage(w io.Writer, img image.Image, uniform bool) error {
+	enc := NewEncoder(w)
+	enc.Uniform = uniform
+	return enc.Encode(img)
 }

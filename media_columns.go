@@ -46,14 +46,20 @@ func levelFileNames(entries []mediaEntry) []string {
 // its entry names without cutting any of them.
 //
 // columnContentWidth 测量列完整显示所有条目名所需的显示宽度，不截断任何名字。
+// 封面卡片模式改测卡片行宽度。
 func (o *Media) columnContentWidth(col mediaLevel, widths nameWidths) int {
+	if o.cardMode() {
+		cellW, cellH := terminalCellSize()
+		return o.coverCardColumnWidth(col, cellW, cellH)
+	}
+	classic := !o.offlineLibrary()
 	width := 1
 	for _, entry := range col.entries {
 		if entry.kind == mediaEntrySeparator {
 			continue
 		}
 		row, _ := o.entryLine(col, entry, false, nil)
-		width = max(width, rowDisplayWidth(row, widths))
+		width = max(width, rowDisplayWidth(row, widths, classic))
 	}
 	return width
 }
@@ -63,15 +69,27 @@ func (o *Media) columnContentWidth(col mediaLevel, widths nameWidths) int {
 // song name below the separator never pushes it around.
 //
 // searchFolderWidth 测量媒体库搜索列分隔线上方的目录行宽度。预览列以此定位，
-// 分隔线下的长歌名不会推动预览位置。
+// 分隔线下的长歌名不会推动预览位置。封面卡片模式改测卡片宽度。
 func (o *Media) searchFolderWidth(col mediaLevel, widths nameWidths) int {
+	if o.cardMode() {
+		cellW, cellH := terminalCellSize()
+		width := 1
+		for _, entry := range col.entries {
+			if entry.kind == mediaEntrySeparator {
+				break
+			}
+			width = max(width, o.coverCardItemWidth(entry, cellW, cellH))
+		}
+		return width
+	}
+	classic := !o.offlineLibrary()
 	width := 1
 	for _, entry := range col.entries {
 		if entry.kind == mediaEntrySeparator {
 			break
 		}
 		row, _ := o.entryLine(col, entry, false, nil)
-		width = max(width, rowDisplayWidth(row, widths))
+		width = max(width, rowDisplayWidth(row, widths, classic))
 	}
 	return width
 }
@@ -312,7 +330,12 @@ func (o *Media) previewColumn() *mediaLevel {
 	if !ok {
 		return nil
 	}
-	return &mediaLevel{title: entry.name, entries: children, cursor: -1, offset: 0}
+	level := &mediaLevel{title: entry.name, dirPath: entry.path, entries: children, cursor: -1, offset: 0}
+	if pos, ok := o.browseHistory[editLevelKey(*level)]; ok {
+		level.offset = min(pos.offset, max(len(children)-1, 0))
+	}
+	level.dirPath = ""
+	return level
 }
 
 // ancestorMediaOffset recenters an ancestor column on its cursor entry.
@@ -887,5 +910,5 @@ func (o *Media) drawMediaRow(geom mediaGeometry, row, listTop int, dim, gutter b
 	if gutter {
 		line.prefix = strings.Repeat(" ", leftColumnGutter) + line.prefix
 	}
-	return drawColumnCell(geom.x, geom.width, row+listTop, line, style, idx == col.cursor, dim, geom.nameWidths, overflow)
+	return drawColumnCell(geom.x, geom.width, row+listTop, line, style, idx == col.cursor, dim, geom.nameWidths, overflow, !o.offlineLibrary())
 }

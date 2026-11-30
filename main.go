@@ -151,6 +151,10 @@ type App struct {
 	errNotifyPending string
 	errNotifyCount   int
 	covers           *coverScheduler
+	coverCards       map[coverCardKey]coverCard
+	coverPending     map[coverCardKey]bool
+	coverMu          sync.Mutex
+	coverSem         chan struct{}
 
 	// helpOpen marks that the full-screen keyboard shortcuts help is shown.
 	//
@@ -1942,6 +1946,9 @@ func runApplication(dirPath string, songPath string) error {
 		historyIndex:        len(playHistory) - 1,
 		isNavigatingHistory: false,
 		corruptedFiles:      make(map[string]bool),
+		coverCards:          make(map[coverCardKey]coverCard),
+		coverPending:        make(map[coverCardKey]bool),
+		coverSem:            make(chan struct{}, 4),
 		switchedToRandom:    false,
 		quitChan:            make(chan struct{}),
 		netHint:             make(chan bool, 8),

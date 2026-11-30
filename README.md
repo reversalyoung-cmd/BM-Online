@@ -28,9 +28,10 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
   - Row prefixes: `▸ name/` for a directory, two spaces for a file, `✓ name` for a selected row and for a directory holding a selected song. No type icons and no column dividers.
   - Columns take the width their names need. Deeper levels fold the leftmost column once the current one reaches the middle of the screen. The preview takes the next slot.
   - `enter`, `ctrl+e`, `y`, `t`, `alt+h` and `alt+x` do nothing.
-  - `space` selects a row and moves one row down. When the playlist was empty, the first selected song starts playing at once.
+  - `space` selects a row and moves one row down. When the playlist was empty, the first selected song starts playing at once, a random one while shuffle mode is active or remembered.
   - `e` selects the whole level, songs inside subdirectories included.
-  - `/` searches the whole music library. Directory results come first, capped by `max_search_dirs`, and a separator line sits between the two groups. `l`, `d` and `→` enter a directory result. `esc` clears the search.
+  - `/` searches the whole music library. Directory results come first, capped by `max_search_dirs`, and a separator line sits between the two groups. `l`, `d` and `→` enter a directory result. `esc` clears the search. The music library root never appears among the directory results.
+  - `.` cycles to the cover card mode: songs become three-row cards, the cover on the left, the title on the right top and the artist with the album below. In the search results the folder cards sit above the separator and the song cards below. Cards render ahead of the scroll. Inside terminal multiplexers the mode stays out of the cycle and the rows fall back to the default display.
   - The lyric panel is hidden. It comes back with its saved switch when the session returns online.
 - When the network returns, a confirmation box asks before the session goes back online. Going offline archives the playlist and the playing song, then clears the player page and the playlist. Playing local songs from the Media tab during the offline session takes the session over and drops the archive. When the network returns, a valid archive restores the playlist and plays the archived song from the start; a dropped archive continues the offline playlist. The archive lives in `offline_archive` inside `storage.json`, so it survives a restart during the offline session.
 - Back out one level and enter again and the cursor lands on the same row, like the original BM
@@ -92,7 +93,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Multi-column directory navigation with the full path in the status bar
 - 3 sort modes: name order, modified time newest first, selected first
 - Local levels cycle the sort mode and remember it across runs. Online levels switch between their own track order and name order with the sort key and fall back to the track order on the next entry. Only the current level re-sorts
-- 5 song name display styles, set separately for Media and PlayList
+- 6 song name display styles, set separately for Media and PlayList. The cover card mode draws cover art rows in the offline media library
 - Fuzzy search in Chinese and English
 - Dynamic playlist
 - A playlist edit mode: a yazi style three column screen that cuts, copies, pastes and deletes playlists and songs
@@ -355,6 +356,8 @@ Notes:
 2. Cover art embedded in the audio file
 3. An image file in the same folder, files named with `cover`, `folder` or `album` come first
 4. The default cover at `~/.config/BM-online/default.jpg`
+
+The cover card mode also takes covers for directories. With `folder_cover_image` a directory prefers its own cover image. Without one the directory falls back to the embedded cover of one song, chosen by `folder_cover_mode`: 0 = name order, 1 = newest modified song, 2 = the library sort mode.
 
 ### Image formats
 

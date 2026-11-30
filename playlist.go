@@ -80,7 +80,7 @@ func NewPlayList(app *App) *PlayList {
 // cycleNameDisplayMode 切换到下一个歌曲名显示模式，并为记忆模式保存该选择。
 // 同步选项开启时媒体库跟随同一模式。
 func (p *PlayList) cycleNameDisplayMode() {
-	p.app.applyNameDisplayMode(false, (p.nameDisplayMode+1)%nameDisplayMemory)
+	p.app.applyNameDisplayMode(false, nextNameDisplayMode(p.nameDisplayMode, false))
 	p.nameDisplayTimer = nameDisplayTicks
 }
 
@@ -395,7 +395,7 @@ func (p *PlayList) View() {
 		footer = ""
 	}
 	if p.nameDisplayTimer > 0 {
-		footer = uiText("Name: ", "名称: ") + nameDisplayModeName(p.nameDisplayMode)
+		footer = uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(p.nameDisplayMode, false))
 	}
 	footer = truncateToWidth(footer, w)
 	footerX := max((w-cellWidth(footer))/2, 1)
@@ -443,7 +443,7 @@ func (p *PlayList) View() {
 
 	fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", h-1)
 
-	buf.WriteString(drawListScrollbar(w, 3, listHeight, len(p.viewPlaylist), p.offset))
+	buf.WriteString(drawListScrollbar(w, 3, listHeight, listHeight, len(p.viewPlaylist), p.offset))
 }
 
 // drawTrackListRow renders one playlist row into buf.
@@ -474,7 +474,7 @@ func (p *PlayList) drawTrackListRow(buf *strings.Builder, w, screenRow, trackInd
 	if p.app.IsFileCorrupted(trackPath) {
 		row.prefix = "⚠ "
 	}
-	buf.WriteString(drawColumnCell(1, w-2, y, row, style, trackIndex == p.cursor, false, p.nameWidths, 0))
+	buf.WriteString(drawColumnCell(1, w-2, y, row, style, trackIndex == p.cursor, false, p.nameWidths, 0, true))
 }
 
 // tryFastCursorMove redraws only the old and new cursor rows after a cursor move

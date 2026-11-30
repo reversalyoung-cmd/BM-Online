@@ -4,11 +4,11 @@ import (
 	"strings"
 )
 
-// Song name display modes for the browsing lists. The first four describe
+// Song name display modes for the browsing lists. The first six describe
 // what to show and the last one is the memory setting that restores the saved
 // choice.
 //
-// 浏览列表的歌曲名显示模式。前四种描述显示内容，
+// 浏览列表的歌曲名显示模式。前六种描述显示内容，
 // 最后一种是记忆设置，恢复已保存的选择。
 const (
 	nameDisplayDefault         = 0
@@ -16,7 +16,8 @@ const (
 	nameDisplayAlign           = 2
 	nameDisplayTitleFirst      = 3
 	nameDisplayTitleFirstAlign = 4
-	nameDisplayMemory          = 5
+	nameDisplayCoverCard       = 5
+	nameDisplayMemory          = 6
 )
 
 // nameDisplayTicks is how many ticks the name display mode stays visible in
@@ -26,16 +27,46 @@ const (
 const nameDisplayTicks = 10
 
 // resolveNameDisplayMode maps a name display setting to a runtime mode. The
-// value 5 (memory) and any other out-of-range value fall back to the default
+// value 6 (memory) and any other out-of-range value fall back to the default
 // display.
 //
-// resolveNameDisplayMode 将歌曲名显示设置映射为运行时模式。取值 5（记忆）及
+// resolveNameDisplayMode 将歌曲名显示设置映射为运行时模式。取值 6（记忆）及
 // 其他越界取值回退为默认显示。
 func resolveNameDisplayMode(mode int) int {
-	if mode < nameDisplayDefault || mode > nameDisplayTitleFirstAlign {
+	if mode < nameDisplayDefault || mode > nameDisplayCoverCard {
 		return nameDisplayDefault
 	}
 	return mode
+}
+
+// nameDisplayEffective resolves the stored mode for one context. The cover
+// card mode shows cards only where the context draws them and falls back to
+// the default display everywhere else, so the stored value can travel across
+// contexts and the cards return where they render.
+//
+// nameDisplayEffective 按上下文解析存储的模式。封面卡片模式只在绘制卡片的
+// 上下文显示卡片，其余场合回退为默认显示，存储值因此可以跨上下文携带，
+// 回到绘制卡片处卡片自动恢复。
+func nameDisplayEffective(mode int, cardOK bool) int {
+	if mode == nameDisplayCoverCard && !cardOK {
+		return nameDisplayDefault
+	}
+	return mode
+}
+
+// nextNameDisplayMode returns the mode after the given one for one context.
+// The cycle offers only the modes the context draws: the cover card mode
+// joins the cycle where cards render and is skipped everywhere else.
+//
+// nextNameDisplayMode 返回给定模式在某上下文中的下一个模式。循环只给出该
+// 上下文画得出的模式：封面卡片模式只在绘制卡片处进入循环，其余场合跳过。
+func nextNameDisplayMode(current int, cardOK bool) int {
+	mode := nameDisplayEffective(current, cardOK)
+	next := (mode + 1) % nameDisplayMemory
+	if next == nameDisplayCoverCard && !cardOK {
+		return nameDisplayDefault
+	}
+	return next
 }
 
 // initialNameDisplayMode resolves the song name display mode used at startup:
@@ -78,6 +109,8 @@ func nameDisplayModeName(mode int) string {
 		return "title-first"
 	case nameDisplayTitleFirstAlign:
 		return "title-first-align"
+	case nameDisplayCoverCard:
+		return "cover-card"
 	}
 	return "default"
 }
@@ -191,32 +224,50 @@ func nameDisplayWidths(mode int, names []string) nameWidths {
 }
 
 // alignSeparatorCol returns the content column of the "-" separator in an
-// aligned row. The separator sits right after the widest first field of the
-// group, so the two fields stay close together while every row keeps the
-// same separator column. A first field wider than half of the available
-// space stops at half, so the second field keeps at least half of the space
-// and both fields stay visible. prefixW is the display width of the row
-// prefix.
+// aligned row. Classic contexts hug the separator to the widest first field
+// and stop it at half of the available space. The other contexts give the
+// remaining space to the longer name field but never past what that field
+// needs: the separator hugs the first field when both fields fit, the second
+// field reaches the right edge when the first field still needs more room,
+// and an equal pair splits the space evenly only when the two fields compete.
+// prefixW is the display width of the row prefix.
 //
-// alignSeparatorCol 返回对齐行 "-" 分隔符所在的内容列。分隔符紧跟组内最宽的
-// 第一字段，两个字段因此保持靠近，且每行的分隔符列相同。第一字段超过可用
-// 空间一半时止于一半，第二字段至少保留一半空间，两个字段都可见。
+// alignSeparatorCol 返回对齐行 "-" 分隔符所在的内容列。经典上下文里分隔符紧贴
+// 组内最宽的第一字段，且不超过可用空间的一半。其余上下文里剩余空间给较长的
+// 名称字段，但不超过该字段的需求：两个字段都放得下时分隔符紧贴第一字段，
+// 第一字段还需要更多空间时第二字段贴右缘，两者等长且争抢空间时才对半。
 // prefixW 是行前缀显示宽度。
-func alignSeparatorCol(widths nameWidths, prefixW, contentW int) int {
+func alignSeparatorCol(widths nameWidths, prefixW, contentW int, classic bool) int {
 	available := contentW - prefixW - 3
 	halfBudget := available / 2
-	firstBudget := min(widths.first, halfBudget)
+	if classic {
+		return prefixW + min(widths.first, halfBudget) + 1
+	}
+	firstBudget := halfBudget
+	switch {
+	case widths.second < widths.first:
+		firstBudget = min(widths.first, max(available-widths.second, halfBudget))
+	case widths.second > widths.first:
+		firstBudget = min(widths.first, available-halfBudget)
+	default:
+		firstBudget = min(widths.first, halfBudget)
+	}
 	return prefixW + firstBudget + 1
 }
 
 // nameDisplayRow formats one song name into row fields. The aligned modes
 // split the name into the two fields around the separator; every other mode
 // keeps the whole line in first. Names without a separator keep the whole
-// name in first under every mode.
+// name in first under every mode. The cover card mode draws no text rows and
+// formats names as the default display here.
 //
 // nameDisplayRow 把歌曲名格式化为行字段。对齐模式把名称拆成分隔符两侧的两个
 // 字段；其他模式整行放 first。不含分隔符的名称在任何模式下都整名放 first。
+// 封面卡片模式不画文本行，这里按默认显示格式化。
 func nameDisplayRow(name string, mode int) (first, second string, aligned bool) {
+	if mode == nameDisplayCoverCard {
+		mode = nameDisplayDefault
+	}
 	if mode != nameDisplayAlign && mode != nameDisplayTitleFirstAlign {
 		return displaySongName(name, mode), "", false
 	}

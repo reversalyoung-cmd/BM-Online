@@ -119,7 +119,7 @@ func (o *Media) footerText(set map[string]bool) string {
 		parts = append(parts, uiText("Sort: ", "排序: ")+sortModeName(o.sortMode))
 	}
 	if o.nameDisplayTimer > 0 {
-		parts = append(parts, uiText("Name: ", "名称: ")+nameDisplayModeName(o.nameDisplayMode))
+		parts = append(parts, uiText("Name: ", "名称: ")+nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards())))
 	}
 	return strings.Join(parts, " | ")
 }
@@ -183,11 +183,15 @@ func (o *Media) View() {
 	}
 	if len(o.levels) > 0 {
 		level := o.currentLevel()
+		visibleItems := listHeight
+		if o.cardMode() {
+			visibleItems = listHeight / 3
+		}
 		if level.cursor < level.offset {
 			level.offset = level.cursor
 		}
-		if level.cursor >= level.offset+listHeight {
-			level.offset = level.cursor - listHeight + 1
+		if level.cursor >= level.offset+visibleItems {
+			level.offset = level.cursor - visibleItems + 1
 		}
 		if level.offset < 0 {
 			level.offset = 0
@@ -195,15 +199,23 @@ func (o *Media) View() {
 	}
 
 	set := o.playlistSet()
-	buf.WriteString(o.renderColumns(w, listTop, listHeight, set))
+	if o.cardMode() {
+		buf.WriteString(o.renderCoverCardColumns(w, listTop, listHeight, set))
+	} else {
+		buf.WriteString(o.renderColumns(w, listTop, listHeight, set))
+	}
 
 	total, offset := 0, 0
+	visibleItems := listHeight
+	if o.cardMode() {
+		visibleItems = listHeight / 3
+	}
 	if len(o.levels) > 0 {
 		level := o.currentLevel()
 		total = len(level.entries)
 		offset = level.offset
 	}
-	buf.WriteString(drawListScrollbar(w, listTop, listHeight, total, offset))
+	buf.WriteString(drawListScrollbar(w, listTop, listHeight, visibleItems, total, offset))
 	if o.offlineLibrary() {
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", h-1)
 	}
@@ -220,15 +232,25 @@ func (o *Media) View() {
 	}
 	footer := truncateToWidth(o.footerText(set), footerWidth)
 	searchPrefix := uiText("Search: ", "搜索: ")
+	nameHint := ""
+	if o.nameDisplayTimer > 0 {
+		nameHint = uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards()))
+	}
 	if o.offlineLibrary() {
 		footer = truncateToWidth(o.libraryFooterText(), footerWidth)
 		if o.searchMode != searchNone || o.searchQuery != "" {
 			footer = truncateToWidth(searchPrefix+o.searchQuery, footerWidth)
+			if nameHint != "" {
+				footer = truncateToWidth(nameHint, footerWidth)
+			}
 		}
 	} else {
 		switch {
 		case o.searchMode != searchNone:
 			footer = truncateToWidth(searchPrefix+o.searchQuery, footerWidth)
+			if nameHint != "" {
+				footer = truncateToWidth(nameHint, footerWidth)
+			}
 		case o.searchQuery != "":
 			footer = truncateToWidth(searchPrefix+o.searchQuery+" | "+o.footerText(set), footerWidth)
 		}

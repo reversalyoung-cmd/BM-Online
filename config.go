@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -122,6 +123,8 @@ type AppConfig struct {
 	Storage                    string `toml:"storage"`
 	DefaultCoverPath           string `toml:"default_cover_path"`
 	EnableFolderCovers         bool   `toml:"enable_folder_covers"`
+	FolderCoverImage           bool   `toml:"folder_cover_image"`
+	FolderCoverMode            int    `toml:"folder_cover_mode"`
 	Icons                      string `toml:"icons"`
 	ShuffleHistoryWindow       int    `toml:"shuffle_history_window"`
 	MaxSearchDirs              int    `toml:"max_search_dirs"`
@@ -905,6 +908,52 @@ func migrateConfigContent(content string) (string, bool) {
 	return result, true
 }
 
+// nameDisplayMemoryMarkerEN and nameDisplayMemoryMarkerZH are the wording of
+// the mode list comment written before the cover card mode took number 5. The
+// number 5 meant the memory mode back then, and the wording marks such a
+// config file.
+//
+// nameDisplayMemoryMarkerEN 与 nameDisplayMemoryMarkerZH 是封面卡片模式取得
+// 编号 5 之前写入的取值列表注释措辞。当年编号 5 表示记忆模式，
+// 该措辞标记这类配置文件。
+const (
+	nameDisplayMemoryMarkerEN = "5 = memory (use saved mode from last session)"
+	nameDisplayMemoryMarkerZH = "5 = 记忆（使用上次保存的模式）"
+)
+
+// migrateNameDisplayCoverCard rewrites the name display options of a config
+// file written before the cover card mode took number 5. The old number 5
+// meant the memory mode and keeps that meaning as number 6. The mode list
+// comment is rewritten in the same pass, so the old wording is gone and a
+// later number 5 keeps the cover card meaning. A config without the old
+// wording is left untouched.
+//
+// migrateNameDisplayCoverCard 改写封面卡片模式取得编号 5 之前写入的配置文件里的
+// 歌曲名显示选项。旧编号 5 表示记忆模式，如今由编号 6 表示。取值列表注释在
+// 同一次改写中更新，旧措辞消失后，此后写入的编号 5 保持封面卡片含义。
+// 不含旧措辞的配置保持不变。
+func migrateNameDisplayCoverCard(content string) (string, bool) {
+	if !strings.Contains(content, nameDisplayMemoryMarkerEN) && !strings.Contains(content, nameDisplayMemoryMarkerZH) {
+		return content, false
+	}
+	updated := false
+	for _, rewrite := range [][2]string{
+		{nameDisplayMemoryMarkerEN, "5 = cover card (cover on the left, title over the artist and album on the right), 6 = memory (use saved mode from last session)"},
+		{nameDisplayMemoryMarkerZH, "5 = 封面卡片（左侧封面，右侧上行歌名下行歌手与专辑）, 6 = 记忆（使用上次保存的模式）"},
+	} {
+		if strings.Contains(content, rewrite[0]) {
+			content = strings.ReplaceAll(content, rewrite[0], rewrite[1])
+			updated = true
+		}
+	}
+	valueRewrite := regexp.MustCompile(`(default_name_display_(?:library|media|playlist)\s*=\s*)5\b`)
+	if valueRewrite.MatchString(content) {
+		content = valueRewrite.ReplaceAllString(content, "${1}6")
+		updated = true
+	}
+	return content, updated
+}
+
 // updateConfigFile checks for missing keys in the config file and adds defaults.
 //
 // updateConfigFile 检查配置文件中是否有缺失的键，并添加默认值。
@@ -916,6 +965,11 @@ func updateConfigFile(configPath string) error {
 
 	content := string(data)
 	updated := false
+
+	content, nameDisplayMigrated := migrateNameDisplayCoverCard(content)
+	if nameDisplayMigrated {
+		updated = true
+	}
 
 	var migrated bool
 	content, migrated = migrateConfigContent(content)
@@ -942,9 +996,9 @@ func updateConfigFile(configPath string) error {
 		{"[keymap.player]", "ToggleLayout", "    ToggleLayout = [\"o\"]", "    # Toggle layout mode (only works in wide/narrow mode).\n    #\n    # 切换布局模式（仅在宽/窄模式下有效）。"},
 		{"[keymap.media]", "PlaySong", "    PlaySong = [\"enter\"]", "    # Run the entry under the cursor: a song joins the playlist and plays, a\n    # playlist folder replaces the playlist and starts playing without opening\n    # the song list: the first song, or a random one in shuffle mode. The song\n    # list opens with the enter-directory key.\n    #\n    # 执行光标处的条目：歌曲加入播放列表并播放，歌单文件夹替换播放列表并开始\n    # 播放，不打开歌曲层：从第一首开始，随机模式下随机选一首。歌曲层用进入键打开。"},
 		{"[keymap.media]", "Sort", "    Sort = [\",\"]", "    # Sort key - local levels cycle the sort mode (default, modified time,\n    # selected) and remember it. Online levels switch between their own order\n    # and name order and fall back to their own order on the next entry. Only\n    # the current level re-sorts; search results never take part.\n    #\n    # 排序键 - 本地层循环排序方式（默认、按修改时间、按选中）并记忆。\n    # 在线层在自身顺序与名称序之间切换，下次进入恢复自身顺序。\n    # 只有当前层重排，搜索结果不参与。"},
-		{"[keymap.media]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
+		{"[keymap.media]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first, title first with align and cover card.\n    # The cover card mode joins the cycle in the offline media library only.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐、封面卡片之间循环。\n    # 封面卡片模式只在离线媒体库进入循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.media]", "PlaylistEdit", "    PlaylistEdit = [\"ctrl+e\", \"shift+e\", \"alt+x\", \"ctrl+y\"]", "    # Open the playlist edit mode - the yazi style editor for the account playlists.\n    #\n    # 打开歌单编辑模式 - 管理账号歌单的 yazi 风格编辑器。"},
-		{"[keymap.playlist]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first and title first with align.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐之间循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
+		{"[keymap.playlist]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first, title first with align and cover card.\n    # The cover card mode joins the cycle in the offline media library only.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐、封面卡片之间循环。\n    # 封面卡片模式只在离线媒体库进入循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
 		{"[keymap.player]", "ToggleLyrics", "    ToggleLyrics = [\"y\"]", "    # Toggle the lyric panel on the player page.\n    #\n    # 切换播放页的歌词面板。"},
 		{"[keymap.player]", "ToggleTranslation", "    ToggleTranslation = [\"t\"]", "    # Toggle the translation under each lyric line. Only works while the\n    # lyric panel is open.\n    #\n    # 切换歌词下方的翻译。仅在歌词面板打开时有效。"},
@@ -979,8 +1033,8 @@ func updateConfigFile(configPath string) error {
 		{"[app]", "default_page", "default_page = 3", "# Default starting page - the page displayed when the program starts.\n# 0 = Player page, 1 = PlayList page, 2 = Media page, 3 = memory (use saved page from last session).\n#\n# 默认启动页面 - 程序启动时显示的页面。\n# 0 = 播放器页面, 1 = 播放列表页面, 2 = 媒体库页面, 3 = 记忆（使用上次保存的页面）。"},
 		{"[app]", "default_play_mode", "default_play_mode = 3", "# Default play mode - the playback mode when the program starts.\n# 0 = repeat one, 1 = repeat all, 2 = random, 3 = memory (use saved play mode from last session).\n# Memory falls back to repeat one when no play mode has been saved yet.\n#\n# 默认播放模式 - 程序启动时的播放模式。\n# 0 = 单曲循环, 1 = 列表循环, 2 = 随机播放, 3 = 记忆（使用上次保存的播放模式）。\n# 记忆模式在尚未保存播放模式时使用单曲循环。"},
 		{"[app]", "default_sort", "default_sort = 3", "# Default sort mode - the sort order of the Media browsing lists when the program starts.\n# 0 = default (directories first, by name), 1 = modified time with the newest on top, 2 = selected on top, 3 = memory (use saved sort from last session).\n# Memory falls back to the default sort when no sort mode has been saved yet.\n# The sort mode can be changed at runtime from the Media page and the memory mode keeps that choice.\n#\n# 默认排序方式 - 程序启动时媒体库浏览列表的排序。\n# 0 = 默认（目录在前，按名称）, 1 = 按修改时间新的在上, 2 = 选中的在上, 3 = 记忆（使用上次保存的排序方式）。\n# 记忆模式在尚未保存排序方式时使用默认排序。\n# 排序方式可在媒体库页面运行时切换，记忆模式会沿用该选择。"},
-		{"[app]", "default_name_display_media", "default_name_display_media = 5", "# Default song name display mode of the Media lists - how song names are shown in the browsing lists and the search results.\n# 0 = default (name as is), 1 = hide the file extension, 2 = force align, 3 = hide the extension with the title before the artist, 4 = hide the extension with the title before the artist and force align, 5 = memory (use saved mode from last session).\n# Force align draws the separator at one fixed column so it lines up in every listing.\n# Names without a \" - \" separator are always shown unchanged. The mode can be changed at runtime and the memory mode keeps that choice.\n# sync_name_display decides whether the Media page and the PlayList share one mode; their search results follow their page.\n#\n# 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲名的显示方式。\n# 0 = 默认（原名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 记忆（使用上次保存的模式）。\n# 强制对齐把分隔符画在固定的一列，在每个列表内都对齐。\n# 不含 \" - \" 分隔符的名称始终原样显示。模式可在运行时切换，记忆模式会沿用该选择。\n# sync_name_display 决定媒体库与播放列表是否共用一个模式，搜索结果跟随所在页面。"},
-		{"[app]", "default_name_display_playlist", "default_name_display_playlist = 5", "# Default song name display mode of the PlayList - see default_name_display_media for the mode values.\n# The PlayList setting applies when sync_name_display is off; its search results follow it.\n#\n# 播放列表的默认歌曲名显示模式 - 模式取值见 default_name_display_media。\n# sync_name_display 关闭时播放列表用自己的设置，其搜索结果跟随该设置。"},
+		{"[app]", "default_name_display_media", "default_name_display_media = 6", "# Default song name display mode of the Media lists - how song names are shown in the browsing lists and the search results.\n# 0 = default (name as is), 1 = hide the file extension, 2 = force align, 3 = hide the extension with the title before the artist, 4 = hide the extension with the title before the artist and force align, 5 = cover card (cover on the left, title over the artist and album on the right), 6 = memory (use saved mode from last session).\n# Force align draws the separator at one fixed column so it lines up in every listing.\n# The cover card mode draws cover art rows in the offline media library and falls back to the default display everywhere else and inside terminal multiplexers.\n# Names without a \" - \" separator are always shown unchanged. The mode can be changed at runtime and the memory mode keeps that choice.\n# sync_name_display decides whether the Media page and the PlayList share one mode; their search results follow their page.\n#\n# 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲名的显示方式。\n# 0 = 默认（原名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 封面卡片（左侧封面，右侧上行歌名下行歌手与专辑）, 6 = 记忆（使用上次保存的模式）。\n# 强制对齐把分隔符画在固定的一列，在每个列表内都对齐。\n# 封面卡片模式在离线媒体库画带封面的行，其余场合与终端复用器内回退为默认显示。\n# 不含 \" - \" 分隔符的名称始终原样显示。模式可在运行时切换，记忆模式会沿用该选择。\n# sync_name_display 决定媒体库与播放列表是否共用一个模式，搜索结果跟随所在页面。"},
+		{"[app]", "default_name_display_playlist", "default_name_display_playlist = 6", "# Default song name display mode of the PlayList - see default_name_display_media for the mode values.\n# The PlayList setting applies when sync_name_display is off; its search results follow it.\n#\n# 播放列表的默认歌曲名显示模式 - 模式取值见 default_name_display_media。\n# sync_name_display 关闭时播放列表用自己的设置，其搜索结果跟随该设置。"},
 		{"[app]", "sync_name_display", "sync_name_display = true", "# Sync the song name display mode between the Media and the PlayList - one mode drives both pages and switching on either page applies to both.\n# Set to false to keep separate modes, the Media setting drives the Media and the PlayList setting drives the PlayList.\n#\n# 同步媒体库与播放列表的歌曲名显示模式 - 一个模式驱动两个页面，在任一页面切换都同时生效。\n# 设为 false 时各自独立，媒体库用媒体库的设置，播放列表用播放列表的设置。"},
 		{"[app]", "session_memory", "session_memory = 3", "# Session memory - how much state to restore on startup.\n# 0 = nothing, 1 = remember the music folder, 2 = also the playlist, 3 = also resume the last played song.\n#\n# 会话记忆 - 启动时恢复多少状态。\n# 0 = 不记忆, 1 = 记住音乐文件夹, 2 = 同时记住播放列表, 3 = 同时继续播放上次的歌曲。"},
 		{"[app]", "confirm_quit_player", "confirm_quit_player = true", "# Whether to show a quit confirmation prompt on the Player page.\n# Press enter to quit and esc to close the prompt.\n#\n# 是否在播放器页面退出时显示确认提示。\n# 按 enter 退出程序，按 esc 关闭提示。"},
@@ -997,6 +1051,8 @@ func updateConfigFile(configPath string) error {
 		{"[app]", "storage", "storage = \"~/.config/BM-online/storage.json\"", "# Storage file path - used to save full path information entered by the user.\n#\n# 存储文件路径 - 用于保存用户输入的完整路径信息。"},
 		{"[app]", "default_cover_path", "default_cover_path = \"~/.config/BM-online/default.jpg\"", "# Default cover art path - the image file to use when a song has no embedded cover art.\n# Supports JPG and PNG formats. If empty or the file doesn't exist, no cover will be shown.\n#\n# 默认封面图片路径 - 当歌曲没有内嵌封面时使用的图片文件。\n# 支持 JPG 和 PNG 格式。如果为空或文件不存在，则不显示封面。"},
 		{"[app]", "enable_folder_covers", "enable_folder_covers = true", "# Enable folder cover art - when a song has no embedded cover art, search for image files\n# (jpg, jpeg, png) in the same folder and use one as the cover.\n# If multiple images are found, one is randomly selected.\n# Priority is given to files with names containing cover-related keywords (cover, folder, album, etc.)\n#\n# 启用文件夹封面功能 - 当歌曲没有内嵌封面时，在相同文件夹中搜索图片文件\n# (jpg, jpeg, png) 并使用其中一张作为封面。\n# 如果找到多个图片，随机选择一张。\n# 优先选择文件名包含封面相关关键词的图片（cover、folder、album等）"},
+		{"[app]", "folder_cover_image", "folder_cover_image = true", "# Prefer the folder cover image - a directory uses its own cover image (cover, folder, album\n# and similar names win) before falling back to the song covers inside.\n#\n# 优先使用文件夹封面图 - 目录优先使用自身的封面图（cover、folder、album 等命名优先），\n# 再回退到内部歌曲的封面。"},
+		{"[app]", "folder_cover_mode", "folder_cover_mode = 1", "# Fallback cover of a directory without its own cover image - which song supplies the cover.\n# 0 = default order, 1 = newest modified song, 2 = follow the library sort mode.\n#\n# 无自身封面图的目录的回退封面 - 由哪首歌提供封面。\n# 0 = 默认顺序, 1 = 最新修改的歌曲, 2 = 跟随媒体库排序方式。"},
 		{"[app]", "icons", "icons = \"auto\"", "# Icon set - which icon set to use for the player UI and the media tree.\n# Set to \"auto\" to auto-detect based on $TERM and $TERM_PROGRAM.\n# Set to a named set like \"default\" or \"nerd_font\" to use that specific set.\n# Named icon sets are defined in [icons.<name>] sections below.\n#\n# 图标集 - 播放器UI与媒体库树使用哪套图标。\n# 设置为 \"auto\" 时根据 $TERM 和 $TERM_PROGRAM 自动检测。\n# 设置为 \"default\" 或 \"nerd_font\" 等命名集合直接使用对应图标集。\n# 命名图标集定义在下方 [icons.<name>] 节中。"},
 		{"[app]", "shuffle_history_window", "shuffle_history_window = -1", "# Shuffle history window - when in random play mode, exclude the last N unique songs from play history\n# from the random selection to avoid frequent repeats.\n# 0 = disabled (pure random).\n# -1 or value >= playlist length = never repeat until all songs in the playlist have been played.\n# Positive value = exclude the last N unique songs from history.\n#\n# 随机播放历史窗口 - 在随机播放模式下，从播放历史的最近 N 首不重复歌曲中排除，\n# 避免频繁重复。设为 0 禁用此功能（纯随机）。负值或大于等于歌单长度的值表示歌单内\n# 所有歌曲都听过一遍之前不重复。"},
 		{"[app]", "max_search_dirs", "max_search_dirs = 15", "# Maximum number of directory results to show in search - limits the visible directory entries\n# in search results on the Media page. The rest of the directories are still accessible via scrolling.\n# Files below the separator are not limited.\n#\n# 搜索结果中最多显示的目录数量 - 限制媒体库搜索结果中可见的目录条目。\n# 其余目录仍可通过滚动访问。分割线下的文件不受此限制。"},

@@ -1519,6 +1519,31 @@ func getSongMetadata(flacPath string) (title, artist, album string) {
 	return title, artist, album
 }
 
+// songMetadataAsync returns the cached metadata immediately and schedules a
+// background read plus one collapsed repaint on a miss so drawing never
+// stalls on audio files. The split file name stands in until the read
+// finishes.
+//
+// songMetadataAsync 立即返回缓存元数据，未命中时调度后台读取并合并重绘一次，
+// 绘制永不因读取音频文件而卡顿。读取完成前用拆分的文件名占位。
+func (a *App) songMetadataAsync(flacPath string) (title, artist, album string) {
+	songMetaMu.RLock()
+	m, ok := songMetaCache[flacPath]
+	songMetaMu.RUnlock()
+	if ok {
+		return m.title, m.artist, m.album
+	}
+	a.goSafe("song metadata read", func() {
+		getSongMetadata(flacPath)
+		a.requestRedraw()
+	})
+	title, artist, _ = parseMetadataFromFilename(flacPath)
+	if title == "" {
+		title = strings.TrimSuffix(filepath.Base(flacPath), filepath.Ext(flacPath))
+	}
+	return title, artist, ""
+}
+
 // readSongMetadata reads and parses the tags of an audio file without caching.
 //
 // readSongMetadata 读取并解析音频文件的标签，不走缓存。

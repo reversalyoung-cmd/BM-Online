@@ -1149,6 +1149,16 @@ func (o *Media) offlineLibrary() bool {
 	return o.app != nil && o.app.offlineMode
 }
 
+// coverCards reports whether the media page draws cover cards in its current
+// context: the offline media library outside terminal multiplexers. Every
+// other context resolves the cover card mode to the default display.
+//
+// coverCards 报告媒体库页当前上下文是否绘制封面卡片：终端复用器之外的离线
+// 媒体库。其余上下文把封面卡片模式解析为默认显示。
+func (o *Media) coverCards() bool {
+	return o.offlineLibrary() && !o.app.forcedTextMode
+}
+
 // applyOfflineSwitch resets the page state after the session mode changed. The
 // offline library page and the online tree keep different search and edit
 // models, so anything left open across the switch is dropped.
@@ -1318,11 +1328,8 @@ func buildLibrarySearchCache(root string) ([]string, map[string]bool, *search.En
 				continue
 			}
 			files[entry.path] = true
-			for dir := dirPath; ; dir = filepath.Dir(dir) {
+			for dir := dirPath; dir != absRoot && filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
 				dirs[dir] = true
-				if dir == absRoot || filepath.Dir(dir) == dir {
-					break
-				}
 			}
 		}
 	}
@@ -1447,7 +1454,7 @@ func (o *Media) libraryFooterText() string {
 		return o.status
 	}
 	if o.nameDisplayTimer > 0 {
-		return uiText("Name: ", "名称: ") + nameDisplayModeName(o.nameDisplayMode)
+		return uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards()))
 	}
 	if o.sortDisplayTimer > 0 {
 		return uiText("Sort: ", "排序: ") + sortModeName(o.sortMode)
@@ -1537,7 +1544,11 @@ func (o *Media) commitSelectionPlaylist(playlist []string) {
 	if !o.offlineLibrary() || !wasEmpty || len(playlist) == 0 {
 		return
 	}
-	o.app.PlaySongWithSwitchAndRender(playlist[0], false, false)
+	start := playlist[0]
+	if o.app.randomStartPreferred() {
+		start = playlist[o.app.pickRandomIndex("")]
+	}
+	o.app.PlaySongWithSwitchAndRender(start, false, false)
 }
 
 // startEditModeSearch opens the filter input inside the playlist edit mode.
@@ -2366,9 +2377,6 @@ func (o *Media) sortLevel(entries []mediaEntry) []mediaEntry {
 			if selA != selB {
 				return selA
 			}
-			if !a.mtime.Equal(b.mtime) {
-				return a.mtime.After(b.mtime)
-			}
 		}
 		return strings.ToLower(a.name) < strings.ToLower(b.name)
 	})
@@ -2498,7 +2506,7 @@ func (o *Media) cycleSortMode() {
 // cycleNameDisplayMode 切换到下一个歌曲名显示模式，为记忆模式保存该选择，
 // 并在页脚显示新模式。同步选项开启时播放列表跟随同一模式。
 func (o *Media) cycleNameDisplayMode() {
-	o.app.applyNameDisplayMode(true, (o.nameDisplayMode+1)%nameDisplayMemory)
+	o.app.applyNameDisplayMode(true, nextNameDisplayMode(o.nameDisplayMode, o.coverCards()))
 	o.nameDisplayTimer = nameDisplayTicks
 	o.sortDisplayTimer = 0
 }
