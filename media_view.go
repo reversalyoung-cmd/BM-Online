@@ -161,8 +161,11 @@ func (o *Media) View() {
 	if o.view == onlineViewSearch && len(o.levels) == 0 {
 		title = uiText("Search", "搜索")
 	}
+	if o.offlineLibrary() {
+		title = uiText("Library", "媒体库")
+	}
 	title = truncateToWidth(title, w)
-	titleX := max((w-cellWidth(title))/2, 0) + 1
+	titleX := max((w-cellWidth(title))/2, 1)
 	titleStyle := "\x1b[1m"
 	footerColor := "\x1b[37m"
 	if accent := o.themeColor(); accent != "" {
@@ -171,7 +174,13 @@ func (o *Media) View() {
 	}
 	fmt.Fprintf(&buf, "\x1b[1;1H\x1b[K\x1b[1;%dH%s%s\x1b[0m", titleX, titleStyle, title)
 
+	listTop := mediaListTop
 	listHeight := h - mediaListTop
+	if o.offlineLibrary() {
+		listTop = 3
+		listHeight = h - 4
+		fmt.Fprintf(&buf, "\x1b[2;1H\x1b[K")
+	}
 	if len(o.levels) > 0 {
 		level := o.currentLevel()
 		if level.cursor < level.offset {
@@ -186,7 +195,7 @@ func (o *Media) View() {
 	}
 
 	set := o.playlistSet()
-	buf.WriteString(o.renderColumns(w, listHeight, set))
+	buf.WriteString(o.renderColumns(w, listTop, listHeight, set))
 
 	total, offset := 0, 0
 	if len(o.levels) > 0 {
@@ -194,12 +203,15 @@ func (o *Media) View() {
 		total = len(level.entries)
 		offset = level.offset
 	}
-	buf.WriteString(drawListScrollbar(w, mediaListTop, listHeight, total, offset))
+	buf.WriteString(drawListScrollbar(w, listTop, listHeight, total, offset))
+	if o.offlineLibrary() {
+		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", h-1)
+	}
 
 	progress := ""
 	if o.download != nil {
 		if done, total := o.download.progress(); total > 0 {
-			progress = fmt.Sprintf(uiText("Downloading %d/%d", "下载中 %d/%d"), done, total)
+			progress = fmt.Sprintf(uiText("Downloading %d/%d", "正在下载 %d/%d"), done, total)
 		}
 	}
 	footerWidth := w
@@ -208,11 +220,18 @@ func (o *Media) View() {
 	}
 	footer := truncateToWidth(o.footerText(set), footerWidth)
 	searchPrefix := uiText("Search: ", "搜索: ")
-	switch {
-	case o.searchMode != searchNone:
-		footer = truncateToWidth(searchPrefix+o.searchQuery, footerWidth)
-	case o.searchQuery != "":
-		footer = truncateToWidth(searchPrefix+o.searchQuery+" | "+o.footerText(set), footerWidth)
+	if o.offlineLibrary() {
+		footer = truncateToWidth(o.libraryFooterText(), footerWidth)
+		if o.searchMode != searchNone || o.searchQuery != "" {
+			footer = truncateToWidth(searchPrefix+o.searchQuery, footerWidth)
+		}
+	} else {
+		switch {
+		case o.searchMode != searchNone:
+			footer = truncateToWidth(searchPrefix+o.searchQuery, footerWidth)
+		case o.searchQuery != "":
+			footer = truncateToWidth(searchPrefix+o.searchQuery+" | "+o.footerText(set), footerWidth)
+		}
 	}
 	if o.searchMode != searchNone && o.status != "" {
 		status := truncateToWidthFromStart(o.status, w-2)
@@ -224,7 +243,7 @@ func (o *Media) View() {
 	if progress != "" {
 		progress = truncateToWidth(progress, max(w-1, 1))
 		progressX := max(w-cellWidth(progress), 0) + 1
-		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[38;2;200;200;200m%s\x1b[0m", h, progressX, progress)
+		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[38;2;255;255;255m%s\x1b[0m", h, progressX, progress)
 	}
 	if o.searchMode != searchNone {
 		runes := []rune(o.searchQuery)

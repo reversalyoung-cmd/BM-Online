@@ -13,9 +13,10 @@ import (
 //
 // LibraryEntry 保存媒体库中文件或目录的丰富信息。
 type LibraryEntry struct {
-	entry os.DirEntry
-	isDir bool // True if it's a directory or a symlink to a directory. / 如果是目录或指向目录的符号链接，则为true。
-	mtime time.Time
+	entry  os.DirEntry
+	isDir  bool // True if it's a directory or a symlink to a directory. / 如果是目录或指向目录的符号链接，则为true。
+	isLink bool // True if the directory entry is a symlink. / 目录项为符号链接时为true。
+	mtime  time.Time
 }
 
 // readLibraryEntries lists the browsable entries of a directory with
@@ -44,15 +45,14 @@ func readLibraryEntries(path string, needMtime bool) []LibraryEntry {
 				continue
 			}
 			isDir = targetInfo.IsDir()
-			name = targetInfo.Name()
 			mtime = targetInfo.ModTime()
-		} else if needMtime && !isDir {
+		} else if needMtime {
 			if info, err := file.Info(); err == nil {
 				mtime = info.ModTime()
 			}
 		}
 		if isDir || isAudioFile(name) {
-			entries = append(entries, LibraryEntry{entry: file, isDir: isDir, mtime: mtime})
+			entries = append(entries, LibraryEntry{entry: file, isDir: isDir, isLink: isLink, mtime: mtime})
 		}
 	}
 	sort.SliceStable(entries, func(i, j int) bool {

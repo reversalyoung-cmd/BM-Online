@@ -365,7 +365,13 @@ func (a *App) applyOfflineMode(offline bool) {
 			a.leaveOfflineSession()
 		}
 		if a.mediaPage != nil {
+			a.mediaPage.applyOfflineSwitch()
 			a.mediaPage.rebuildRoot()
+		}
+		if len(a.pages) > 0 {
+			if page, ok := a.pages[0].(*PlayerPage); ok {
+				page.applyOfflineLyrics(a.offlineMode)
+			}
 		}
 		a.requestRedraw()
 	})

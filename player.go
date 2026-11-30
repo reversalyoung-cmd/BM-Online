@@ -108,7 +108,7 @@ func (p *PlayerPage) UpdateSong(songPath string) {
 	p.imageHeight = 0
 	p.imageRightEdge = 0
 	p.lyrics = playerLyrics{}
-	if p.showLyrics && songPath != "" {
+	if p.lyricsVisible() && songPath != "" {
 		p.loadLyricsFor(songPath)
 	}
 }
@@ -118,9 +118,33 @@ func (p *PlayerPage) UpdateSong(songPath string) {
 //
 // ensureLyrics 在面板先于需要打开时加载当前歌曲的歌词。
 func (p *PlayerPage) ensureLyrics() {
-	if p.lyrics.state == lyricsIdle && p.flacPath != "" {
+	if p.lyricsVisible() && p.lyrics.state == lyricsIdle && p.flacPath != "" {
 		p.loadLyricsFor(p.flacPath)
 	}
+}
+
+// lyricsVisible reports whether the lyric panel belongs on screen: the user
+// turned it on and the session is not the offline-only player, which has no
+// lyric panel the way the original BM does not.
+//
+// lyricsVisible 报告歌词面板是否应该上屏：用户已打开它，且会话不是纯离线
+// 播放器——原版 BM 没有歌词面板。
+func (p *PlayerPage) lyricsVisible() bool {
+	return p.showLyrics && (p.app == nil || !p.app.offlineMode)
+}
+
+// applyOfflineLyrics drops the lyric panel when the session turns offline and
+// reloads the panel when it turns back online with the panel still open.
+//
+// applyOfflineLyrics 在会话转离线时丢掉歌词面板；转回联网且面板仍开着时
+// 重新加载面板。
+func (p *PlayerPage) applyOfflineLyrics(offline bool) {
+	if offline {
+		p.lyrics = playerLyrics{gen: p.lyrics.gen + 1}
+		return
+	}
+	p.lyrics = playerLyrics{gen: p.lyrics.gen + 1}
+	p.ensureLyrics()
 }
 
 // songLineText returns the one line song name of the lyric layouts: the title
@@ -260,6 +284,10 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleLayout) && !p.app.forcedTextMode {
 		p.cycleLayout()
 	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleLyrics) {
+		if p.app.offlineMode {
+			needsRedraw = false
+			return nil, false, nil
+		}
 		p.showLyrics = !p.showLyrics
 		SaveLyricsOpen(p.showLyrics)
 		if p.showLyrics {
@@ -272,7 +300,7 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 		p.View()
 		needsRedraw = false
 	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleTranslation) {
-		if p.showLyrics && lyricTranslationAvailable() {
+		if p.lyricsVisible() && lyricTranslationAvailable() {
 			p.showTrans = !p.showTrans
 			SaveTransOpen(p.showTrans)
 		} else {
@@ -282,7 +310,9 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 		p.app.notificationsEnabled.Store(!p.app.notificationsEnabled.Load())
 		p.notifDisplayTimer = 10
 	} else if IsKey(key, GlobalConfig.Keymap.Player.LocateSong) {
-		p.app.locatePlayingSong()
+		if !p.app.offlineMode {
+			p.app.locatePlayingSong()
+		}
 		needsRedraw = false
 	} else {
 		needsRedraw = false
@@ -342,7 +372,7 @@ func (p *PlayerPage) displayEmptyState() {
 	fmt.Print("\x1b[2J\x1b[3J\x1b[H")
 
 	title := uiText("Player", "播放器")
-	titleX := (w - cellWidth(title)) / 2
+	titleX := max((w-cellWidth(title))/2, 1)
 	fmt.Printf("\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 
 	msg := uiText("PlayList is empty", "播放列表为空")
@@ -1020,7 +1050,7 @@ func (p *PlayerPage) updateRightPanel(w int) {
 	titleRow := p.imageTop + partHeight + partHeight/2 - 1
 	albumRow := titleRow + 2
 	progressRow := p.imageTop + (2 * partHeight) + partHeight/2
-	if p.showLyrics {
+	if p.lyricsVisible() {
 		progressRow += lyricNameGapRows
 	}
 
@@ -1034,7 +1064,7 @@ func (p *PlayerPage) updateRightPanel(w int) {
 		progressRow = p.imageTop + p.imageHeight - 1
 	}
 
-	if p.showLyrics {
+	if p.lyricsVisible() {
 		nameRow := progressRow - 2
 		p.drawSongLine(nameRow, centerCol, panelWidth-2, songLineText(p.flacPath))
 		p.drawLyricsWindow(p.imageTop+1, nameRow-1-(p.imageTop+1), centerCol, panelWidth-2, p.getColorCode())
@@ -1089,7 +1119,7 @@ func (p *PlayerPage) updateNarrowStatus(w, h int) {
 	offset := (w - virtualWidth) / 2
 	centerCol := offset + virtualWidth/2
 
-	if p.showLyrics {
+	if p.lyricsVisible() {
 		nameRow := max(infoRow-lyricNameGapRows, imageTop+1)
 		p.drawSongLine(nameRow, centerCol, virtualWidth-2, songLineText(p.flacPath))
 		p.drawLyricsWindow(infoRow+1, min(4, progressRow-infoRow-1), centerCol, virtualWidth-2, p.getColorCode())
@@ -1146,7 +1176,7 @@ func (p *PlayerPage) drawTextLyricsLayout(w, h int) {
 }
 
 func (p *PlayerPage) updateTextOnlyMode(w, h int) {
-	if p.showLyrics {
+	if p.lyricsVisible() {
 		p.drawTextLyricsLayout(w, h)
 		return
 	}
@@ -1171,7 +1201,7 @@ func (p *PlayerPage) updateSwitchTextMode(w, h int) {
 	bar := progressBarWidth(w)
 	progressBarStartCol := (w - bar) / 2
 
-	if p.showLyrics {
+	if p.lyricsVisible() {
 		p.drawTextLyricsLayout(w, h)
 		return
 	}

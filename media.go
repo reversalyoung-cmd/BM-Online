@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -43,6 +44,7 @@ const (
 	mediaEntrySearchCat        // 搜索结果分类
 	mediaEntryArtist           // 歌手
 	mediaEntryAlbum            // 专辑
+	mediaEntrySeparator        // 结果列表里的分隔行，不接收光标
 )
 
 // Search scopes of the media input line.
@@ -284,6 +286,7 @@ type mediaEntry struct {
 	mtime      time.Time
 	searchType int
 	readonly   bool
+	isLink     bool
 }
 
 // isDirEntry reports whether the entry opens another level instead of
@@ -321,6 +324,7 @@ type mediaLevel struct {
 	accountList   bool
 	sorted        bool
 	pinAccount    bool
+	librarySearch bool
 }
 
 // setLevelEntries replaces the entries of a level and remembers the original
@@ -376,6 +380,26 @@ type Media struct {
 	previewBusy    map[string]bool
 	savedLevels    []mediaLevel
 	searchQuery    string
+
+	// libCache, libDirs and libEngine are the whole-library index of the
+	// offline search copied from the original BM library page. It is built in
+	// the background on the first query and dropped whenever a library scan
+	// sees a change.
+	//
+	// libCache、libDirs、libEngine 是离线搜索用的全库索引，照搬原版 BM 的媒体库页。
+	// 首次查询时在后台建立，媒体库扫描发现变化时丢弃。
+	libCache    []string
+	libDirs     map[string]bool
+	libEngine   *search.Engine
+	libBuilding bool
+
+	// searchSaved parks the browsing levels while the offline search results
+	// act as the only column, so clearing the search restores the tree the way
+	// the original BM library restores its browsing stack.
+	//
+	// searchSaved 在离线搜索结果独占一屏时停放浏览层，清除搜索后按原版 BM 的
+	// 做法恢复浏览栈。
+	searchSaved []mediaLevel
 
 	// dirSelections holds the directories that contain a selected song, and
 	// dirSelectionGen is the playlist generation it was built for. It is derived
@@ -636,6 +660,7 @@ func (o *Media) refreshUser() {
 // 不碰在线树。
 func (o *Media) rebuildRoot() {
 	if o.app != nil && o.app.offlineMode {
+		o.libCache = nil
 		if len(o.levels) > 0 && o.levels[0].dirPath != "" {
 			root := &o.levels[0]
 			root.setLevelEntries(localEntries(root.dirPath, o.sortMode != 0))
@@ -783,6 +808,10 @@ func (o *Media) HandleKey(key rune) (Page, bool, error) {
 		return nil, false, nil
 	}
 
+	if o.offlineLibrary() && IsKey(key, GlobalConfig.Keymap.Media.PlaylistEdit) {
+		return nil, false, nil
+	}
+
 	if IsKey(key, GlobalConfig.Keymap.Media.PlaylistEdit) {
 		if o.view == onlineViewSearch {
 			o.enterPickMode()
@@ -829,7 +858,9 @@ func (o *Media) HandleKey(key rune) (Page, bool, error) {
 
 	switch {
 	case IsKey(key, GlobalConfig.Keymap.Media.PlaySong):
-		o.runCursor()
+		if !o.offlineLibrary() {
+			o.runCursor()
+		}
 	case IsKey(key, GlobalConfig.Keymap.Media.NavEnterDir):
 		o.enterLayer()
 	case IsKey(key, GlobalConfig.Keymap.Media.ToggleSelect):
@@ -956,6 +987,10 @@ func (o *Media) levelStampMatch(stamp levelStamp) bool {
 // 在 esc 时关闭。过滤输入在每次按键时把查询应用到当前层，
 // enter 与 esc 都关闭输入框并保留过滤。
 func (o *Media) handleSearchKey(key rune) {
+	if o.offlineLibrary() {
+		o.handleLibrarySearchKey(key)
+		return
+	}
 	runes := []rune(o.searchQuery)
 	if o.searchInputPos > len(runes) {
 		o.searchInputPos = len(runes)
@@ -1028,6 +1063,10 @@ func (o *Media) handleSearchKey(key rune) {
 // 搜索屏已有结果时该键带着当前查询重新打开输入框；树选择器保有它的按键。
 func (o *Media) startSearch() {
 	o.status = ""
+	if o.offlineLibrary() {
+		o.openLibrarySearch()
+		return
+	}
 	if o.view == onlineViewSearch {
 		if len(o.levels) == 0 {
 			o.openOnlineSearch()
@@ -1037,7 +1076,7 @@ func (o *Media) startSearch() {
 		o.searchInputPos = len([]rune(o.searchQuery))
 		return
 	}
-	if len(o.levels) > 1 || (o.app != nil && o.app.offlineMode) {
+	if len(o.levels) > 1 {
 		level := o.currentLevel()
 		o.searchMode = searchFilter
 		o.searchQuery = level.filter
@@ -1046,6 +1085,406 @@ func (o *Media) startSearch() {
 	}
 	o.currentLevel()
 	o.openOnlineSearch()
+}
+
+// offlineLibrary reports whether the page runs as the offline-only player,
+// where the media library behaves and looks like the original BM library page.
+//
+// offlineLibrary 报告页面是否按纯离线播放器运行，此时媒体库的行为与外观
+// 与原版 BM 的媒体库页一致。
+func (o *Media) offlineLibrary() bool {
+	return o.app != nil && o.app.offlineMode
+}
+
+// applyOfflineSwitch resets the page state after the session mode changed. The
+// offline library page and the online tree keep different search and edit
+// models, so anything left open across the switch is dropped.
+//
+// applyOfflineSwitch 在会话模式改变后重置页面状态。离线媒体库页与在线树使用不同
+// 的搜索与编辑模型，跨切换还开着的内容一律丢弃。
+func (o *Media) applyOfflineSwitch() {
+	o.view = onlineViewTree
+	o.searchMode = searchNone
+	o.searchQuery = ""
+	o.searchInputPos = 0
+	o.searchSaved = nil
+	o.savedLevels = nil
+	o.editMode = false
+	o.editSel = nil
+	o.editClip = editClipboard{}
+	o.pickMode = false
+	o.createActive = false
+	o.libCache = nil
+	o.libDirs = nil
+	o.libEngine = nil
+}
+
+// openLibrarySearch opens the offline library search input with an empty
+// query, so every search starts fresh.
+//
+// openLibrarySearch 以空查询打开离线媒体库搜索输入框，每次搜索都从头开始。
+func (o *Media) openLibrarySearch() {
+	o.searchMode = searchFilter
+	if o.searchSaved == nil {
+		o.searchQuery = ""
+	}
+	o.searchInputPos = len([]rune(o.searchQuery))
+}
+
+// handleLibrarySearchKey processes one key press of the offline library search
+// input. Typing rebuilds the whole-library result list at once, enter closes
+// the input and keeps the results, and esc closes the input and clears the
+// search, the way the original BM library page behaves.
+//
+// handleLibrarySearchKey 处理离线媒体库搜索输入框的一次按键。输入即重建全库
+// 结果列表，enter 关闭输入框并保留结果，esc 关闭输入框并清除搜索，
+// 与原版 BM 的媒体库页一致。
+func (o *Media) handleLibrarySearchKey(key rune) {
+	runes := []rune(o.searchQuery)
+	if o.searchInputPos > len(runes) {
+		o.searchInputPos = len(runes)
+	}
+	switch {
+	case IsKey(key, GlobalConfig.Keymap.Media.SearchMode.ConfirmSearch), key == KeyArrowUp, key == KeyArrowDown:
+		o.searchMode = searchNone
+		return
+	case IsKey(key, GlobalConfig.Keymap.Media.SearchMode.EscapeSearch):
+		o.searchMode = searchNone
+		o.clearLibrarySearch()
+		return
+	case IsKey(key, GlobalConfig.Keymap.Media.SearchMode.SearchBackspace):
+		if o.searchInputPos > 0 {
+			o.searchQuery = string(runes[:o.searchInputPos-1]) + string(runes[o.searchInputPos:])
+			o.searchInputPos--
+		}
+	case key == KeyDelete:
+		if o.searchInputPos < len(runes) {
+			o.searchQuery = string(runes[:o.searchInputPos]) + string(runes[o.searchInputPos+1:])
+		}
+	case key == KeyArrowLeft:
+		if o.searchInputPos > 0 {
+			o.searchInputPos--
+		}
+		return
+	case key == KeyArrowRight:
+		if o.searchInputPos < len(runes) {
+			o.searchInputPos++
+		}
+		return
+	case key == KeyHome:
+		o.searchInputPos = 0
+		return
+	case key == KeyEnd:
+		o.searchInputPos = len(runes)
+		return
+	default:
+		if key < 32 || key >= KeyArrowUp {
+			return
+		}
+		o.searchQuery = string(runes[:o.searchInputPos]) + string(key) + string(runes[o.searchInputPos:])
+		o.searchInputPos++
+	}
+	o.refreshLibrarySearch()
+}
+
+// refreshLibrarySearch rebuilds the whole-library result column for the typed
+// query. The first query builds the library index in the background and reports
+// progress; later queries only re-score the cached paths.
+//
+// refreshLibrarySearch 按输入的查询重建全库结果列。首次查询在后台建立媒体库
+// 索引并报告进度，之后的查询只对缓存路径重新评分。
+func (o *Media) refreshLibrarySearch() {
+	query := o.searchQuery
+	if strings.TrimSpace(query) == "" {
+		o.restoreLibraryBrowse()
+		return
+	}
+	if o.libCache == nil {
+		o.buildLibraryCache()
+		o.setStatus(uiText("Indexing the library…", "正在建立媒体库索引…"))
+		return
+	}
+	level := o.librarySearchLevel(query)
+	level.title = uiText("Search: ", "搜索: ") + query
+	o.showLibrarySearch(level)
+}
+
+// buildLibraryCache walks the music library in the background and installs the
+// index the offline search ranks against.
+//
+// buildLibraryCache 在后台遍历音乐库，并安装离线搜索评分所用的索引。
+func (o *Media) buildLibraryCache() {
+	if o.libBuilding {
+		return
+	}
+	o.libBuilding = true
+	root := o.app.LibraryPath
+	o.app.goSafe("library search index", func() {
+		cache, dirs, engine := buildLibrarySearchCache(root)
+		o.app.enqueueAction(func() {
+			o.libBuilding = false
+			o.libCache = cache
+			o.libDirs = dirs
+			o.libEngine = engine
+			o.setStatus("")
+			if o.searchMode == searchFilter && o.searchQuery != "" {
+				o.refreshLibrarySearch()
+			}
+			o.app.requestRedraw()
+		})
+	})
+}
+
+// buildLibrarySearchCache collects every audio file under the root and every
+// directory holding one, so the offline search ranks paths the way the original
+// BM library does. A directory already on the walk path is skipped, so a
+// symlink cycle never recurses forever.
+//
+// buildLibrarySearchCache 收集根目录下的全部音频文件与含音频的目录，
+// 使离线搜索按原版 BM 媒体库的方式对路径评分。已在遍历路径上的目录跳过，
+// 符号链接成环时不会无限递归。
+func buildLibrarySearchCache(root string) ([]string, map[string]bool, *search.Engine) {
+	files := make(map[string]bool)
+	dirs := make(map[string]bool)
+	onPath := make(map[string]bool)
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		absRoot = filepath.Clean(root)
+	}
+	var walk func(string)
+	walk = func(dirPath string) {
+		real := realDirPath(dirPath)
+		if onPath[real] {
+			return
+		}
+		onPath[real] = true
+		defer delete(onPath, real)
+		for _, entry := range localEntries(dirPath, false) {
+			if entry.kind == mediaEntryLocalDir {
+				walk(entry.path)
+				continue
+			}
+			files[entry.path] = true
+			for dir := dirPath; ; dir = filepath.Dir(dir) {
+				dirs[dir] = true
+				if dir == absRoot || filepath.Dir(dir) == dir {
+					break
+				}
+			}
+		}
+	}
+	walk(absRoot)
+	cache := make([]string, 0, len(files)+len(dirs))
+	for path := range files {
+		cache = append(cache, path)
+	}
+	for path := range dirs {
+		cache = append(cache, path)
+	}
+	engine := search.New()
+	engine.BuildFromPaths(cache)
+	return cache, dirs, engine
+}
+
+// librarySearchLevel ranks the cached library paths against one query and
+// builds the result column: directories first, capped at max_search_dirs, then
+// files, both ordered by score. A separator row sits between the two groups.
+//
+// librarySearchLevel 用一个查询对缓存的媒体库路径评分并构建结果列：目录在前，
+// 数量受 max_search_dirs 限制，文件在后，两组都按分数排序。
+// 两组之间有一条分隔行。
+func (o *Media) librarySearchLevel(query string) mediaLevel {
+	type scoredItem struct {
+		path  string
+		dir   bool
+		score float64
+		name  string
+	}
+	prepared := o.libEngine.Prepare(query)
+	items := make([]scoredItem, 0, 64)
+	for _, path := range o.libCache {
+		score := o.libEngine.ScorePrepared(prepared, path)
+		if score <= 0 {
+			continue
+		}
+		items = append(items, scoredItem{path: path, dir: o.libDirs[path], score: score, name: filepath.Base(path)})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].dir != items[j].dir {
+			return items[i].dir
+		}
+		if math.Abs(items[i].score-items[j].score) > 0.0001 {
+			return items[i].score > items[j].score
+		}
+		return strings.ToLower(items[i].name) < strings.ToLower(items[j].name)
+	})
+	maxDirs := GlobalConfig.App.MaxSearchDirs
+	if maxDirs <= 0 {
+		maxDirs = 15
+	}
+	entries := make([]mediaEntry, 0, len(items)+1)
+	dirCount := 0
+	for _, item := range items {
+		if item.dir && dirCount >= maxDirs {
+			continue
+		}
+		kind := mediaEntryLocalFile
+		if item.dir {
+			kind = mediaEntryLocalDir
+			dirCount++
+		}
+		entries = append(entries, mediaEntry{name: item.name, kind: kind, path: item.path})
+	}
+	if dirCount > 0 && dirCount < len(entries) {
+		withSeparator := make([]mediaEntry, 0, len(entries)+1)
+		withSeparator = append(withSeparator, entries[:dirCount]...)
+		withSeparator = append(withSeparator, mediaEntry{kind: mediaEntrySeparator})
+		withSeparator = append(withSeparator, entries[dirCount:]...)
+		entries = withSeparator
+	}
+	level := mediaLevel{title: uiText("Search", "搜索"), librarySearch: true}
+	level.setLevelEntries(entries)
+	return level
+}
+
+// showLibrarySearch puts the result column on screen and parks the browsing
+// levels, so the search results act as the root column and clearing the search
+// restores the tree.
+//
+// showLibrarySearch 把结果列放上屏并停放浏览层，搜索结果因此充当根列，
+// 清除搜索后恢复树。
+func (o *Media) showLibrarySearch(level mediaLevel) {
+	if o.searchSaved == nil {
+		o.searchSaved = o.levels
+	}
+	o.levels = []mediaLevel{level}
+}
+
+// restoreLibraryBrowse puts the parked browsing levels back on screen.
+//
+// restoreLibraryBrowse 把停放的浏览层放回屏上。
+func (o *Media) restoreLibraryBrowse() {
+	if o.searchSaved == nil {
+		return
+	}
+	o.levels = o.searchSaved
+	o.searchSaved = nil
+}
+
+// clearLibrarySearch drops the query and the result column and restores the
+// browsing levels the search replaced.
+//
+// clearLibrarySearch 丢弃查询与结果列，并恢复被搜索取代的浏览层。
+func (o *Media) clearLibrarySearch() {
+	o.searchQuery = ""
+	o.searchInputPos = 0
+	o.restoreLibraryBrowse()
+}
+
+// libraryFooterText builds the footer of the offline library page: the status
+// message first, then the name display or sort mode a switch is showing, and
+// otherwise the current path relative to the music library root. It is the
+// footer of the original BM library page.
+//
+// libraryFooterText 构建离线媒体库页的页脚：先状态消息，其次切换后短时显示的
+// 名称显示或排序方式，其余时候是相对音乐库根目录的当前路径。
+// 这就是原版 BM 媒体库页的页脚。
+func (o *Media) libraryFooterText() string {
+	if o.status != "" {
+		return o.status
+	}
+	if o.nameDisplayTimer > 0 {
+		return uiText("Name: ", "名称: ") + nameDisplayModeName(o.nameDisplayMode)
+	}
+	if o.sortDisplayTimer > 0 {
+		return uiText("Sort: ", "排序: ") + sortModeName(o.sortMode)
+	}
+	dir := o.app.LibraryPath
+	if len(o.levels) > 0 && o.currentLevel().dirPath != "" {
+		dir = o.currentLevel().dirPath
+	}
+	return uiText("Path: ", "路径: ") + libraryDisplayPath(o.app.LibraryPath, dir)
+}
+
+// libraryDisplayPath names the current directory relative to the music library
+// root, using the root folder name as the first path element.
+//
+// libraryDisplayPath 以音乐库根目录名为第一个路径元素，给出相对根目录的当前目录名。
+func libraryDisplayPath(root, dir string) string {
+	root = filepath.Clean(root)
+	rootName := filepath.Base(root)
+	if rootName == "." || rootName == string(filepath.Separator) {
+		rootName = root
+	}
+	rel, err := filepath.Rel(root, filepath.Clean(dir))
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return rootName
+	}
+	return filepath.Join(rootName, rel)
+}
+
+// entrySelectable reports whether a row may hold the cursor. The separator row
+// of the library search results never may.
+//
+// entrySelectable 报告一行是否可以放光标。媒体库搜索结果的分隔行永远不行。
+func entrySelectable(entry mediaEntry) bool {
+	return entry.kind != mediaEntrySeparator
+}
+
+// stepSelectable moves the cursor one selectable row forward or backward and
+// wraps around, so the separator row is never landed on.
+//
+// stepSelectable 把光标向前或向后移动到一个可选中的行并循环，
+// 分隔行永远不会被落上。
+func stepSelectable(level *mediaLevel, delta int) {
+	n := len(level.entries)
+	if n == 0 {
+		return
+	}
+	for range n {
+		level.cursor = (level.cursor + delta + n) % n
+		if entrySelectable(level.entries[level.cursor]) {
+			return
+		}
+	}
+}
+
+// clampSelectable keeps the cursor inside the rows and moves it forward off the
+// separator row.
+//
+// clampSelectable 把光标限制在行内，并向前移出分隔行。
+func clampSelectable(level *mediaLevel) {
+	if len(level.entries) == 0 {
+		level.cursor = 0
+		return
+	}
+	level.cursor = min(max(level.cursor, 0), len(level.entries)-1)
+	if entrySelectable(level.entries[level.cursor]) {
+		return
+	}
+	for i := range level.entries {
+		if entrySelectable(level.entries[i]) {
+			level.cursor = i
+			return
+		}
+	}
+	level.cursor = 0
+}
+
+// commitSelectionPlaylist publishes a playlist change of the offline library
+// page and starts playback when the change filled an empty playlist, which is
+// what the original BM library does for the first selected song.
+//
+// commitSelectionPlaylist 发布离线媒体库页的播放列表变更，变更把空列表填上时
+// 立即开始播放，这是原版 BM 媒体库选中第一首歌的做法。
+func (o *Media) commitSelectionPlaylist(playlist []string) {
+	wasEmpty := len(o.app.Playlist) == 0
+	o.app.setPlaylist(playlist)
+	SavePlaylist(o.app.Playlist, o.app.LibraryPath)
+	if !o.offlineLibrary() || !wasEmpty || len(playlist) == 0 {
+		return
+	}
+	o.app.PlaySongWithSwitchAndRender(playlist[0], false, false)
 }
 
 // startEditModeSearch opens the filter input inside the playlist edit mode.
@@ -1863,7 +2302,7 @@ func (o *Media) sortLevel(entries []mediaEntry) []mediaEntry {
 		if aDir != bDir {
 			return aDir
 		}
-		if o.sortMode == 1 && a.kind == mediaEntryLocalFile && b.kind == mediaEntryLocalFile {
+		if o.sortMode == 1 {
 			if !a.mtime.Equal(b.mtime) {
 				return a.mtime.After(b.mtime)
 			}
@@ -1874,7 +2313,7 @@ func (o *Media) sortLevel(entries []mediaEntry) []mediaEntry {
 			if selA != selB {
 				return selA
 			}
-			if a.kind == mediaEntryLocalFile && b.kind == mediaEntryLocalFile && !a.mtime.Equal(b.mtime) {
+			if !a.mtime.Equal(b.mtime) {
 				return a.mtime.After(b.mtime)
 			}
 		}
@@ -1929,7 +2368,7 @@ type browsePosition struct {
 //
 // rememberBrowse 记录离开树的层的浏览位置。搜索层不记忆，它的行随查询变化。
 func (o *Media) rememberBrowse(level mediaLevel) {
-	if level.isSearch || level.searchGroup {
+	if level.isSearch || level.searchGroup || level.librarySearch {
 		return
 	}
 	if o.browseHistory == nil {
@@ -1985,7 +2424,7 @@ func applyBrowse(level *mediaLevel) {
 // 在线层在自身顺序与名称序之间切换。其他层不动。
 func (o *Media) cycleSortMode() {
 	level := o.currentLevel()
-	if level.isSearch || len(level.entries) == 0 {
+	if level.isSearch || level.librarySearch || len(level.entries) == 0 {
 		return
 	}
 	if level.dirPath != "" {
@@ -2030,6 +2469,8 @@ func (o *Media) moveCursor(delta int) {
 	}
 	if level.isSearch || level.searchGroup {
 		level.cursor = min(max(level.cursor+delta, 0), len(level.entries)-1)
+	} else if level.librarySearch {
+		stepSelectable(level, delta)
 	} else {
 		level.cursor = (level.cursor + delta + len(level.entries)) % len(level.entries)
 	}
@@ -2211,6 +2652,11 @@ func (o *Media) loadEntityRows(entry mediaEntry, take func(string, []mediaEntry,
 // escapeBack 向外退回一层，并报告是否发生了退回。歌单编辑模式下先退出该模式。
 func (o *Media) escapeBack() bool {
 	if o.searchMode == searchFilter {
+		if o.offlineLibrary() {
+			o.searchMode = searchNone
+			o.clearLibrarySearch()
+			return true
+		}
 		o.closeFilterInput()
 		return true
 	}
@@ -2240,6 +2686,10 @@ func (o *Media) escapeBack() bool {
 		o.qrCells = nil
 		return true
 	}
+	if o.offlineLibrary() && len(o.levels) > 0 && o.currentLevel().librarySearch {
+		o.clearLibrarySearch()
+		return true
+	}
 	if len(o.levels) > 0 {
 		level := o.currentLevel()
 		if level.filter != "" {
@@ -2263,6 +2713,9 @@ func (o *Media) navExitDir() {
 		if len(o.levels) > 1 {
 			o.levels = o.levels[:len(o.levels)-1]
 		}
+		return
+	}
+	if o.offlineLibrary() && len(o.levels) > 0 && o.currentLevel().librarySearch {
 		return
 	}
 	o.escapeBack()
@@ -2376,10 +2829,10 @@ func localEntries(dir string, needMtime bool) []mediaEntry {
 		name := libEntry.entry.Name()
 		path := filepath.Join(dir, name)
 		if libEntry.isDir {
-			entries = append(entries, mediaEntry{name: name, kind: mediaEntryLocalDir, path: path})
+			entries = append(entries, mediaEntry{name: name, kind: mediaEntryLocalDir, path: path, isLink: libEntry.isLink})
 			continue
 		}
-		entries = append(entries, mediaEntry{name: name, kind: mediaEntryLocalFile, path: path, mtime: libEntry.mtime})
+		entries = append(entries, mediaEntry{name: name, kind: mediaEntryLocalFile, path: path, mtime: libEntry.mtime, isLink: libEntry.isLink})
 	}
 	return entries
 }
@@ -2461,6 +2914,9 @@ func (o *Media) applyLocalLevelScans(slots []localLevelScan) bool {
 		o.rebuildLevelEntries(level, true)
 		applyBrowse(level)
 		changed = true
+	}
+	if changed {
+		o.libCache = nil
 	}
 	return changed
 }
@@ -2627,6 +3083,14 @@ func (o *Media) selectAdvance() {
 	if len(level.entries) == 0 {
 		return
 	}
+	if o.offlineLibrary() {
+		if level.cursor < len(level.entries)-1 {
+			level.cursor++
+			clampSelectable(level)
+		}
+		o.prefetchPreview()
+		return
+	}
 	level.cursor = (level.cursor + 1) % len(level.entries)
 	o.prefetchPreview()
 }
@@ -2673,6 +3137,10 @@ func (o *Media) toggleLevel() {
 			tracks = append(tracks, entry.track)
 		case mediaEntryLocalFile:
 			paths = append(paths, entry.path)
+		case mediaEntryLocalDir:
+			if o.offlineLibrary() {
+				paths = append(paths, o.collectSongsSorted(entry.path)...)
+			}
 		}
 	}
 	if len(tracks) > 0 {
@@ -2721,7 +3189,7 @@ func (o *Media) togglePaths(paths []string, source songSource) {
 			RememberSongSource(path, source)
 		}
 	}
-	o.commitPlaylist(updated)
+	o.commitSelectionPlaylist(updated)
 }
 
 // removePaths drops every listed path from a playlist copy.

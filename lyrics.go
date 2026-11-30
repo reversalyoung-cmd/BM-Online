@@ -394,6 +394,9 @@ func (a *App) loadLocalLyrics(songPath string, seconds int) (ncm.Lyrics, error) 
 			return doc, nil
 		}
 	}
+	if a.offlineMode {
+		return ncm.Lyrics{}, fmt.Errorf("no lyrics matched\n\n未找到匹配的歌词")
+	}
 	meta := localSongIdentity(songPath, seconds)
 	doc, id, ok := a.matchOnlineLyrics(meta)
 	if !ok {

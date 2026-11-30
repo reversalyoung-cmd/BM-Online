@@ -394,17 +394,6 @@ func (c *Client) DailyRecommend() ([]SongItem, error) {
 	return parseSongList(raw), nil
 }
 
-// LikeSong red hearts or unhearts a song
-func (c *Client) LikeSong(id int64, like bool) error {
-	_, err := c.post("/api/radio/like", map[string]any{
-		"alg":     "itembased",
-		"trackId": id,
-		"like":    like,
-		"time":    "3",
-	}, false)
-	return err
-}
-
 // SearchAlbums searches albums by keyword
 func (c *Client) SearchAlbums(keyword string, limit, offset int) ([]AlbumItem, int, error) {
 	body, err := c.post("/api/cloudsearch/pc", map[string]any{
@@ -491,35 +480,6 @@ func (c *Client) ArtistHotSongs(id int64) ([]SongItem, error) {
 		return nil, fmt.Errorf("no hot songs\n\n没有热门歌曲")
 	}
 	return songs, nil
-}
-
-// SearchSuggest returns raw keyword and entity suggestions for the given input
-func (c *Client) SearchSuggest(keyword string) (map[string]any, error) {
-	body, err := c.post("/api/search/suggest/web", map[string]any{"s": keyword}, false)
-	if err != nil {
-		return nil, err
-	}
-	result, _ := body["result"].(map[string]any)
-	return result, nil
-}
-
-// SearchHot returns the current hot search keywords
-func (c *Client) SearchHot() ([]string, error) {
-	body, err := c.post("/api/search/hot", map[string]any{"type": "1111"}, false)
-	if err != nil {
-		return nil, err
-	}
-	result, _ := body["result"].(map[string]any)
-	raw, _ := result["hots"].([]any)
-	out := make([]string, 0, len(raw))
-	for _, entry := range raw {
-		if m, ok := entry.(map[string]any); ok {
-			if first, ok := m["first"].(string); ok && first != "" {
-				out = append(out, first)
-			}
-		}
-	}
-	return out, nil
 }
 
 // SearchArtists searches artists by keyword

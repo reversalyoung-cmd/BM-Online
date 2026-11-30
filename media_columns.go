@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -48,6 +49,27 @@ func levelFileNames(entries []mediaEntry) []string {
 func (o *Media) columnContentWidth(col mediaLevel, widths nameWidths) int {
 	width := 1
 	for _, entry := range col.entries {
+		if entry.kind == mediaEntrySeparator {
+			continue
+		}
+		row, _ := o.entryLine(col, entry, false, nil)
+		width = max(width, rowDisplayWidth(row, widths))
+	}
+	return width
+}
+
+// searchFolderWidth measures the directory rows above the separator of a
+// library search column. The preview column anchors to this width, so a long
+// song name below the separator never pushes it around.
+//
+// searchFolderWidth 测量媒体库搜索列分隔线上方的目录行宽度。预览列以此定位，
+// 分隔线下的长歌名不会推动预览位置。
+func (o *Media) searchFolderWidth(col mediaLevel, widths nameWidths) int {
+	width := 1
+	for _, entry := range col.entries {
+		if entry.kind == mediaEntrySeparator {
+			break
+		}
 		row, _ := o.entryLine(col, entry, false, nil)
 		width = max(width, rowDisplayWidth(row, widths))
 	}
@@ -65,6 +87,9 @@ func (o *Media) columnContentWidth(col mediaLevel, widths nameWidths) int {
 // 没有图标的条目从行首开始。歌单编辑模式把标记画在光标主题色之上，
 // 标记行无论光标与否都保持黄色；其他模式的标记在光标高亮之下。
 func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set map[string]bool) (rowText, string) {
+	if o.offlineLibrary() {
+		return o.libraryRow(entry, isCursor, set)
+	}
 	icon := o.iconFor(entry)
 	row := rowText{}
 	if icon != "" {
@@ -96,6 +121,49 @@ func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set m
 	}
 	if marked && o.editMode {
 		style += editMarkColor
+	}
+	return row, style
+}
+
+// libraryRow builds the row text and style of one entry of the offline library
+// page: the original BM prefixes, a trailing slash on directories, the green
+// selection mark and a trailing @ on symlinks. Type icons do not appear there.
+//
+// libraryRow 构建离线媒体库页一个条目的行文本与样式：原版 BM 的前缀、目录名后的
+// 斜杠、绿色选中标记，符号链接名后的 @。该页不显示类型图标。
+func (o *Media) libraryRow(entry mediaEntry, isCursor bool, set map[string]bool) (rowText, string) {
+	style := "\x1b[0m"
+	if entry.kind == mediaEntrySeparator {
+		return rowText{}, style
+	}
+	name := entry.name
+	if entry.isLink {
+		name += "@"
+	}
+	selected := false
+	switch entry.kind {
+	case mediaEntryLocalDir:
+		selected = o.selectionCache()[entry.path]
+	case mediaEntryLocalFile, mediaEntrySong:
+		selected = set[entry.path]
+	}
+	row := rowText{}
+	switch {
+	case selected:
+		row.prefix = "✓ "
+		style += "\x1b[32m"
+	case entry.kind == mediaEntryLocalDir:
+		row.prefix = "▸ "
+	default:
+		row.prefix = "  "
+	}
+	if entry.kind == mediaEntryLocalDir {
+		row.first = name + "/"
+	} else {
+		row.first, row.second, row.aligned = nameDisplayRow(name, o.nameDisplayMode)
+	}
+	if isCursor {
+		style += "\x1b[7m"
 	}
 	return row, style
 }
@@ -417,6 +485,116 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	return geoms, preview
 }
 
+// planColumnsOffline lays out the offline library page the way the original BM
+// library does: every navigation column takes the width its names need, the
+// columns grow from the left edge only until the current column reaches the
+// middle of the screen, and every deeper level then folds the leftmost column
+// away instead of pushing the current column further right. The preview of the
+// folder under the cursor takes the next slot when at least min_column_width
+// is left for it. No column carries the tree gutter.
+//
+// planColumnsOffline 按原版 BM 媒体库页排布离线媒体库页：每个导航列取它的名字
+// 所需宽度，列从左边向右生长，只长到当前列抵达屏幕中部为止；再深一层就折叠最左
+// 的列，而不是把当前列继续右推。光标处文件夹的预览占据下一个列位，
+// 分到的宽度不小于 min_column_width 时才显示。任何列都不留树的光标留白。
+func (o *Media) planColumnsOffline(w int) ([]mediaGeometry, *mediaGeometry) {
+	cols := o.levels
+	if len(cols) == 0 {
+		return nil, nil
+	}
+	minWidth := GlobalConfig.App.MinColumnWidth
+	if minWidth < 3 {
+		minWidth = 15
+	}
+	full := make([]int, len(cols))
+	pads := make([]nameWidths, len(cols))
+	for i, col := range cols {
+		pads[i] = nameDisplayWidths(o.nameDisplayMode, levelFileNames(col.entries))
+		full[i] = o.columnContentWidth(col, pads[i])
+	}
+	for i, col := range cols {
+		if col.librarySearch && i != len(cols)-1 {
+			full[i] = o.searchFolderWidth(col, pads[i])
+		}
+	}
+	var pcol *mediaLevel
+	var ppad nameWidths
+	pfull := 0
+	if preview := o.previewColumn(); preview != nil {
+		pcol = preview
+		ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
+		pfull = o.columnContentWidth(*pcol, ppad)
+	}
+
+	avail := w - 1
+	mid := w / 2
+	last := len(cols) - 1
+	parentBudget := 0
+	if last > 0 {
+		parentBudget = full[last-1] + 1
+	}
+	curWidth := min(full[last], avail-parentBudget)
+	floor := min(full[last], minWidth)
+	onlyCurrent := false
+	if curWidth < floor {
+		onlyCurrent = true
+		curWidth = min(full[last], avail)
+	}
+	curWidth = max(curWidth, 1)
+
+	widths := make([]int, len(cols))
+	placed := make([]int, 0, len(cols))
+	widths[last] = curWidth
+	placed = append(placed, last)
+	midRemain := mid - curWidth
+	if !onlyCurrent && last > 0 {
+		widths[last-1] = max(full[last-1], 1)
+		placed = append(placed, last-1)
+		midRemain -= widths[last-1] + 1
+	}
+	for i := last - 2; i >= 0 && !onlyCurrent; i-- {
+		if full[i] > midRemain {
+			break
+		}
+		widths[i] = max(full[i], 1)
+		placed = append(placed, i)
+		midRemain -= widths[i] + 1
+	}
+
+	total := 0
+	for _, i := range placed {
+		total += widths[i] + 1
+	}
+	total--
+	x := 1
+	if len(placed) < len(cols) {
+		x = max(mid-total+1, 1)
+	}
+	geoms := make([]mediaGeometry, 0, len(placed))
+	for _, idx := range slices.Backward(placed) {
+		geoms = append(geoms, mediaGeometry{x: x, width: widths[idx], col: cols[idx], nameWidths: pads[idx]})
+		x += widths[idx] + 1
+	}
+
+	var preview *mediaGeometry
+	if pcol != nil {
+		lastGeom := geoms[len(geoms)-1]
+		previewX := lastGeom.x + lastGeom.width + 1
+		previewAvail := avail - (previewX - 1)
+		previewWidth := 0
+		switch {
+		case pfull <= previewAvail:
+			previewWidth = pfull
+		case previewAvail >= minWidth:
+			previewWidth = previewAvail
+		}
+		if previewWidth > 0 {
+			preview = &mediaGeometry{x: previewX, width: max(previewWidth, 1), col: *pcol, nameWidths: ppad}
+		}
+	}
+	return geoms, preview
+}
+
 // pickKeptColumns decides which columns the tree picker keeps. The current
 // column always stays; beyond it the searched rows come first and the pick
 // root second, while the deeper target columns only take what is left. The
@@ -528,8 +706,15 @@ func fitNavColumns(widths []int, firstNav, last, room int, yield []int) ([]bool,
 //
 // renderColumns 绘制树列：当前列在导航列最右，祖先列居左并淡化，
 // 光标所在文件夹的弱化预览列在其右。每行先擦除再绘制单元。
-func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
-	geoms, preview := o.planColumns(w)
+func (o *Media) renderColumns(w, listTop, listHeight int, set map[string]bool) string {
+	offline := o.offlineLibrary()
+	var geoms []mediaGeometry
+	var preview *mediaGeometry
+	if offline {
+		geoms, preview = o.planColumnsOffline(w)
+	} else {
+		geoms, preview = o.planColumns(w)
+	}
 	if len(geoms) == 0 {
 		// The search screen starts without levels; the rows still clear and the
 		// divider of the nominal empty column still draws, so an empty screen
@@ -539,7 +724,7 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 		// 空屏与有内容的屏保持同一结构。
 		var buf strings.Builder
 		for row := range listHeight {
-			y := row + mediaListTop
+			y := row + listTop
 			fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
 			fmt.Fprintf(&buf, "\x1b[%d;2H%s│\x1b[0m", y, mediaBorderColor)
 		}
@@ -553,11 +738,13 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 	}
 
 	gaps := make([]int, 0, len(geoms))
-	for i, geom := range geoms {
-		if i == last && preview == nil {
-			continue
+	if !offline {
+		for i, geom := range geoms {
+			if i == last && preview == nil {
+				continue
+			}
+			gaps = append(gaps, geom.x+geom.width)
 		}
-		gaps = append(gaps, geom.x+geom.width)
 	}
 
 	border := mediaBorderColor
@@ -566,14 +753,31 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 	}
 	var buf strings.Builder
 	for row := range listHeight {
-		y := row + mediaListTop
+		y := row + listTop
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
 		for _, x := range gaps {
 			fmt.Fprintf(&buf, "\x1b[%d;%dH%s│\x1b[0m", y, x, border)
 		}
+		if offline {
+			for i := range slices.Backward(geoms) {
+				col := geoms[i].col
+				idx := mediaEntryRow(col, row, listHeight)
+				if idx < 0 || idx >= len(col.entries) || col.entries[idx].kind != mediaEntrySeparator {
+					continue
+				}
+				end := w - 1
+				for j := i + 1; j < len(geoms); j++ {
+					end = min(end, geoms[j].x-1)
+				}
+				if preview != nil && i == last {
+					end = min(end, preview.x-1)
+				}
+				fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[90m%s\x1b[0m", y, geoms[i].x, strings.Repeat("─", max(end-geoms[i].x+1, 1)))
+			}
+		}
 		spills := make([]int, len(geoms))
 		previewSpill := 0
-		if !o.pickMode {
+		if !o.pickMode && !offline {
 			if preview == nil {
 				spills[last] = max(w-1-geoms[last].x-geoms[last].width, 0)
 			} else {
@@ -581,10 +785,11 @@ func (o *Media) renderColumns(w, listHeight int, set map[string]bool) string {
 			}
 		}
 		for i := range geoms {
-			buf.WriteString(o.drawMediaRow(geoms[i], row, i != last, i == 0 || geoms[i].root, set, listHeight, spills[i]))
+			gutter := !offline && (i == 0 || geoms[i].root)
+			buf.WriteString(o.drawMediaRow(geoms[i], row, listTop, i != last, gutter, set, listHeight, spills[i]))
 		}
 		if preview != nil {
-			buf.WriteString(o.drawMediaRow(*preview, row, true, false, set, listHeight, previewSpill))
+			buf.WriteString(o.drawMediaRow(*preview, row, listTop, true, false, set, listHeight, previewSpill))
 		}
 	}
 	return buf.String()
@@ -641,15 +846,18 @@ func mediaEntryRow(col mediaLevel, row, listHeight int) int {
 // 留白不随光标换列，光标在树里移动时行不平移。溢出预算让名字在没有
 // 分隔线的列边越过列边：无预览的最右列与预览列本身的右缘。
 // 名字永不盖分隔线，浏览模式与歌单编辑模式一致。选择器守住列边。
-func (o *Media) drawMediaRow(geom mediaGeometry, row int, dim, gutter bool, set map[string]bool, listHeight, overflow int) string {
+func (o *Media) drawMediaRow(geom mediaGeometry, row, listTop int, dim, gutter bool, set map[string]bool, listHeight, overflow int) string {
 	col := geom.col
 	idx := mediaEntryRow(col, row, listHeight)
 	if idx < 0 || idx >= len(col.entries) {
+		return ""
+	}
+	if col.entries[idx].kind == mediaEntrySeparator {
 		return ""
 	}
 	line, style := o.entryLine(col, col.entries[idx], idx == col.cursor, set)
 	if gutter {
 		line.prefix = strings.Repeat(" ", leftColumnGutter) + line.prefix
 	}
-	return drawColumnCell(geom.x, geom.width, row+mediaListTop, line, style, idx == col.cursor, dim, geom.nameWidths, overflow)
+	return drawColumnCell(geom.x, geom.width, row+listTop, line, style, idx == col.cursor, dim, geom.nameWidths, overflow)
 }

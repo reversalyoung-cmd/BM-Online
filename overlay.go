@@ -151,12 +151,28 @@ type helpLine struct {
 	row   helpRow
 }
 
+// helpRowHidden reports whether an action has no effect in the offline-only
+// player, where the lyric panel, the song locate and the playlist edit mode do
+// not exist and the library page has no play key.
+//
+// helpRowHidden 报告一个动作在纯离线播放器里是否无效：歌词面板、歌曲定位与歌单
+// 编辑模式在纯离线播放器里不存在，媒体库页也没有播放键。
+func helpRowHidden(section, action string) bool {
+	switch section + "." + action {
+	case "Player.ToggleLyrics", "Player.ToggleTranslation", "Player.LocateSong",
+		"Media.PlaySong", "Media.PlaylistEdit":
+		return true
+	}
+	return false
+}
+
 // collectHelpBlocks walks the configured keymaps by reflection and returns the
-// sections shown on the keyboard shortcuts help page in the given language.
+// sections shown on the keyboard shortcuts help page in the given language. The
+// offline-only player leaves out the actions it does not perform.
 //
 // collectHelpBlocks 通过反射遍历配置中的按键映射，
-// 返回快捷键帮助页在指定语言下显示的分组。
-func collectHelpBlocks() []helpBlock {
+// 返回快捷键帮助页在指定语言下显示的分组。纯离线播放器略去它不执行的动作。
+func collectHelpBlocks(offline bool) []helpBlock {
 	groups := []string{"Global", "Player", "PlayList", "Media"}
 	pages := []any{
 		GlobalConfig.Keymap.Global,
@@ -175,6 +191,9 @@ func collectHelpBlocks() []helpBlock {
 			field := v.Field(i)
 			action := t.Field(i).Name
 			if keys, ok := reflect.TypeAssert[Key](field); ok {
+				if offline && helpRowHidden(section, action) {
+					continue
+				}
 				block.rows = append(block.rows, helpRow{
 					name: helpDescription(section, action),
 					keys: strings.Join(keys, ", "),
@@ -197,6 +216,9 @@ func collectHelpBlocks() []helpBlock {
 		blocks = append(blocks, block)
 	}
 
+	if offline {
+		return blocks
+	}
 	edit := helpBlock{title: helpTitle("Edit")}
 	edit.rows = append(edit.rows, helpRow{
 		name: helpDescription("Media", "PlaylistEdit"),
@@ -539,7 +561,7 @@ func (a *App) drawHelpPage() {
 	titleX := max((w-cellWidth(title))/2, 0) + 1
 	fmt.Printf("\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 
-	blocks := collectHelpBlocks()
+	blocks := collectHelpBlocks(a.offlineMode)
 	contentRows := max(h-4, 1)
 	columns := planHelpColumns(blocks, contentRows, w/minHelpColumnWidth)
 

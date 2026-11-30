@@ -30,14 +30,6 @@ func (c *Client) PlaylistCreate(name string, privacy bool) (int64, error) {
 	return id, nil
 }
 
-// PlaylistRename changes the name of one playlist.
-//
-// PlaylistRename 修改一个歌单的名称。
-func (c *Client) PlaylistRename(id int64, name string) error {
-	_, err := c.post("/api/playlist/update/name", map[string]any{"id": id, "name": name}, true)
-	return err
-}
-
 // PlaylistDelete removes one playlist of the logged in account.
 //
 // PlaylistDelete 删除登录账号的一个歌单。
@@ -89,19 +81,6 @@ func (c *Client) playlistTracks(op string, id int64, trackIDs []int64) error {
 		}
 	}
 	return nil
-}
-
-// PlaylistSubscribe adds one playlist to the account collection or removes it
-// from the collection again.
-//
-// PlaylistSubscribe 把一个歌单加入账号收藏，或取消收藏。
-func (c *Client) PlaylistSubscribe(id int64, subscribe bool) error {
-	action := "unsubscribe"
-	if subscribe {
-		action = "subscribe"
-	}
-	_, err := c.post("/api/playlist/"+action, map[string]any{"id": id}, false)
-	return err
 }
 
 // playlistTrackIDs builds the track id list argument of the playlist track

@@ -461,24 +461,6 @@ func (ix *onlineIndex) Register(track idxTrack) idxTrack {
 	return track
 }
 
-// AllTracks returns every distinct track of the index.
-//
-// AllTracks 返回索引中全部不重复的曲目。
-func (ix *onlineIndex) AllTracks() []idxTrack {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	out := make([]idxTrack, 0, len(ix.pathSongs))
-	seen := make(map[int64]bool, len(ix.pathSongs))
-	for _, track := range ix.pathSongs {
-		if seen[track.id] {
-			continue
-		}
-		seen[track.id] = true
-		out = append(out, track)
-	}
-	return out
-}
-
 // RefreshTracks re-fetches a playlist even when a fresh cache exists. It marks
 // the playlist stale first so entries opened during the flight wait for the
 // same request. A failed refresh keeps the cached playlist browsable and

@@ -791,6 +791,7 @@ func (o *Media) editDownloadRows(dstDir string, songs []mediaEntry, playlists []
 		}
 	}
 	o.download.start(tasks)
+	o.exitEditMode()
 	o.setStatus(fmt.Sprintf(uiText("Downloading %d songs to %s", "开始下载 %d 首到 %s"), len(tasks), dstDir))
 }
 
