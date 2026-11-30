@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 )
 
@@ -28,21 +27,7 @@ func (o *Media) coverCardText(entry mediaEntry) (string, string) {
 		}
 		return name + "/", ""
 	}
-	title, artist, album := o.app.songMetadataAsync(entry.path)
-	if title == "" {
-		title = strings.TrimSuffix(filepath.Base(entry.path), filepath.Ext(entry.path))
-	}
-	if _, fileTitle, _, ok := songNameParts(entry.name); ok && cellWidth(fileTitle) > cellWidth(title) {
-		title = fileTitle
-	}
-	sub := artist
-	if album != "" {
-		if sub != "" {
-			sub += " - "
-		}
-		sub += album
-	}
-	return title, sub
+	return o.app.coverCardSongText(entry.name, entry.path)
 }
 
 // coverCardItemWidth measures the display width one cover card entry needs.

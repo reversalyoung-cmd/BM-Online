@@ -136,14 +136,15 @@ func (a *App) firstEmbeddedCover(dir string, sortMode int) image.Image {
 	return nil
 }
 
-// coverImageFor returns the cover image of one song or directory. Songs use
+// coverImageFor returns the cover image of one song or directory. An online
+// placeholder path takes its cover from the online cover cache. Songs use
 // the embedded art, directories prefer the folder cover image when enabled and
 // otherwise fall back to the song picked by the folder cover mode. Both end at
 // the default cover.
 //
-// coverImageFor 返回一首歌或目录的封面。歌曲用内嵌封面，目录在启用时优先用
-// 文件夹封面图，否则回退到按文件夹封面模式选出的歌曲封面。
-// 两者最终回退默认封面。
+// coverImageFor 返回一首歌或目录的封面。在线占位路径的封面取自在线封面缓存。
+// 歌曲用内嵌封面，目录在启用时优先用文件夹封面图，否则回退到按文件夹封面模式
+// 选出的歌曲封面。两者最终回退默认封面。
 func (a *App) coverImageFor(songPath string, sortMode int) image.Image {
 	if info, err := os.Stat(songPath); err == nil && info.IsDir() {
 		if GlobalConfig != nil && GlobalConfig.App.FolderCoverImage {
@@ -155,6 +156,13 @@ func (a *App) coverImageFor(songPath string, sortMode int) image.Image {
 			return img
 		}
 	} else {
+		if onlineCoverFileFor != nil {
+			if cached := onlineCoverFileFor(songPath); cached != "" {
+				if img, err := loadImageFile(cached); err == nil {
+					return img
+				}
+			}
+		}
 		if img := getCoverFromAudioFile(songPath); img != nil {
 			return img
 		}
@@ -207,6 +215,7 @@ func (a *App) coverCardFor(songPath string, cellW, cellH int, uniform bool, sort
 	}
 	a.coverMu.Unlock()
 
+	gen := a.coverGen.Load()
 	pixelCover := cellH * 8 / 3
 	top := cellH * 2 / 3
 	card := coverCard{cellW: cellW, cellH: cellH}
@@ -241,7 +250,9 @@ func (a *App) coverCardFor(songPath string, cellW, cellH int, uniform bool, sort
 		card.width = (pixelCover + cellW - 1) / cellW
 	}
 	a.coverMu.Lock()
-	a.coverCards[key] = card
+	if a.coverGen.Load() == gen {
+		a.coverCards[key] = card
+	}
 	a.coverMu.Unlock()
 	return card
 }
@@ -292,6 +303,54 @@ func darkenImage(img *image.RGBA) {
 		pix[i+1] = pix[i+1] / 3 * 2
 		pix[i+2] = pix[i+2] / 3 * 2
 	}
+}
+
+// dropCoverCardCache forgets the cached cover render of one song and any
+// render in flight for it, so the next draw re-renders with the cover file
+// that just landed. It reports whether a cached render was dropped.
+//
+// dropCoverCardCache 忘掉一首歌的缓存封面与在途渲染，下一次绘制用刚落地的
+// 封面文件重新渲染。返回是否真的丢掉了缓存渲染。
+func (a *App) dropCoverCardCache(path string) bool {
+	a.coverMu.Lock()
+	defer a.coverMu.Unlock()
+	a.coverGen.Add(1)
+	dropped := false
+	for _, uniform := range []bool{true, false} {
+		key := coverCardKey{path: path, uniform: uniform}
+		if _, ok := a.coverCards[key]; ok {
+			dropped = true
+		}
+		delete(a.coverCards, key)
+		delete(a.coverPending, key)
+	}
+	return dropped
+}
+
+// coverCardSongText returns the two display lines of one song in the cover
+// card mode: the title above the artist and the album. The tag title stands
+// unless the split file name carries a wider one. Metadata is read
+// asynchronously so drawing never stalls on audio files.
+//
+// coverCardSongText 返回封面卡片模式下一首歌的两行显示文本：歌名在上，
+// 歌手与专辑在下。标签歌名让位于更宽的文件名拆分歌名。元数据异步读取，
+// 绘制不阻塞。
+func (a *App) coverCardSongText(name, path string) (string, string) {
+	title, artist, album := a.songMetadataAsync(path)
+	if title == "" {
+		title = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	}
+	if _, fileTitle, _, ok := songNameParts(name); ok && cellWidth(fileTitle) > cellWidth(title) {
+		title = fileTitle
+	}
+	sub := artist
+	if album != "" {
+		if sub != "" {
+			sub += " - "
+		}
+		sub += album
+	}
+	return title, sub
 }
 
 // prefetchCoverCards renders the covers of upcoming rows in the background so

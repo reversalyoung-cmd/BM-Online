@@ -562,16 +562,23 @@ func (a *App) warmStream(path string) {
 	a.warmer.request(path)
 }
 
-// updateCover repaints the player after a late cover arrived: the cached
-// cover result of the song is dropped and the page redraws with the new file.
-// It compares against the song the audio chain plays, which leads
+// updateCover repaints the interface after a late cover arrived: the cached
+// cover render of the song is dropped and the player page redraws with the
+// new file. It compares against the song the audio chain plays, which leads
 // App.currentSongPath right after a seamless handoff.
 //
-// updateCover 在封面晚到后重绘播放器：丢弃该歌的封面缓存结果，
-// 用新文件重画。它比对的是音频链正在播放的歌曲；无缝换源刚发生时，
+// updateCover 在封面晚到后重绘界面：丢弃该歌的缓存封面渲染，播放页用新文件
+// 重画。它比对的是音频链正在播放的歌曲；无缝换源刚发生时，
 // 该路径领先于 App.currentSongPath。
 func (a *App) updateCover(path string) {
-	if a.playingSongPath() != path || len(a.pages) == 0 {
+	dropped := a.dropCoverCardCache(path)
+	if a.playingSongPath() != path {
+		if dropped {
+			a.requestRedraw()
+		}
+		return
+	}
+	if len(a.pages) == 0 {
 		return
 	}
 	page, ok := a.pages[0].(*PlayerPage)

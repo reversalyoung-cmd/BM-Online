@@ -155,6 +155,7 @@ type App struct {
 	coverPending     map[coverCardKey]bool
 	coverMu          sync.Mutex
 	coverSem         chan struct{}
+	coverGen         atomic.Uint64
 
 	// helpOpen marks that the full-screen keyboard shortcuts help is shown.
 	//

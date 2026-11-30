@@ -80,8 +80,26 @@ func NewPlayList(app *App) *PlayList {
 // cycleNameDisplayMode 切换到下一个歌曲名显示模式，并为记忆模式保存该选择。
 // 同步选项开启时媒体库跟随同一模式。
 func (p *PlayList) cycleNameDisplayMode() {
-	p.app.applyNameDisplayMode(false, nextNameDisplayMode(p.nameDisplayMode, false))
+	p.app.applyNameDisplayMode(false, nextNameDisplayMode(p.nameDisplayMode, p.coverCards()))
 	p.nameDisplayTimer = nameDisplayTicks
+}
+
+// coverCards reports whether the PlayList draws cover cards: the cover card
+// name display mode outside terminal multiplexers. Online and offline
+// sessions share the page, so both draw cards.
+//
+// coverCards 报告播放列表是否绘制封面卡片：终端复用器之外的封面卡片显示模式。
+// 两种会话共用本页，都绘制卡片。
+func (p *PlayList) coverCards() bool {
+	return !p.app.forcedTextMode
+}
+
+// coverCardMode reports whether the active name display mode draws cover
+// cards on this page.
+//
+// coverCardMode 报告当前歌曲名显示模式是否在本页绘制封面卡片。
+func (p *PlayList) coverCardMode() bool {
+	return nameDisplayEffective(p.nameDisplayMode, p.coverCards()) == nameDisplayCoverCard
 }
 
 // trackNames returns the base names of the visible playlist.
@@ -386,6 +404,11 @@ func (p *PlayList) View() {
 	buf.WriteString("\x1b[2;1H\x1b[K")
 
 	listHeight := h - 4
+	rowsPerItem := 1
+	if p.coverCardMode() {
+		rowsPerItem = 3
+	}
+	visibleItems := listHeight / rowsPerItem
 
 	searchPrefix := uiText("Search: ", "搜索: ")
 	var footer string
@@ -395,7 +418,7 @@ func (p *PlayList) View() {
 		footer = ""
 	}
 	if p.nameDisplayTimer > 0 {
-		footer = uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(p.nameDisplayMode, false))
+		footer = uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(p.nameDisplayMode, p.coverCards()))
 	}
 	footer = truncateToWidth(footer, w)
 	footerX := max((w-cellWidth(footer))/2, 1)
@@ -433,17 +456,103 @@ func (p *PlayList) View() {
 	if p.cursor < p.offset {
 		p.offset = p.cursor
 	}
-	if p.cursor >= p.offset+listHeight {
-		p.offset = p.cursor - listHeight + 1
+	if p.cursor >= p.offset+visibleItems {
+		p.offset = p.cursor - visibleItems + 1
 	}
 
-	for i := range listHeight {
-		p.drawTrackListRow(&buf, w, i, p.offset+i)
+	if p.coverCardMode() {
+		cellW, cellH := terminalCellSize()
+		topPad := coverCardTopPad(listHeight)
+		for i := range visibleItems {
+			p.drawCoverCard(&buf, w, i, p.offset+i, cellW, cellH, topPad)
+		}
+		paths := make([]string, 0, visibleItems*2)
+		paths = append(paths, p.coverPathsInRange(p.offset-visibleItems, p.offset)...)
+		paths = append(paths, p.coverPathsInRange(p.offset+visibleItems, p.offset+visibleItems*2)...)
+		p.app.prefetchCoverCards(paths, cellW, cellH, true, 0)
+	} else {
+		for i := range listHeight {
+			p.drawTrackListRow(&buf, w, i, p.offset+i)
+		}
 	}
 
 	fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", h-1)
 
-	buf.WriteString(drawListScrollbar(w, 3, listHeight, listHeight, len(p.viewPlaylist), p.offset))
+	buf.WriteString(drawListScrollbar(w, 3, listHeight, visibleItems, len(p.viewPlaylist), p.offset))
+}
+
+// coverPathsInRange returns the song paths of the playlist rows in the range.
+//
+// coverPathsInRange 返回范围内播放列表行的歌曲路径。
+func (p *PlayList) coverPathsInRange(from, to int) []string {
+	if from < 0 {
+		from = 0
+	}
+	if from > len(p.viewPlaylist) {
+		from = len(p.viewPlaylist)
+	}
+	if to > len(p.viewPlaylist) {
+		to = len(p.viewPlaylist)
+	}
+	if to < from {
+		to = from
+	}
+	return p.viewPlaylist[from:to]
+}
+
+// drawCoverCard renders one song as a three-row card: the cover sits left,
+// two thirds of a row taller than the two text rows so consecutive covers
+// keep a small gap, with the title over the artist and album on the right.
+// The cursor highlight spans both text rows at the width of the longer one
+// plus a small pad, matching the library rows.
+//
+// drawCoverCard 把一首歌绘制为三行卡片：封面居左，比两行文本高出三分之二行，
+// 上下封面之间保留小间隙，右侧为歌名与歌手专辑两行。光标高亮覆盖两行文本，
+// 宽度取较长一行加少量填充，与媒体库行一致。
+func (p *PlayList) drawCoverCard(buf *strings.Builder, w, itemRow, trackIndex, cellW, cellH, topPad int) {
+	y := itemRow*3 + 3 + topPad
+	canvasY := y - 1
+	if trackIndex < 0 || trackIndex >= len(p.viewPlaylist) {
+		for row := range 3 {
+			fmt.Fprintf(buf, "\x1b[%d;1H\x1b[K", y+row)
+		}
+		return
+	}
+	trackPath := p.viewPlaylist[trackIndex]
+	title, sub := p.app.coverCardSongText(filepath.Base(trackPath), trackPath)
+	card := p.app.coverCardAsync(trackPath, cellW, cellH, false, true, 0)
+	textX := card.width + 2
+	textW := max(w-1-textX, 0)
+
+	style := "\x1b[32m"
+	if trackPath == p.app.currentSongPath {
+		style = "\x1b[31m"
+	}
+	if p.app.IsFileCorrupted(trackPath) {
+		style = "\x1b[33m"
+	}
+	if trackIndex == p.cursor {
+		style += "\x1b[7m"
+	}
+	prefix := "✓ "
+	if p.app.IsFileCorrupted(trackPath) {
+		prefix = "⚠ "
+	}
+	for row := range 4 {
+		fmt.Fprintf(buf, "\x1b[%d;%dH\x1b[K", canvasY+row, card.width+1)
+	}
+	line1 := truncateWithEllipsis(prefix+title, textW)
+	line2 := truncateWithEllipsis(strings.Repeat(" ", cellWidth(prefix))+sub, textW)
+	if trackIndex == p.cursor {
+		hlW := min(max(cellWidth(line1), cellWidth(line2))+cursorRowPad, textW)
+		line1 += strings.Repeat(" ", max(hlW-cellWidth(line1), 0))
+		line2 += strings.Repeat(" ", max(hlW-cellWidth(line2), 0))
+	}
+	if card.seq != "" {
+		fmt.Fprintf(buf, "\x1b[%d;1H%s", canvasY, card.seq)
+	}
+	fmt.Fprintf(buf, "\x1b[%d;%dH%s%s\x1b[0m", y, textX, style, line1)
+	fmt.Fprintf(buf, "\x1b[%d;%dH%s%s\x1b[0m", y+1, textX, style, line2)
 }
 
 // drawTrackListRow renders one playlist row into buf.
@@ -492,10 +601,15 @@ func (p *PlayList) tryFastCursorMove(oldCursor int) bool {
 		w, h = 80, 24
 	}
 	listHeight := h - 4
+	rowsPerItem := 1
+	if p.coverCardMode() {
+		rowsPerItem = 3
+	}
+	visibleItems := listHeight / rowsPerItem
 
 	newOffset := min(p.cursor, p.offset)
-	if p.cursor >= newOffset+listHeight {
-		newOffset = p.cursor - listHeight + 1
+	if p.cursor >= newOffset+visibleItems {
+		newOffset = p.cursor - visibleItems + 1
 	}
 	if newOffset != p.offset {
 		return false
@@ -504,8 +618,19 @@ func (p *PlayList) tryFastCursorMove(oldCursor int) bool {
 	p.app.beginFrame()
 	defer p.app.endFrame()
 	var buf strings.Builder
-	p.drawTrackListRow(&buf, w, oldCursor-p.offset, oldCursor)
-	p.drawTrackListRow(&buf, w, p.cursor-p.offset, p.cursor)
+	if p.coverCardMode() {
+		cellW, cellH := terminalCellSize()
+		topPad := coverCardTopPad(listHeight)
+		p.drawCoverCard(&buf, w, oldCursor-p.offset, oldCursor, cellW, cellH, topPad)
+		p.drawCoverCard(&buf, w, p.cursor-p.offset, p.cursor, cellW, cellH, topPad)
+		paths := make([]string, 0, visibleItems*2)
+		paths = append(paths, p.coverPathsInRange(p.offset-visibleItems, p.offset)...)
+		paths = append(paths, p.coverPathsInRange(p.offset+visibleItems, p.offset+visibleItems*2)...)
+		p.app.prefetchCoverCards(paths, cellW, cellH, true, 0)
+	} else {
+		p.drawTrackListRow(&buf, w, oldCursor-p.offset, oldCursor)
+		p.drawTrackListRow(&buf, w, p.cursor-p.offset, p.cursor)
+	}
 	fmt.Print(buf.String())
 	return true
 }

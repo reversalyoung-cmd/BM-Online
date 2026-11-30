@@ -32,6 +32,8 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
   - `e` selects the whole level, songs inside subdirectories included.
   - `/` searches the whole music library. Directory results come first, capped by `max_search_dirs`, and a separator line sits between the two groups. `l`, `d` and `→` enter a directory result. `esc` clears the search. The music library root never appears among the directory results.
   - `.` cycles to the cover card mode: songs become three-row cards, the cover on the left, the title on the right top and the artist with the album below. In the search results the folder cards sit above the separator and the song cards below. Cards render ahead of the scroll. Inside terminal multiplexers the mode stays out of the cycle and the rows fall back to the default display.
+
+The PlayList draws the same cover cards as the offline media library. Online songs take their covers from the online cover cache. A late cover drops the cached card and repaints.
   - The lyric panel is hidden. It comes back with its saved switch when the session returns online.
 - When the network returns, a confirmation box asks before the session goes back online. Going offline archives the playlist and the playing song, then clears the player page and the playlist. Playing local songs from the Media tab during the offline session takes the session over and drops the archive. When the network returns, a valid archive restores the playlist and plays the archived song from the start; a dropped archive continues the offline playlist. The archive lives in `offline_archive` inside `storage.json`, so it survives a restart during the offline session.
 - Back out one level and enter again and the cursor lands on the same row, like the original BM
@@ -93,7 +95,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - Multi-column directory navigation with the full path in the status bar
 - 3 sort modes: name order, modified time newest first, selected first
 - Local levels cycle the sort mode and remember it across runs. Online levels switch between their own track order and name order with the sort key and fall back to the track order on the next entry. Only the current level re-sorts
-- 6 song name display styles, set separately for Media and PlayList. The cover card mode draws cover art rows in the offline media library
+- 6 song name display styles, set separately for Media and PlayList. The cover card mode draws cover art rows in the offline media library and the PlayList
 - Fuzzy search in Chinese and English
 - Dynamic playlist
 - A playlist edit mode: a yazi style three column screen that cuts, copies, pastes and deletes playlists and songs
