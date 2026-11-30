@@ -170,10 +170,10 @@ func (m *MPRISServer) StopService() {
 	close(m.stopChan)
 
 	exited := make(chan struct{})
-	go func() {
+	goSafe("stop mpris", func() {
 		m.workers.Wait()
 		close(exited)
-	}()
+	})
 	select {
 	case <-exited:
 	case <-time.After(mprisStopWait):
@@ -225,7 +225,9 @@ func (m *MPRISServer) NotifySeek(pos int64) {
 	if m.seekTimer != nil {
 		m.seekTimer.Stop()
 	}
-	m.seekTimer = time.AfterFunc(seekCoalesceWindow, m.flushSeeked)
+	m.seekTimer = time.AfterFunc(seekCoalesceWindow, func() {
+		safeRun("mpris seek flush", m.flushSeeked)
+	})
 	m.mu.Unlock()
 }
 
@@ -893,7 +895,7 @@ func (m *MPRISServer) updateMetadata() {
 	path := m.flacPath
 	duration := m.duration
 	m.mu.Unlock()
-	go func() {
+	m.app.goSafe("mpris metadata", func() {
 		title, artist, album := getSongMetadata(path)
 		extra := readSongExtraTags(path, duration)
 		cover := m.extractAlbumArt(path)
@@ -923,7 +925,7 @@ func (m *MPRISServer) updateMetadata() {
 		m.sendPropertiesChanged("org.mpris.MediaPlayer2.Player", map[string]any{
 			"Metadata": metadata,
 		})
-	}()
+	})
 }
 
 // readSongExtraTags reads the extended Xesam metadata fields of an audio file.
@@ -1152,7 +1154,7 @@ func (m *MPRISServer) calculateDuration() error {
 	m.mu.Lock()
 	path := m.flacPath
 	m.mu.Unlock()
-	go func() {
+	m.app.goSafe("mpris duration", func() {
 		streamer, format, err := decodeAudioFile(path)
 		if err != nil {
 			return
@@ -1171,7 +1173,7 @@ func (m *MPRISServer) calculateDuration() error {
 		m.duration = duration
 		m.mu.Unlock()
 		m.updateMetadata()
-	}()
+	})
 	return nil
 }
 
@@ -1205,32 +1207,39 @@ func (m *MPRISServer) UpdateSong(path string) {
 // 供少数直接读取缓存的调用方使用。
 func (m *MPRISServer) StartUpdateLoop() {
 	m.workers.Go(func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
+		safeRun("mpris update loop", m.updateLoop)
+	})
+}
 
-		for {
-			select {
-			case <-m.stopChan:
+// updateLoop keeps the cached position fresh until the service stops.
+//
+// updateLoop 在服务停止前保持缓存位置新鲜。
+func (m *MPRISServer) updateLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-m.stopChan:
+			return
+		case <-ticker.C:
+			m.mu.Lock()
+			stopped := m.stopped
+			m.mu.Unlock()
+			if stopped {
 				return
-			case <-ticker.C:
-				m.mu.Lock()
-				stopped := m.stopped
-				m.mu.Unlock()
-				if stopped {
-					return
-				}
-				pos := m.getCurrentPosition()
-				rate, paused := 1.0, true
-				if m.player != nil {
-					speaker.Lock()
-					rate = m.player.resampler.Ratio()
-					paused = m.player.ctrl.Paused
-					speaker.Unlock()
-				}
-				if m.detectPositionJump(pos, rate, paused) {
-					m.NotifySeek(pos)
-				}
+			}
+			pos := m.getCurrentPosition()
+			rate, paused := 1.0, true
+			if m.player != nil {
+				speaker.Lock()
+				rate = m.player.resampler.Ratio()
+				paused = m.player.ctrl.Paused
+				speaker.Unlock()
+			}
+			if m.detectPositionJump(pos, rate, paused) {
+				m.NotifySeek(pos)
 			}
 		}
-	})
+	}
 }

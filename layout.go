@@ -655,7 +655,7 @@ func (p *PlayerPage) startCoverPrepare() {
 	p.coverPrepPath = path
 	p.coverPrepRunning = true
 	app := p.app
-	go func() {
+	app.goSafe("prepare cover", func() {
 		result := prepareCover(path)
 		app.enqueueAction(func() {
 			p.coverPrepRunning = false
@@ -673,7 +673,7 @@ func (p *PlayerPage) startCoverPrepare() {
 				app.refreshCurrentView()
 			}
 		})
-	}()
+	})
 }
 
 // fallbackCoverData returns the picture and the color shown until the

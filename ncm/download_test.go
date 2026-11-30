@@ -2,6 +2,7 @@ package ncm
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -82,7 +83,7 @@ func TestFetchToFileWritesEveryPart(t *testing.T) {
 	defer server.Close()
 
 	path := filepath.Join(t.TempDir(), "out.bin")
-	if err := FetchToFile(server.URL, path, int64(len(payload))); err != nil {
+	if err := FetchToFile(context.Background(), server.URL, path, int64(len(payload))); err != nil {
 		t.Fatalf("download: %v", err)
 	}
 	got, err := os.ReadFile(path)

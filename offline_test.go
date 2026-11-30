@@ -168,7 +168,7 @@ func TestOfflinePlaySongIgnoresOnlinePath(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	useMediaSearchKeys(t)
 
-	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient(), offlineMode: true, actionQueue: make(chan func(), 1)}
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient(), offlineMode: true, actions: newActionPump()}
 	online := app.onlineIndex.Register(idxTrack{id: 11, artists: "A", title: "T"})
 	app.PlaySongWithSwitchAndRender(online.path, false, false)
 	if len(app.onlinePending) != 0 {
@@ -198,4 +198,31 @@ func TestOfflineStartupRefreshSkipped(t *testing.T) {
 	app.refreshDailyFeeds()
 	app.cacheDailyCovers()
 	app.prefetchPlaylistCovers()
+}
+
+// TestHasPhysicalLinkIgnoresVirtual checks that a virtual interface never
+// hides a switched-off physical link: the answer comes from the operstate of
+// the interfaces that sit on a real device.
+//
+// TestHasPhysicalLinkIgnoresVirtual 检查虚拟接口藏不住关闭的物理链路：
+// 答案来自挂在真实设备上的接口的 operstate。
+func TestHasPhysicalLinkIgnoresVirtual(t *testing.T) {
+	dir := t.TempDir()
+	old := sysClassNet
+	sysClassNet = dir
+	t.Cleanup(func() { sysClassNet = old })
+
+	os.MkdirAll(filepath.Join(dir, "eth0", "device"), 0755)
+	os.WriteFile(filepath.Join(dir, "eth0", "operstate"), []byte("down\n"), 0644)
+	os.MkdirAll(filepath.Join(dir, "tun0"), 0755)
+	os.WriteFile(filepath.Join(dir, "tun0", "operstate"), []byte("up\n"), 0644)
+
+	if hasPhysicalLink() {
+		t.Fatal("a virtual interface kept the link alive while the physical one is down")
+	}
+
+	os.WriteFile(filepath.Join(dir, "eth0", "operstate"), []byte("up\n"), 0644)
+	if !hasPhysicalLink() {
+		t.Fatal("a physical interface up does not report a link")
+	}
 }

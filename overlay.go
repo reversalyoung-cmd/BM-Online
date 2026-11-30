@@ -49,6 +49,7 @@ var helpDescriptions = map[string][2]string{
 	"Player.ToggleNotifications": {"Toggle notifications", "切换通知"},
 	"Player.ToggleLyrics":        {"Toggle lyrics", "切换歌词"},
 	"Player.ToggleTranslation":   {"Toggle lyric translation", "切换歌词翻译"},
+	"Player.LocateSong":          {"Locate in Media", "定位到媒体库"},
 
 	"PlayList.NavUp":           {"Navigate up", "向上导航"},
 	"PlayList.NavDown":         {"Navigate down", "向下导航"},

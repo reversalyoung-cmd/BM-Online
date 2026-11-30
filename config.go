@@ -175,6 +175,7 @@ type PlayerKeymap struct {
 	ToggleNotifications Key `toml:"ToggleNotifications"`
 	ToggleLyrics        Key `toml:"ToggleLyrics"`
 	ToggleTranslation   Key `toml:"ToggleTranslation"`
+	LocateSong          Key `toml:"LocateSong"`
 }
 
 // MediaKeymap holds the keybindings of the Media page: the media library
@@ -930,6 +931,7 @@ func updateConfigFile(configPath string) error {
 		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
 		{"[keymap.player]", "ToggleLyrics", "    ToggleLyrics = [\"y\"]", "    # Toggle the lyric panel on the player page.\n    #\n    # 切换播放页的歌词面板。"},
 		{"[keymap.player]", "ToggleTranslation", "    ToggleTranslation = [\"t\"]", "    # Toggle the translation under each lyric line. Only works while the\n    # lyric panel is open.\n    #\n    # 切换歌词下方的翻译。仅在歌词面板打开时有效。"},
+		{"[keymap.player]", "LocateSong", "    LocateSong = [\"alt+h\"]", "    # Jump to the Media page on one temporary root row for the playing song\n    # and open the playlist edit mode. The row lands in the clipboard and the\n    # cursor parks on My Liked Music, so one paste key saves it and leaves\n    # the edit mode.\n    #\n    # 跳到媒体库，把正在播放的歌落到根层临时行上，打开歌单编辑模式。\n    # 该行进剪贴板，光标停在「我喜欢的音乐」上，按一次粘贴键即可收藏并退出编辑模式。"},
 		{"[icons.default]", "play", "play = \"▶\"", "# Play icon - shown when paused.\n#\n# 播放图标 - 暂停时显示。"},
 		{"[icons.default]", "pause", "pause = \"⏸\"", "# Pause icon - shown when playing.\n#\n# 暂停图标 - 播放时显示。"},
 		{"[icons.default]", "progress_filled", "progress_filled = \"█\"", "# Progress bar filled character.\n#\n# 进度条已播放部分字符。"},

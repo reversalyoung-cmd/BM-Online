@@ -5,18 +5,24 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
 
 // Engine provides tokenized search with BM25 scoring and BK-tree fuzzy correction.
+// One engine serves the filter worker and the UI thread at the same time, so
+// the build state and the token cache are guarded.
 //
 // Engine 提供基于分词的搜索，使用 BM25 评分和 BK-tree 模糊纠错。
+// 一个引擎同时服务过滤工作线程与 UI 线程，因此构建状态与分词缓存都加锁。
 type Engine struct {
+	mu         sync.RWMutex
 	bkTree     *bkNode
 	termDF     map[string]int
 	totalDocs  int
 	avgDocLen  float64
+	cacheMu    sync.Mutex
 	tokenCache map[string][]string
 }
 
@@ -33,6 +39,10 @@ func New() *Engine {
 // BuildFromPaths 分析文件路径以构建 BK-tree 和 IDF 统计信息。
 // 索引基于文件名构建，使模糊纠错能匹配文件/目录名。
 func (e *Engine) BuildFromPaths(paths []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
 	e.termDF = make(map[string]int)
 	e.tokenCache = make(map[string][]string, len(paths))
 	e.totalDocs = len(paths)
@@ -88,6 +98,8 @@ type PreparedQuery struct {
 //
 // DocCount 返回索引建立时的文档数，调用方据此判断索引相对行数是否过期。
 func (e *Engine) DocCount() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.totalDocs
 }
 
@@ -98,6 +110,8 @@ func (e *Engine) DocCount() int {
 func (e *Engine) Prepare(query string) *PreparedQuery {
 	tokens := tokenize(query)
 	q := &PreparedQuery{tokens: tokens, runeLen: utf8.RuneCountInString(query)}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	if e.bkTree == nil || len(tokens) == 0 {
 		return q
 	}
@@ -119,6 +133,8 @@ func (e *Engine) Prepare(query string) *PreparedQuery {
 //
 // cachedTokens 返回目标的分词结果，首次使用时计算并缓存。
 func (e *Engine) cachedTokens(target string) []string {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
 	if tokens, ok := e.tokenCache[target]; ok {
 		return tokens
 	}
@@ -139,6 +155,8 @@ func (e *Engine) ScorePrepared(q *PreparedQuery, target string) float64 {
 	if len(q.tokens) == 0 {
 		return 1.0
 	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	targetTokens := e.cachedTokens(target)
 	docLen := len(targetTokens)
 

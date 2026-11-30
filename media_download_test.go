@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -18,7 +19,7 @@ func TestDownloadQueueRunsSequentially(t *testing.T) {
 	d := newMediaDownloader(app, app.ncmClient)
 	var mu sync.Mutex
 	var folders []string
-	d.fetch = func(task downloadTask) (string, bool, error) {
+	d.fetch = func(_ context.Context, task downloadTask) (string, bool, error) {
 		mu.Lock()
 		folders = append(folders, task.folder)
 		mu.Unlock()
@@ -52,7 +53,7 @@ func TestEditDownloadRowsFolders(t *testing.T) {
 	d.onItem = nil
 	var mu sync.Mutex
 	var folders []string
-	d.fetch = func(task downloadTask) (string, bool, error) {
+	d.fetch = func(_ context.Context, task downloadTask) (string, bool, error) {
 		mu.Lock()
 		folders = append(folders, task.folder)
 		mu.Unlock()

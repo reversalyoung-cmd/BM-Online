@@ -245,7 +245,7 @@ func newCoverScheduler(a *App) *coverScheduler {
 	}
 	s.cond = sync.NewCond(&s.mu)
 	for range 2 {
-		go s.loop()
+		goSafe("cover worker", s.loop)
 	}
 	return s
 }

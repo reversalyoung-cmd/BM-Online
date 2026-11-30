@@ -1,9 +1,11 @@
 package ncm
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,18 +37,18 @@ func BuildOutputName(format string, song SongItem) string {
 // second result reports whether the cover stayed missing.
 //
 // DownloadTrack 下载一首歌并嵌入元数据与封面。第二个结果报告封面是否缺失。
-func DownloadTrack(client *Client, song SongItem, level, folder, nameFormat string) (string, bool, error) {
-	return DownloadTrackNamed(client, song, level, folder, nameFormat, "")
+func DownloadTrack(ctx context.Context, client *Client, song SongItem, level, folder, nameFormat string) (string, bool, error) {
+	return DownloadTrackNamed(ctx, client, song, level, folder, nameFormat, "")
 }
 
 // DownloadTrackNamed works like DownloadTrack but appends nameSuffix to the
 // file base name, for example ".low" for the prebuffer copy
-func DownloadTrackNamed(client *Client, song SongItem, level, folder, nameFormat, nameSuffix string) (string, bool, error) {
+func DownloadTrackNamed(ctx context.Context, client *Client, song SongItem, level, folder, nameFormat, nameSuffix string) (string, bool, error) {
 	baseName := BuildOutputName(nameFormat, song)
 	if baseName == "" {
 		baseName = SanitizeFileName(song.Name)
 	}
-	full, coverMissing, err := DownloadTrackBase(client, song, level, filepath.Join(folder, baseName+nameSuffix))
+	full, coverMissing, err := DownloadTrackBase(ctx, client, song, level, filepath.Join(folder, baseName+nameSuffix))
 	if err != nil {
 		return "", coverMissing, err
 	}
@@ -62,7 +64,7 @@ func DownloadTrackNamed(client *Client, song SongItem, level, folder, nameFormat
 // DownloadTrackBase 把歌曲下载到 base 加服务端返回的扩展名。由调用方决定 base，
 // 因而同名的两首歌也能得到两个文件。第二个结果报告封面是否缺失：封面来自
 // 本地缓存、歌曲地址、最后歌曲详情；抓到的封面回写本地缓存。
-func DownloadTrackBase(client *Client, song SongItem, level, base string) (string, bool, error) {
+func DownloadTrackBase(ctx context.Context, client *Client, song SongItem, level, base string) (string, bool, error) {
 	if err := os.MkdirAll(filepath.Dir(base), 0755); err != nil {
 		return "", true, err
 	}
@@ -72,7 +74,7 @@ func DownloadTrackBase(client *Client, song SongItem, level, base string) (strin
 	}
 	finalPath := base + "." + info.Type
 	partPath := finalPath + ".part"
-	if err := FetchToFile(info.URL, partPath, info.Size); err != nil {
+	if err := FetchToFile(ctx, info.URL, partPath, info.Size); err != nil {
 		os.Remove(partPath)
 		return "", true, err
 	}
@@ -147,24 +149,64 @@ const downloadParallelParts = 4
 //
 // YieldToPlayback 在正在播的歌报告缓冲不足时让调用方等待。程序安装它，
 // 大下载不饿听者。
-var YieldToPlayback func()
+var YieldToPlayback func(ctx context.Context) error
+
+// yieldToPlayback pauses while the playing song reports a thin buffer and
+// reports the cancellation that arrived meanwhile.
+//
+// yieldToPlayback 在正在播的歌缓冲不足时等待，并上报期间到达的取消。
+func yieldToPlayback(ctx context.Context) error {
+	if YieldToPlayback == nil {
+		return ctx.Err()
+	}
+	return YieldToPlayback(ctx)
+}
+
+// downloadHTTPClient fetches song bodies. The dial and the response headers are
+// bounded, so a host that never answers cannot hold a download slot forever;
+// no overall timeout is set because a long song on a slow link still has to
+// finish.
+//
+// downloadHTTPClient 抓取歌曲数据。拨号与响应头都有上限，
+// 不应答的主机无法永久占住下载位；不设整体超时，因为慢链路下长歌曲仍要跑完。
+var downloadHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: downloadDialTimeout}).DialContext,
+		ResponseHeaderTimeout: downloadHeaderLimit,
+	},
+}
+
+// downloadDialTimeout bounds the dial of one download connection.
+//
+// downloadDialTimeout 限制一次下载连接的拨号时长。
+const downloadDialTimeout = 10 * time.Second
+
+// downloadHeaderLimit bounds how long a download waits for the response
+// headers of one range request.
+//
+// downloadHeaderLimit 限制一次范围请求等待响应头的时长。
+const downloadHeaderLimit = 30 * time.Second
 
 // FetchToFile downloads a URL into the given file path with several ranged
 // requests in flight at once and yielding to the playing song, so a large file
-// lands quickly and never stalls the listener. Without a size it falls back to
-// one request.
+// lands quickly and never stalls the listener. The first failing part cancels
+// the rest. Without a size it falls back to one request.
 //
 // FetchToFile 把一个地址下载进给定文件，多条范围请求并行并给正在播的歌让路，
-// 大文件落得快且不卡听者。没有大小时退为单请求。
-func FetchToFile(rawURL, path string, size int64) error {
+// 大文件落得快且不卡听者。一个分片失败就取消其余分片。
+// 没有大小时退为单请求。
+func FetchToFile(ctx context.Context, rawURL, path string, size int64) error {
 	if size <= 0 {
-		return fetchWholeFile(rawURL, path)
+		return fetchWholeFile(ctx, rawURL, path)
 	}
 	out, err := os.Create(path)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	seg := (size + downloadParallelParts - 1) / downloadParallelParts
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -178,10 +220,21 @@ func FetchToFile(rawURL, path string, size int64) error {
 		wg.Add(1)
 		go func(from, to int64) {
 			defer wg.Done()
-			if err := fetchRangeToFile(rawURL, out, from, to); err != nil {
+			defer func() {
+				if r := recover(); r != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("download part panicked: %v", r)
+						cancel()
+					}
+					mu.Unlock()
+				}
+			}()
+			if err := fetchRangeToFile(ctx, rawURL, out, from, to); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
+					cancel()
 				}
 				mu.Unlock()
 			}
@@ -195,13 +248,13 @@ func FetchToFile(rawURL, path string, size int64) error {
 // fallback for answers that report no size.
 //
 // fetchWholeFile 用一条请求把地址下载进文件，供不报大小的应答使用。
-func fetchWholeFile(rawURL, path string) error {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+func fetchWholeFile(ctx context.Context, rawURL, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	NetEaseHeaders(req)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -223,14 +276,14 @@ func fetchWholeFile(rawURL, path string) error {
 //
 // fetchRangeToFile 把远程文件的一段按自己的偏移写进打开的文件，
 // 正在播的歌要带宽时让路。
-func fetchRangeToFile(rawURL string, out *os.File, from, to int64) error {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+func fetchRangeToFile(ctx context.Context, rawURL string, out *os.File, from, to int64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	NetEaseHeaders(req)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", from, to-1))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -241,8 +294,8 @@ func fetchRangeToFile(rawURL string, out *os.File, from, to int64) error {
 	buf := make([]byte, 64*1024)
 	at := from
 	for {
-		if YieldToPlayback != nil {
-			YieldToPlayback()
+		if err := yieldToPlayback(ctx); err != nil {
+			return err
 		}
 		n, err := resp.Body.Read(buf)
 		if n > 0 {

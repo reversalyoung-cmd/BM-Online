@@ -140,6 +140,9 @@ func (o *Media) exitEditMode() {
 	o.editSel = nil
 	o.editClip = editClipboard{}
 	o.cancelCreate()
+	o.clearTempLocate()
+	o.searchMode = searchNone
+	o.searchQuery = ""
 	o.setStatus("")
 }
 
@@ -303,7 +306,7 @@ func (o *Media) createFinish(name string) {
 		o.setStatus(fmt.Sprintf(uiText("Created folder %s", "已新建文件夹 %s"), name))
 		return
 	}
-	go func() {
+	o.app.goSafe("create playlist", func() {
 		id, err := o.client.PlaylistCreate(name, true)
 		o.app.enqueueAction(func() {
 			if err != nil {
@@ -315,7 +318,7 @@ func (o *Media) createFinish(name string) {
 			o.setStatus(fmt.Sprintf(uiText("Created playlist %s", "已新建歌单 %s"), name))
 			o.redraw()
 		})
-	}()
+	})
 }
 
 // editBack steps one level outward inside the playlist edit mode. At the
@@ -490,6 +493,24 @@ func (o *Media) editPaste() {
 			localRows++
 		}
 	}
+	target, targetReadonly := level.playlistID, level.readonly
+	if target == 0 {
+		if entry, ok := entryAtCursor(level); ok && entry.kind == mediaEntryPlaylist {
+			target, targetReadonly = entry.trackID, entry.readonly
+		}
+	}
+	if target != 0 {
+		if isDailyRadarID(target) {
+			o.setStatus(uiText("Not available for Daily Recommendations and Personal Radar", "每日推荐与私人雷达不支持该操作"))
+			return
+		}
+		if targetReadonly {
+			o.setStatus(editReadonlyText())
+			return
+		}
+		o.pasteSongsInto(target, clip, songs, folders, playlists, localRows)
+		return
+	}
 	if level.accountList {
 		if playlists > 0 {
 			o.setStatus(uiText("A playlist can only paste into Local Music", "歌单只能粘贴进「本地音乐」"))
@@ -512,22 +533,27 @@ func (o *Media) editPaste() {
 		}
 		return
 	}
-	if level.playlistID == 0 {
-		if len(folders) > 0 {
-			o.setStatus(uiText("An album or an artist pastes into a playlist, the playlist list or Local Music", "专辑或歌手只能粘贴进歌单、歌单列表或「本地音乐」"))
-			return
-		}
-		if playlists > 0 {
-			o.setStatus(uiText("A playlist can only paste into Local Music", "歌单只能粘贴进「本地音乐」"))
-			return
-		}
-		if localRows > 0 {
-			o.setStatus(uiText("Local rows only paste into Local Music", "本地行只能粘贴进「本地音乐」"))
-			return
-		}
-		o.setStatus(uiText("Paste only works inside a playlist", "只能粘贴到歌单内"))
+	if len(folders) > 0 {
+		o.setStatus(uiText("An album or an artist pastes into a playlist, the playlist list or Local Music", "专辑或歌手只能粘贴进歌单、歌单列表或「本地音乐」"))
 		return
 	}
+	if playlists > 0 {
+		o.setStatus(uiText("A playlist can only paste into Local Music", "歌单只能粘贴进「本地音乐」"))
+		return
+	}
+	if localRows > 0 {
+		o.setStatus(uiText("Local rows only paste into Local Music", "本地行只能粘贴进「本地音乐」"))
+		return
+	}
+	o.setStatus(uiText("Paste only works inside a playlist", "只能粘贴到歌单内"))
+}
+
+// pasteSongsInto writes songs and the songs of one album or artist into a
+// playlist. A clipboard without songs reports what does not fit there.
+//
+// pasteSongsInto 把歌曲与专辑或歌手的歌曲写进歌单。剪贴板里没有歌曲时
+// 报告什么放不进去。
+func (o *Media) pasteSongsInto(target int64, clip editClipboard, songs, folders []mediaEntry, playlists, localRows int) {
 	if len(songs) == 0 && len(folders) == 0 {
 		if localRows > 0 {
 			o.setStatus(uiText("Local rows cannot paste into a playlist", "本地行不能粘贴进歌单"))
@@ -541,7 +567,7 @@ func (o *Media) editPaste() {
 		return
 	}
 	if len(folders) == 0 {
-		o.editPasteSongs(level.playlistID, clip, songs)
+		o.editPasteSongs(target, clip, songs)
 		return
 	}
 	pending := len(folders)
@@ -550,7 +576,7 @@ func (o *Media) editPaste() {
 			songs = append(songs, rows...)
 			pending--
 			if pending == 0 {
-				o.editPasteSongs(level.playlistID, clip, songs)
+				o.editPasteSongs(target, clip, songs)
 			}
 		}
 		switch entry.kind {
@@ -580,7 +606,7 @@ func (o *Media) editPasteSongs(target int64, clip editClipboard, songs []mediaEn
 	}
 	moving := clip.cut && clip.sourceID != 0
 	o.setStatus(uiText("Pasting…", "粘贴中…"))
-	go func() {
+	o.app.goSafe("paste songs", func() {
 		addErr := o.client.PlaylistTracksAdd(target, ids)
 		var removeErr error
 		if addErr == nil && moving {
@@ -598,20 +624,21 @@ func (o *Media) editPasteSongs(target int64, clip editClipboard, songs []mediaEn
 				o.editClip = editClipboard{}
 				o.editDropMarks(clip.levelKey, songs)
 			}
-			if !moving {
-				o.setStatus(fmt.Sprintf(uiText("Pasted %d songs", "已粘贴 %d 首"), len(songs)))
-				return
+			feedback := fmt.Sprintf(uiText("Pasted %d songs", "已粘贴 %d 首"), len(songs))
+			if moving {
+				if removeErr == nil {
+					o.editDropSongRows(clip.sourceID, ids)
+					o.editRefreshPlaylist(clip.sourceID)
+					feedback = fmt.Sprintf(uiText("Moved %d songs", "已移动 %d 首"), len(songs))
+				} else {
+					o.app.sendErrorNotification(uiText("Pasted, but the source playlist kept the songs: ", "已粘贴，但源歌单未移除：") + removeErr.Error())
+					feedback = fmt.Sprintf(uiText("Pasted %d songs, the source removal failed", "已粘贴 %d 首，源歌单移除失败"), len(songs))
+				}
 			}
-			if removeErr == nil {
-				o.editDropSongRows(clip.sourceID, ids)
-				o.editRefreshPlaylist(clip.sourceID)
-				o.setStatus(fmt.Sprintf(uiText("Moved %d songs", "已移动 %d 首"), len(songs)))
-				return
-			}
-			o.app.sendErrorNotification(uiText("Pasted, but the source playlist kept the songs: ", "已粘贴，但源歌单未移除：") + removeErr.Error())
-			o.setStatus(fmt.Sprintf(uiText("Pasted %d songs, the source removal failed", "已粘贴 %d 首，源歌单移除失败"), len(songs)))
+			o.exitEditMode()
+			o.setStatus(feedback)
 		})
-	}()
+	})
 }
 
 // editPasteNewPlaylist pastes one album or artist row on the account
@@ -637,8 +664,9 @@ func (o *Media) editPasteNewPlaylist(entry mediaEntry) {
 				o.setStatus(uiText("Failed to add: ", "加入失败：") + err.Error())
 				return
 			}
-			o.setStatus(fmt.Sprintf(uiText("Created playlist %s with %d songs", "已新建歌单 %s，加入 %d 首"), entry.name, len(ids)))
-			o.redraw()
+			feedback := fmt.Sprintf(uiText("Created playlist %s with %d songs", "已新建歌单 %s，加入 %d 首"), entry.name, len(ids))
+			o.exitEditMode()
+			o.setStatus(feedback)
 		})
 	}
 	switch entry.kind {
@@ -778,7 +806,7 @@ func (o *Media) editPasteLocalRows(rows []mediaEntry) {
 	dstDir := level.dirPath
 	moving := clip.cut
 	o.setStatus(uiText("Pasting…", "粘贴中…"))
-	go func() {
+	o.app.goSafe("paste local rows", func() {
 		doneRows := make([]mediaEntry, 0, len(rows))
 		var firstErr error
 		for _, row := range rows {
@@ -823,7 +851,7 @@ func (o *Media) editPasteLocalRows(rows []mediaEntry) {
 			}
 			o.redraw()
 		})
-	}()
+	})
 }
 
 // editDelete removes song rows from their playlist, deletes playlist rows and
@@ -903,7 +931,7 @@ func (o *Media) editDeleteRun(sourceID int64, levelKey string, songRows, playlis
 		songIDs = append(songIDs, entry.trackID)
 	}
 	o.setStatus(uiText("Deleting…", "删除中…"))
-	go func() {
+	o.app.goSafe("delete rows", func() {
 		var songErr error
 		if len(songIDs) > 0 {
 			songErr = o.client.PlaylistTracksRemove(sourceID, songIDs)
@@ -967,7 +995,7 @@ func (o *Media) editDeleteRun(sourceID int64, levelKey string, songRows, playlis
 			}
 			o.redraw()
 		})
-	}()
+	})
 }
 
 // editDropMarks removes the marks of the given rows inside one level.

@@ -404,6 +404,15 @@ radar_playlist_id = 3136952023
     # 切换歌词下方的翻译。仅在歌词面板打开时有效。
     ToggleTranslation = ["t"]
 
+    # Jump to the Media page on one temporary root row for the playing song
+    # and open the playlist edit mode. The row lands in the clipboard and the
+    # cursor parks on My Liked Music, so one paste key saves it and leaves
+    # the edit mode.
+    #
+    # 跳到媒体库，把正在播放的歌落到根层临时行上，打开歌单编辑模式。
+    # 该行进剪贴板，光标停在「我喜欢的音乐」上，按一次粘贴键即可收藏并退出编辑模式。
+    LocateSong = ["alt+h"]
+
   # Media page keybindings - the media library tree that merges the online
   # catalog and the local music browsing.
   #

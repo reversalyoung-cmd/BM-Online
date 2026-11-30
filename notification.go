@@ -49,12 +49,12 @@ const notifyCoverPoll = 50 * time.Millisecond
 // 通知因此带真封面而不是默认封面。
 func (a *App) notifySongChange(songPath string) {
 	seq := a.notifySeq.Add(1)
-	go func() {
+	a.goSafe("song notification", func() {
 		title, artist, _ := getSongMetadata(songPath)
 		a.waitForOnlineCover(songPath, notifyCoverWait)
 		coverPath := saveCoverArt(songPath)
 		a.sendNotification(seq, artist, title, coverPath)
-	}()
+	})
 }
 
 // waitForOnlineCover blocks until the cover of an online song lands in the
@@ -109,7 +109,9 @@ func (a *App) sendNotification(seq uint64, artist, title, coverPath string) {
 	a.notifyPendingID = seq
 	a.notifyPending = [3]string{artist, title, coverPath}
 	if a.notifyTimer == nil {
-		a.notifyTimer = time.AfterFunc(notifyDebounce, a.flushNotification)
+		a.notifyTimer = time.AfterFunc(notifyDebounce, func() {
+			a.safeRun("notification flush", a.flushNotification)
+		})
 	} else {
 		a.notifyTimer.Reset(notifyDebounce)
 	}
@@ -129,7 +131,7 @@ func (a *App) flushNotification() {
 	if pending[0] == "" && pending[1] == "" {
 		return
 	}
-	go func() {
+	goSafe("send notification", func() {
 		safeArtist := sanitizeString(pending[0])
 		safeTitle := sanitizeString(pending[1])
 
@@ -154,7 +156,7 @@ func (a *App) flushNotification() {
 		)
 
 		cmd.Run()
-	}()
+	})
 }
 
 // sendErrorNotification queues a failure for the desktop notification.
@@ -172,7 +174,9 @@ func (a *App) sendErrorNotification(message string) {
 	a.errNotifyPending = message
 	a.errNotifyCount++
 	if a.errNotifyTimer == nil {
-		a.errNotifyTimer = time.AfterFunc(notifyDebounce, a.flushErrorNotification)
+		a.errNotifyTimer = time.AfterFunc(notifyDebounce, func() {
+			a.safeRun("error notification flush", a.flushErrorNotification)
+		})
 	} else {
 		a.errNotifyTimer.Reset(notifyDebounce)
 	}
@@ -199,7 +203,7 @@ func (a *App) flushErrorNotification() {
 	if count > 1 {
 		text = fmt.Sprintf(uiText("%d errors, last: %s", "%d 个错误，最后一条：%s"), count, message)
 	}
-	go func() {
+	goSafe("send error notification", func() {
 		cmd := exec.Command(
 			"notify-send",
 			"-a", "BM-online",
@@ -208,7 +212,7 @@ func (a *App) flushErrorNotification() {
 			sanitizeString(text),
 		)
 		cmd.Run()
-	}()
+	})
 }
 
 // networkWaitDebounce is the quiet window a repeated network wait collapses
@@ -256,7 +260,7 @@ func notifyNetworkWait() {
 	if !networkWaitDue(time.Now().UnixNano()) {
 		return
 	}
-	go func() {
+	goSafe("network notice", func() {
 		cmd := exec.Command(
 			"notify-send",
 			"-a", "BM-online",
@@ -264,7 +268,7 @@ func notifyNetworkWait() {
 			sanitizeString(uiText("Waiting for the network. Playback resumes automatically.", "正在等待网络，播放会自动继续。")),
 		)
 		cmd.Run()
-	}()
+	})
 }
 
 func sanitizeString(s string) string {

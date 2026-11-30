@@ -1,6 +1,7 @@
 package ncm
 
 import (
+	"context"
 	"os"
 	"testing"
 )
@@ -20,7 +21,7 @@ func TestLiveDownload(t *testing.T) {
 		t.Fatalf("search song: %v", err)
 	}
 	dir := t.TempDir()
-	path, _, err := DownloadTrack(c, songs[0], BestLevel(c, songs[0].ID), dir, "artist - title")
+	path, _, err := DownloadTrack(context.Background(), c, songs[0], BestLevel(c, songs[0].ID), dir, "artist - title")
 	if err != nil {
 		t.Fatalf("download: %v", err)
 	}

@@ -44,6 +44,7 @@ var localeDe = map[string]string{
 	"Loading...":                 "Wird geladen...",
 	"Loading: ":                  "Wird geladen: ",
 	"Local Music":                "Lokale Musik",
+	"Locate in Media":            "Im Medienarchiv finden",
 	"Log Out (%s)":               "Abmelden (%s)",
 	"Logged in":                  "Angemeldet",
 	"Logged out":                 "Abgemeldet",

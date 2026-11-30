@@ -710,3 +710,88 @@ func TestCreateInputEscCancels(t *testing.T) {
 		t.Fatalf("esc created %d rows, want none", len(entries))
 	}
 }
+
+// TestEditSearchEscStepsBack checks that one escape leaves the filter input
+// and the next one leaves the edit mode, so the search never survives the
+// mode it was opened in.
+//
+// TestEditSearchEscStepsBack 检查第一次退出过滤输入框，第二次退出编辑模式，
+// 搜索因此绝不活过它所在的模式。
+func TestEditSearchEscStepsBack(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.index.Register(idxTrack{id: 9, title: "lost", artists: "cc", path: "lost.mp3"})
+	media.locateSong("lost.mp3")
+	media.startEditModeSearch()
+
+	if media.searchMode == searchNone {
+		t.Fatal("the edit mode search did not open")
+	}
+	if !media.escapeBack() {
+		t.Fatal("the first escape reported nothing to back out")
+	}
+	if media.searchMode != searchNone {
+		t.Fatalf("the first escape left searchMode %d, want none", media.searchMode)
+	}
+	if !media.editMode {
+		t.Fatal("the first escape left the edit mode")
+	}
+	if !media.escapeBack() {
+		t.Fatal("the second escape reported nothing to back out")
+	}
+	if media.editMode {
+		t.Fatal("the second escape kept the edit mode")
+	}
+}
+
+// TestExitEditModeClearsSearch checks that leaving the edit mode also drops
+// the filter input state, so the next visit starts clean.
+//
+// TestExitEditModeClearsSearch 检查退出编辑模式时一并丢掉过滤输入状态，
+// 下次进入从干净状态开始。
+func TestExitEditModeClearsSearch(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.index.Register(idxTrack{id: 9, title: "lost", artists: "cc", path: "lost.mp3"})
+	media.locateSong("lost.mp3")
+	media.startEditModeSearch()
+	media.searchQuery = "abc"
+
+	media.exitEditMode()
+
+	if media.searchMode != searchNone {
+		t.Fatalf("searchMode %d after the exit, want none", media.searchMode)
+	}
+	if media.searchQuery != "" {
+		t.Fatalf("searchQuery %q after the exit, want empty", media.searchQuery)
+	}
+}
+
+// TestPasteIntoCursorPlaylist checks that a paste on the root lands on the
+// playlist under the cursor, so one paste key saves a located song without
+// entering the playlist first.
+//
+// TestPasteIntoCursorPlaylist 检查根层上的粘贴落在光标下的歌单上，
+// 按一次粘贴键即可收藏定位到的歌，不必先进入歌单。
+func TestPasteIntoCursorPlaylist(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.index.mu.Lock()
+	media.index.playlists = []idxPlaylist{{id: 100, name: "我喜欢的音乐", owned: true}}
+	media.index.byID = map[int64]int{100: 0}
+	media.index.mu.Unlock()
+	media.index.Register(idxTrack{id: 9, title: "lost", artists: "cc", path: "lost.mp3"})
+
+	media.locateSong("lost.mp3")
+	media.editClip = editClipboard{entries: []mediaEntry{{name: "x", kind: mediaEntryLocalFile, path: "/tmp/x.mp3"}}}
+
+	media.editPaste()
+
+	want := uiText("Local rows cannot paste into a playlist", "本地行不能粘贴进歌单")
+	if media.status != want {
+		t.Fatalf("status = %q, want %q", media.status, want)
+	}
+}

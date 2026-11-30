@@ -44,6 +44,7 @@ var localeRu = map[string]string{
 	"Loading...":                 "Загрузка...",
 	"Loading: ":                  "Загрузка: ",
 	"Local Music":                "Локальная музыка",
+	"Locate in Media":            "Найти в медиатеке",
 	"Log Out (%s)":               "Выйти (%s)",
 	"Logged in":                  "Вход выполнен",
 	"Logged out":                 "Выход выполнен",

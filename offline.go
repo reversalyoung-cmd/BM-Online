@@ -3,6 +3,9 @@ package main
 import (
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -36,12 +39,19 @@ const offlineProbeTimeout = 3 * time.Second
 const offlineReprobeInterval = 60 * time.Second
 
 // networkLinkPoll is how often the session re-reads the interface table for a
-// link change. The link state only nudges a probe and never decides the
-// session mode.
+// link change. A lost physical link turns the session offline at once, so this
+// is also how long a switched-off WLAN takes to show.
 //
-// networkLinkPoll 是会话重读接口表找链路变化的间隔。链路状态只催探测，
-// 从不判定会话模式。
-const networkLinkPoll = 3 * time.Second
+// networkLinkPoll 是会话重读接口表找链路变化的间隔。物理链路一断，会话立刻
+// 转离线，因此它也是关闭 WLAN 到显形的时长。
+const networkLinkPoll = 1 * time.Second
+
+// sysClassNet is the sysfs directory that holds one subdirectory per network
+// interface. It is a variable so a test can point it at a fixture tree.
+//
+// sysClassNet 是每个网络接口一个子目录的 sysfs 目录。做成变量，
+// 测试可以指向一棵夹具树。
+var sysClassNet = "/sys/class/net"
 
 // probeReachability requests every root once over the same route the
 // application requests take, proxies included, and reports whether the first
@@ -58,12 +68,14 @@ func probeReachability(urls []string, timeout time.Duration) (first, anyAnswer b
 	var wg sync.WaitGroup
 	for i, rawURL := range urls {
 		wg.Go(func() {
-			resp, err := client.Get(rawURL)
-			if err != nil {
-				return
-			}
-			resp.Body.Close()
-			answers[i] = true
+			safeRun("reachability probe", func() {
+				resp, err := client.Get(rawURL)
+				if err != nil {
+					return
+				}
+				resp.Body.Close()
+				answers[i] = true
+			})
 		})
 	}
 	wg.Wait()
@@ -89,7 +101,7 @@ func offlineNow() bool {
 // hasNetworkLink reports whether any non-loopback interface is up with an
 // address. The check answers from the interface table alone, so it is instant
 // and watchable. Proxy tools keep virtual interfaces up whatever the real
-// link does, so this answer never decides the session mode.
+// link does, so this answer never decides the session mode on its own.
 //
 // hasNetworkLink 报告是否有非回环接口带地址处于 Up。检查只看接口表，
 // 判断瞬时且可监听。代理软件的虚拟接口不论真实链路如何都保持 Up，
@@ -112,6 +124,41 @@ func hasNetworkLink() bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// hasPhysicalLink reports whether any physical interface holds an active link.
+// The answer comes from the operstate of the interfaces that sit on a real
+// device, so a virtual interface such as a VPN or a docker bridge never hides
+// a switched-off WLAN. An environment without such interfaces falls back to
+// the plain interface check.
+//
+// hasPhysicalLink 报告是否有物理接口处于活动链路。答案来自挂在真实设备上的
+// 接口的 operstate，VPN、docker 桥这类虚拟接口因此藏不住关闭的 WLAN。
+// 没有这类接口的环境退回普通接口检查。
+func hasPhysicalLink() bool {
+	entries, err := os.ReadDir(sysClassNet)
+	if err != nil {
+		return hasNetworkLink()
+	}
+	seen := false
+	for _, entry := range entries {
+		iface := entry.Name()
+		if _, err := os.Stat(filepath.Join(sysClassNet, iface, "device")); err != nil {
+			continue
+		}
+		seen = true
+		state, err := os.ReadFile(filepath.Join(sysClassNet, iface, "operstate"))
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(string(state)) == "up" {
+			return true
+		}
+	}
+	if !seen {
+		return hasNetworkLink()
 	}
 	return false
 }
@@ -155,14 +202,14 @@ func (t reportingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 // watchLinkTriggers 盯接口表，链路每次变化就催一次连通性探测，
 // 因此拨动 WLAN 开关立即触发探测。
 func (a *App) watchLinkTriggers() {
-	last := hasNetworkLink()
+	last := hasPhysicalLink()
 	for {
 		select {
 		case <-a.quitChan:
 			return
 		case <-time.After(networkLinkPoll):
 		}
-		link := hasNetworkLink()
+		link := hasPhysicalLink()
 		if link == last {
 			continue
 		}
@@ -193,6 +240,12 @@ func (a *App) watchConnectivity() {
 				if hint {
 					continue
 				}
+			}
+			if !hasPhysicalLink() {
+				online = false
+				recoveryAsked = false
+				a.applyOfflineMode(true)
+				continue
 			}
 			if netease, anyAnswer := probeReachability(offlineProbeURLs, offlineProbeTimeout); !netease {
 				if anyAnswer {
@@ -237,8 +290,13 @@ func (a *App) watchConnectivity() {
 			})
 			reply <- true
 		})
-		if <-reply {
-			recoveryAsked = true
+		select {
+		case asked := <-reply:
+			if asked {
+				recoveryAsked = true
+			}
+		case <-a.quitChan:
+			return
 		}
 	}
 }

@@ -679,15 +679,30 @@ func drainActions(t *testing.T, app *App) {
 	deadline := time.Now().Add(2 * time.Second)
 	idle := 0
 	for time.Now().Before(deadline) && idle < 3 {
-		select {
-		case fn := <-app.actionQueue:
+		if fn, ok := app.actions.pop(); ok {
 			fn()
 			idle = 0
-		default:
-			idle++
-			time.Sleep(5 * time.Millisecond)
+			continue
 		}
+		idle++
+		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// waitAction takes one queued interface action and runs it.
+//
+// waitAction 取一个排队的界面动作并执行它。
+func waitAction(t *testing.T, app *App) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fn, ok := app.actions.pop(); ok {
+			fn()
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("no interface action arrived")
 }
 
 // newMediaTestPage builds a media page with a root level and an empty song
@@ -696,7 +711,7 @@ func drainActions(t *testing.T, app *App) {
 // newMediaTestPage 构建一个带根层和空歌曲层的媒体库页面。
 func newMediaTestPage(t *testing.T, songs ...string) *Media {
 	t.Helper()
-	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient(), actionQueue: make(chan func(), 32)}
+	app := &App{onlineIndex: newOnlineIndex(), ncmClient: ncm.NewClient(), actions: newActionPump()}
 	media := NewMedia(app)
 	app.pages = []Page{media}
 	app.currentPageIndex = 0
@@ -1421,7 +1436,7 @@ func captureTextLayout(t *testing.T, draw func()) string {
 // TestPlaylistRecoveryFollowsPlayingSong 检查移除正在播的歌会调度播放列表恢复，
 // 保留它则不会。
 func TestPlaylistRecoveryFollowsPlayingSong(t *testing.T) {
-	app := &App{actionQueue: make(chan func(), 4), player: &audioPlayer{}}
+	app := &App{actions: newActionPump(), player: &audioPlayer{}}
 	app.currentSongPath = "playing"
 	app.setPlaylist([]string{"other"})
 	if app.recoveryTimer == nil {
@@ -1449,7 +1464,7 @@ func TestToggleSelectRemovesSelectedSong(t *testing.T) {
 		GlobalConfig = old
 	}()
 
-	app := &App{actionQueue: make(chan func(), 4), LibraryPath: t.TempDir()}
+	app := &App{actions: newActionPump(), LibraryPath: t.TempDir()}
 	media := &Media{app: app}
 	app.pages = []Page{media}
 	app.currentPageIndex = 0
@@ -1764,11 +1779,11 @@ func TestClearSearchCacheDropsTracks(t *testing.T) {
 }
 
 // TestSearchPageNext checks the paging bookkeeping of one result group: page
-// zero must land first, one fetch runs at a time and the pages stop at the
-// group total and at the page cap.
+// zero must land first, one fetch runs at a time, a short page ends the
+// results, and the pages stop at the group total and at the page cap.
 //
 // TestSearchPageNext 检查一个结果组的翻页记账：首页必须先到、一次只抓一页、
-// 翻页在组总数与页数上限处停止。
+// 短页说明结果到头、翻页在组总数与页数上限处停止。
 func TestSearchPageNext(t *testing.T) {
 	data := &onlineSearch{}
 	if got := searchPageNext(data, searchCatSongs); got != -1 {
@@ -1776,6 +1791,7 @@ func TestSearchPageNext(t *testing.T) {
 	}
 	data.pages[searchCatSongs] = 1
 	data.totals[searchCatSongs] = 250
+	data.songs = make([]ncm.SongItem, searchResultLimit)
 	if got := searchPageNext(data, searchCatSongs); got != 1 {
 		t.Fatalf("next page = %d, want 1", got)
 	}
@@ -1784,6 +1800,12 @@ func TestSearchPageNext(t *testing.T) {
 		t.Fatalf("a fetch in flight still asks for page %d, want -1", got)
 	}
 	data.paging[searchCatSongs] = false
+	data.totals[searchCatSongs] = 0
+	data.songs = data.songs[:20]
+	if got := searchPageNext(data, searchCatSongs); got != -1 {
+		t.Fatalf("a short page still asks for page %d, want -1", got)
+	}
+	data.songs = make([]ncm.SongItem, 3*searchResultLimit)
 	data.totals[searchCatSongs] = 90
 	data.pages[searchCatSongs] = 3
 	if got := searchPageNext(data, searchCatSongs); got != -1 {
@@ -1905,6 +1927,48 @@ func TestScopeCursorSwitchesSearchGroup(t *testing.T) {
 	}
 	if !media.searchData.paging[searchCatAlbums] {
 		t.Fatal("the scope under the cursor did not start its fetch")
+	}
+}
+
+// TestSearchCursorStopsAtEdges checks that the cursor of a search screen level
+// stops at the first and the last row instead of wrapping, because the loaded
+// last row of a paged result is not its true end, while a plain level still
+// wraps around.
+//
+// TestSearchCursorStopsAtEdges 检查搜索屏的层光标在首行与末行停住而不循环，
+// 因为分页结果已载的末行不是真正的最后行；普通层保持循环。
+func TestSearchCursorStopsAtEdges(t *testing.T) {
+	useEditTestConfig(t)
+	quietStdout(t)
+	media := newMediaTestPage(t)
+	media.view = onlineViewSearch
+	group := mediaLevel{title: "songs", searchGroup: true, searchType: searchCatSongs}
+	group.setLevelEntries([]mediaEntry{
+		{name: "a", kind: mediaEntryFolder},
+		{name: "b", kind: mediaEntryFolder},
+		{name: "c", kind: mediaEntryFolder},
+	})
+	media.levels = append(media.levels, group)
+
+	media.moveCursor(-1)
+	if got := media.currentLevel().cursor; got != 0 {
+		t.Fatalf("cursor %d moved above the first row of a search group, want 0", got)
+	}
+	media.currentLevel().cursor = 2
+	media.moveCursor(1)
+	if got := media.currentLevel().cursor; got != 2 {
+		t.Fatalf("cursor %d moved past the loaded last row of a search group, want 2", got)
+	}
+
+	plain := mediaLevel{title: "plain"}
+	plain.setLevelEntries([]mediaEntry{
+		{name: "one", kind: mediaEntryFolder},
+		{name: "two", kind: mediaEntryFolder},
+	})
+	media.levels = []mediaLevel{plain}
+	media.moveCursor(-1)
+	if got := media.currentLevel().cursor; got != 1 {
+		t.Fatalf("cursor %d after moving up from the top row of a plain level, want the wrap to 1", got)
 	}
 }
 
@@ -2280,14 +2344,17 @@ func TestPickerNarrowKeepsResultsAndRoot(t *testing.T) {
 // TestRequestRedrawCoalescesBursts 检查一阵后台批次在合并窗口内只排一次重绘，
 // 流式结果不压垮画面。
 func TestRequestRedrawCoalescesBursts(t *testing.T) {
-	app := &App{actionQueue: make(chan func(), 8)}
+	app := &App{actions: newActionPump()}
 	app.requestRedraw()
 	app.requestRedraw()
 	app.requestRedraw()
 	time.Sleep(3 * redrawCoalesce)
 	count := 0
-	for len(app.actionQueue) > 0 {
-		<-app.actionQueue
+	for {
+		_, ok := app.actions.pop()
+		if !ok {
+			break
+		}
 		count++
 	}
 	if count != 1 {
@@ -2709,5 +2776,78 @@ func TestLevelStampDropsLateResponse(t *testing.T) {
 	media.levels = append(media.levels, mediaLevel{title: "other"})
 	if media.levelStampMatch(stamp) {
 		t.Fatal("a swapped stack still matched the stamp")
+	}
+}
+
+// TestOnlineFailureMarksAfterTwo checks that an online path needs two
+// failures before it reads as corrupted, so one refused stream does not hide
+// the song from a later attempt.
+//
+// TestOnlineFailureMarksAfterTwo 检查在线路径要两次失败才读作损坏，
+// 一次被拒的串流不会把歌藏起来不让下次再试。
+func TestOnlineFailureMarksAfterTwo(t *testing.T) {
+	useEditTestConfig(t)
+	a := &App{
+		onlineIndex:    newOnlineIndex(),
+		corruptedFiles: make(map[string]bool),
+		corruptedAt:    make(map[string]time.Time),
+		onlineAttempts: make(map[string]int),
+	}
+	track := a.onlineIndex.Register(idxTrack{id: 9, title: "lost", artists: "cc", path: "lost.mp3"})
+
+	a.MarkFileAsCorrupted(track.path)
+	if a.IsFileCorrupted(track.path) {
+		t.Fatal("the first failure marked the online path corrupted")
+	}
+	a.MarkFileAsCorrupted(track.path)
+	if !a.IsFileCorrupted(track.path) {
+		t.Fatal("the second failure did not mark the online path corrupted")
+	}
+}
+
+// TestLocalCorruptedMarkExpires checks that the corrupted mark of a local
+// path expires like the online one, so a repaired file plays again without a
+// restart.
+//
+// TestLocalCorruptedMarkExpires 检查本地路径的损坏标记像在线路径一样过期，
+// 修好的文件不必重启就能再播。
+func TestLocalCorruptedMarkExpires(t *testing.T) {
+	useEditTestConfig(t)
+	a := &App{
+		corruptedFiles: make(map[string]bool),
+		corruptedAt:    make(map[string]time.Time),
+		onlineAttempts: make(map[string]int),
+	}
+	a.MarkFileAsCorrupted("local.mp3")
+	if !a.IsFileCorrupted("local.mp3") {
+		t.Fatal("a fresh local mark does not report corrupted")
+	}
+	a.corruptedAt["local.mp3"] = time.Now().Add(-2 * fetchRetryAfter)
+	if a.IsFileCorrupted("local.mp3") {
+		t.Fatal("an expired local mark still reports corrupted")
+	}
+	if a.corruptedFiles["local.mp3"] {
+		t.Fatal("the expired local mark survived")
+	}
+}
+
+// TestPickSkipCandidateSkipsPending checks that a skip never picks the path a
+// previous skip already started for, so two failures in a row walk forward
+// instead of bouncing between the same two songs.
+//
+// TestPickSkipCandidateSkipsPending 检查跳歌永不选上一次跳歌已启动的路径，
+// 连续两次失败因此向前走而不是在同一对歌之间弹来弹去。
+func TestPickSkipCandidateSkipsPending(t *testing.T) {
+	useEditTestConfig(t)
+	a := &App{
+		Playlist:       []string{"a.mp3", "b.mp3", "c.mp3"},
+		corruptedFiles: make(map[string]bool),
+		corruptedAt:    make(map[string]time.Time),
+		onlineAttempts: make(map[string]int),
+	}
+	a.pendingSongPath = "b.mp3"
+	cand, ok := a.pickSkipCandidate("a.mp3")
+	if !ok || cand != "c.mp3" {
+		t.Fatalf("candidate = %q %v, want c.mp3 skipping the pending b.mp3", cand, ok)
 	}
 }

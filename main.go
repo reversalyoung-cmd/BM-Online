@@ -216,14 +216,32 @@ type App struct {
 	coverState      atomic.Pointer[coverState] // Playback snapshot cover workers read. / 封面工作协程读取的播放快照。
 	LibraryPath     string                     // Root path of the music library. / 音乐库的根路径。
 	currentSongPath string                     // Path of the currently playing song. / 当前播放歌曲的路径。
-	playMode        int                        // Play mode: 0=repeat one, 1=repeat all, 2=random. / 播放模式: 0=单曲循环, 1=列表循环, 2=随机播放。
-	volume          float64                    // Saved volume setting. / 保存的音量设置。
-	linearVolume    float64                    // 0.0 to 1.0 linear volume for display. / 用于显示的线性音量（0.0到1.0）。
-	playbackRate    float64                    // Saved playback rate setting. / 保存的播放速度设置。
-	actionQueue     chan func()                // Action queue for thread-safe UI updates. / 用于线程安全UI更新的操作队列。
-	quitChan        chan struct{}              // Closed to request a graceful exit from Run. / 关闭以请求 Run 优雅退出。
-	sampleRate      beep.SampleRate
-	deviceLocked    bool
+
+	// pendingSongPath is the path a skip started for but has not installed yet,
+	// so the next skip never picks it again.
+	//
+	// pendingSongPath 是跳歌已启动但尚未安装的路径，下一次跳歌因此不会再选它。
+	pendingSongPath string
+	playMode        int     // Play mode: 0=repeat one, 1=repeat all, 2=random. / 播放模式: 0=单曲循环, 1=列表循环, 2=随机播放。
+	volume          float64 // Saved volume setting. / 保存的音量设置。
+	linearVolume    float64 // 0.0 to 1.0 linear volume for display. / 用于显示的线性音量（0.0到1.0）。
+	playbackRate    float64 // Saved playback rate setting. / 保存的播放速度设置。
+	// actions hands background work to the Run loop. It buffers without bound
+	// and never blocks a sender, so the queue cannot fill up and the loop
+	// cannot lock itself out.
+	//
+	// actions 把后台工作交给 Run 循环。它不设上限也从不阻塞发送方，
+	// 队列因此不会满，主循环也不会自己把自己锁住。
+	actions  *actionPump
+	quitChan chan struct{} // Closed to request a graceful exit from Run. / 关闭以请求 Run 优雅退出。
+
+	// quitOnce closes quitChan exactly once, whichever side asks for the exit.
+	//
+	// quitOnce 只关闭 quitChan 一次，不论哪一侧请求退出。
+	quitOnce sync.Once
+
+	sampleRate   beep.SampleRate
+	deviceLocked bool
 
 	// pollTimer paces the library auto-refresh passes. Its interval is the
 	// configured library refresh time and depends on whether the library
@@ -412,7 +430,9 @@ func (a *App) schedulePlaylistRecovery() {
 			a.player.ctrl.Paused = true
 		}
 		speaker.Unlock()
-		a.recoveryTimer = time.AfterFunc(recoverySettleDelay, a.finishPlaylistRecovery)
+		a.recoveryTimer = time.AfterFunc(recoverySettleDelay, func() {
+			a.safeRun("playlist recovery", a.finishPlaylistRecovery)
+		})
 		return
 	}
 	a.recoveryTimer.Reset(recoverySettleDelay)
@@ -473,6 +493,7 @@ func (a *App) setPlaylist(pl []string) {
 	}
 	a.publishCoverPlaylist()
 	a.prefetchPlaylistCovers()
+	PruneSongSources(pl)
 }
 
 // PlaylistLen returns the current playlist length. Safe to call from any
@@ -507,8 +528,10 @@ func (a *App) requestRedraw() {
 		return
 	}
 	time.AfterFunc(redrawCoalesce, func() {
-		a.redrawSoon.Store(false)
-		a.enqueueAction(a.refreshCurrentView)
+		a.safeRun("request redraw", func() {
+			a.redrawSoon.Store(false)
+			a.enqueueAction(a.refreshCurrentView)
+		})
 	})
 }
 
@@ -575,7 +598,7 @@ func (a *App) pollMedia() {
 	if a.mediaPage != nil {
 		slots = a.mediaPage.localLevelSlots()
 	}
-	go func() {
+	a.goSafe("scan library", func() {
 		defer a.pollScanning.Store(false)
 		missing := a.scanMissingPlaylistEntries(paths)
 		scanLocalLevels(slots)
@@ -588,7 +611,7 @@ func (a *App) pollMedia() {
 				a.refreshCurrentView()
 			}
 		})
-	}()
+	})
 }
 
 // scanMissingPlaylistEntries reports which of the given playlist paths no
@@ -674,28 +697,129 @@ func (a *App) applyMissingPlaylistEntries(missing map[string]bool) bool {
 //
 // Quit 请求 Run 循环优雅退出。可从任意 goroutine 调用（例如 D-Bus MPRIS 处理器）。
 func (a *App) Quit() {
-	a.enqueueAction(func() {
-		select {
-		case <-a.quitChan:
-		default:
-			close(a.quitChan)
+	a.requestQuit()
+}
+
+// requestQuit closes the quit channel once, so the Run loop and every worker
+// waiting on it leave together.
+//
+// requestQuit 关闭一次退出通道，Run 循环与在等它的 worker 一同离开。
+func (a *App) requestQuit() {
+	a.quitOnce.Do(func() {
+		if a.actions != nil {
+			a.actions.close()
 		}
+		close(a.quitChan)
 	})
 }
 
-// enqueueAction hands one action to the main loop and returns once the loop
-// took it or the application is quitting. Every goroutine that repaints or
-// mutates interface state reaches the main loop this way, so a goroutine
-// never blocks forever on a loop that already exited.
+// actionPump buffers the functions the background workers hand to the Run
+// loop. It keeps the arrival order, wakes the loop once per batch, and never
+// blocks a sender: the loop can queue a further action from inside the action
+// it runs, and a worker never waits on a stopped loop.
 //
-// enqueueAction 把一个动作交给主循环，主循环取走或程序退出时返回。
-// 需要重绘或改动界面状态的协程都用这条路径回到主循环，
-// 协程不会在已退出的循环上永久阻塞。
-func (a *App) enqueueAction(fn func()) {
-	select {
-	case a.actionQueue <- fn:
-	case <-a.quitChan:
+// actionPump 缓冲后台协程交给 Run 循环的函数。它保持到达顺序，每批只唤醒
+// 循环一次，且从不阻塞发送方：循环在自己的动作里可以再排一个动作，
+// worker 也不会等在一个已停止的循环上。
+type actionPump struct {
+	mu     sync.Mutex
+	queue  []func()
+	notify chan struct{}
+	closed bool
+}
+
+// newActionPump creates an empty pump with one wake token.
+//
+// newActionPump 创建一个带单个唤醒令牌的空泵。
+func newActionPump() *actionPump {
+	return &actionPump{notify: make(chan struct{}, 1)}
+}
+
+// push appends one action and wakes the loop.
+//
+// push 追加一个动作并唤醒主循环。
+func (p *actionPump) push(fn func()) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
 	}
+	p.queue = append(p.queue, fn)
+	p.mu.Unlock()
+	select {
+	case p.notify <- struct{}{}:
+	default:
+	}
+}
+
+// tryPush appends one action only while the lock is free, for callers on the
+// audio thread that must never wait.
+//
+// tryPush 仅在锁空闲时追加动作，供绝不允许等待的音频线程调用。
+func (p *actionPump) tryPush(fn func()) bool {
+	if !p.mu.TryLock() {
+		return false
+	}
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	p.queue = append(p.queue, fn)
+	select {
+	case p.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// pop takes the oldest action.
+//
+// pop 取出最早的动作。
+func (p *actionPump) pop() (func(), bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.queue) == 0 {
+		return nil, false
+	}
+	fn := p.queue[0]
+	p.queue[0] = nil
+	p.queue = p.queue[1:]
+	return fn, true
+}
+
+// pending reports how many actions wait.
+//
+// pending 报告等待中的动作数。
+func (p *actionPump) pending() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.queue)
+}
+
+// close drops the queued actions and refuses later pushes.
+//
+// close 丢弃排队的动作并拒绝后续追加。
+func (p *actionPump) close() {
+	p.mu.Lock()
+	p.closed = true
+	p.queue = nil
+	p.mu.Unlock()
+}
+
+// enqueueAction hands one action to the main loop. It never blocks the
+// caller, so a callback that already runs on the loop can queue the next
+// action while the backlog is deep, and a background worker never waits on a
+// loop that stopped taking work. Once the application quits the action is
+// dropped.
+//
+// enqueueAction 把一个动作交给主循环。它从不阻塞调用方，
+// 因此已在主循环上的回调可以在积压很深时再排下一个动作，
+// 后台协程也不会等在一个已停止取活的循环上。程序退出后动作直接丢弃。
+func (a *App) enqueueAction(fn func()) {
+	if a.actions == nil {
+		return
+	}
+	a.actions.push(fn)
 }
 
 // stopWorkers asks the background workers to exit and releases what they held.
@@ -710,6 +834,9 @@ func (a *App) stopWorkers() {
 	}
 	if a.covers != nil {
 		a.covers.stop()
+	}
+	if a.mediaPage != nil && a.mediaPage.download != nil {
+		a.mediaPage.download.stop()
 	}
 }
 
@@ -1004,6 +1131,7 @@ func (a *App) getEffectiveHistorySize() int {
 // setCurrentSong 更新当前歌曲路径并保存到存储。
 func (a *App) setCurrentSong(songPath string) {
 	a.currentSongPath = songPath
+	a.pendingSongPath = ""
 	a.publishCoverPlayback()
 	SaveCurrentSong(songPath, a.LibraryPath)
 }
@@ -1144,6 +1272,11 @@ func (a *App) SaveSettings() {
 //
 // Run 启动应用程序的主事件循环。
 func (a *App) Run() error {
+	defer a.requestQuit()
+	if a.actions == nil {
+		a.actions = newActionPump()
+	}
+
 	// Screen is now cleared and cursor is handled in main
 	// 屏幕清理和光标处理现在在 main 函数中进行
 
@@ -1152,14 +1285,14 @@ func (a *App) Run() error {
 	defer signal.Stop(sigCh)
 
 	keyCh := make(chan rune)
-	go func() {
+	goSafe("read keys", func() {
 		// This goroutine reads runes and sends them to a channel,
 		// decoupling raw input reading from the logic of parsing escape sequences.
 		//
 		// 这个goroutine读取rune并将其发送到一个通道，
 		// 将原始输入读取与解析转义序列的逻辑解耦。
 		keys := make(chan rune)
-		go func() {
+		goSafe("read stdin", func() {
 			reader := bufio.NewReader(os.Stdin)
 			for {
 				r, _, err := reader.ReadRune()
@@ -1169,7 +1302,7 @@ func (a *App) Run() error {
 				}
 				keys <- r
 			}
-		}()
+		})
 
 		for {
 			r, ok := <-keys
@@ -1216,7 +1349,7 @@ func (a *App) Run() error {
 				keyCh <- r
 			}
 		}
-	}()
+	})
 
 	ticker := time.NewTicker(time.Second / 2)
 	defer ticker.Stop()
@@ -1232,11 +1365,14 @@ func (a *App) Run() error {
 	for {
 		currentPage := a.pages[a.currentPageIndex]
 		select {
-		case action := <-a.actionQueue:
-			a.beginFrame()
-			action()
-			a.redrawOverlay()
-			a.endFrame()
+		case <-a.actions.notify:
+			for {
+				action, ok := a.actions.pop()
+				if !ok {
+					break
+				}
+				a.runAction(action)
+			}
 
 		case key := <-keyCh:
 			if a.overlayOpen() {
@@ -1733,9 +1869,9 @@ func runApplication(dirPath string, songPath string) error {
 	}
 
 	offlineCh := make(chan bool, 1)
-	go func() {
+	goSafe("probe network", func() {
 		offlineCh <- offlineNow()
-	}()
+	})
 
 	cellW, cellH, _ := getCellSize()
 	if cellW <= 0 || cellH <= 0 {
@@ -1750,6 +1886,7 @@ func runApplication(dirPath string, songPath string) error {
 		l.Warnf("Could not load playlist: %v\n\n警告: 无法加载播放列表: %v", err, err)
 		playlist = make([]string, 0)
 	}
+	LoadSongSources(dirPath)
 
 	if songPath != "" && !slices.Contains(playlist, songPath) {
 		playlist = append(playlist, songPath)
@@ -1775,7 +1912,7 @@ func runApplication(dirPath string, songPath string) error {
 		volume:              0,
 		linearVolume:        1.0,
 		playbackRate:        1.0,
-		actionQueue:         make(chan func(), 10),
+		actions:             newActionPump(),
 		sampleRate:          sampleRate,
 		playHistory:         playHistory,
 		historyIndex:        len(playHistory) - 1,
@@ -1794,19 +1931,19 @@ func runApplication(dirPath string, songPath string) error {
 	}
 	ncm.SetRequestObserver(app.reportRequestOutcome)
 	streamHTTPClient.Transport = reportingTransport{base: streamHTTPClient.Transport, report: app.reportRequestOutcome}
-	go app.watchConnectivity()
-	go app.watchLinkTriggers()
+	goSafe("connectivity watcher", app.watchConnectivity)
+	goSafe("link watcher", app.watchLinkTriggers)
 
 	// Repaint the current page after every log write so wrapped log text never
 	// lingers over the interface.
 	//
 	// 每次日志写入后重绘当前页面，避免换行的残留文字压在界面上。
 	l.SetAfterWrite(func() {
-		select {
-		case app.actionQueue <- app.refreshCurrentView:
-		default:
+		if app.actions.pending() > 0 {
 			app.logRedrawPending.Store(true)
+			return
 		}
+		app.enqueueAction(app.refreshCurrentView)
 	})
 	defer l.SetAfterWrite(nil)
 	inMultiplexer := inTerminalMultiplexer()
@@ -1871,9 +2008,9 @@ func runApplication(dirPath string, songPath string) error {
 	app.installOnlinePathHooks()
 	app.migrateLegacyOnlinePaths()
 	flushStorageWrites()
-	go app.cacheDailyCovers()
-	go app.refreshDailyFeeds()
-	go app.startupCacheMaintenance()
+	goSafe("daily cover cache", app.cacheDailyCovers)
+	goSafe("daily feeds", app.refreshDailyFeeds)
+	goSafe("startup cache maintenance", app.startupCacheMaintenance)
 
 	if app.currentPageIndex < 0 || app.currentPageIndex >= len(app.pages) {
 		app.currentPageIndex = 0
@@ -1931,6 +2068,10 @@ func (a *App) MarkFileAsCorrupted(filePath string) {
 		return
 	}
 	a.corruptedFiles[filePath] = true
+	if a.corruptedAt == nil {
+		a.corruptedAt = make(map[string]time.Time)
+	}
+	a.corruptedAt[filePath] = time.Now()
 }
 
 // IsFileCorrupted checks if a file is marked as corrupted. A mark that came

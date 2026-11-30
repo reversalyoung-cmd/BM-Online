@@ -85,6 +85,8 @@ func (o *Media) exitPickMode() {
 	o.editSel = nil
 	o.editClip = editClipboard{}
 	o.cancelCreate()
+	o.searchMode = searchNone
+	o.searchQuery = ""
 	o.setStatus("")
 	o.redraw()
 }
@@ -320,7 +322,7 @@ func (o *Media) pickAddSongs(target int64, name string, songs []mediaEntry) {
 		o.setStatus(uiText("Nothing to add", "没有可加入的内容"))
 		return
 	}
-	go func() {
+	o.app.goSafe("add to playlist", func() {
 		err := o.client.PlaylistTracksAdd(target, ids)
 		o.app.enqueueAction(func() {
 			if err != nil {
@@ -336,7 +338,7 @@ func (o *Media) pickAddSongs(target int64, name string, songs []mediaEntry) {
 			}
 			o.pickFinish(fmt.Sprintf(uiText("Added %d songs from %s", "已加入 %d 首，来自 %s"), len(ids), name))
 		})
-	}()
+	})
 }
 
 // pickFetchPlaylist hands the songs of one playlist result to the callback,
@@ -369,7 +371,7 @@ func (o *Media) pickFetchPlaylist(entry mediaEntry, take func([]mediaEntry)) {
 // pickFetchAlbum 把一个专辑结果的歌曲交给回调。专辑歌曲不在索引里，先取回。
 // 回调在主线程运行。
 func (o *Media) pickFetchAlbum(entry mediaEntry, take func([]mediaEntry)) {
-	go func() {
+	o.app.goSafe("load playlist rows", func() {
 		_, songs, err := o.client.AlbumDetail(entry.trackID)
 		o.app.enqueueAction(func() {
 			if err != nil {
@@ -379,7 +381,7 @@ func (o *Media) pickFetchAlbum(entry mediaEntry, take func([]mediaEntry)) {
 			}
 			take(o.searchSongEntries(songs))
 		})
-	}()
+	})
 }
 
 // pickFetchArtist hands the hot songs of one artist result to the callback.
@@ -387,7 +389,7 @@ func (o *Media) pickFetchAlbum(entry mediaEntry, take func([]mediaEntry)) {
 //
 // pickFetchArtist 把一个歌手结果的热门歌曲交给回调。回调在主线程运行。
 func (o *Media) pickFetchArtist(entry mediaEntry, take func([]mediaEntry)) {
-	go func() {
+	o.app.goSafe("load album rows", func() {
 		songs, err := o.client.ArtistHotSongs(entry.trackID)
 		o.app.enqueueAction(func() {
 			if err != nil {
@@ -397,7 +399,7 @@ func (o *Media) pickFetchArtist(entry mediaEntry, take func([]mediaEntry)) {
 			}
 			take(o.searchSongEntries(songs))
 		})
-	}()
+	})
 }
 
 // pickCreatePlaylist lands an album or an artist result on the account
@@ -453,7 +455,7 @@ func (o *Media) pickCreatePlaylistRun(name string, songs []mediaEntry) {
 // createPlaylistWithSongs 在后台用给定名字建一个歌单并把歌曲 id 写进去。
 // done 在主线程运行，带写入结果，成功时为 nil。
 func (o *Media) createPlaylistWithSongs(name string, ids []int64, done func(error)) {
-	go func() {
+	o.app.goSafe("load artist rows", func() {
 		id, err := o.client.PlaylistCreate(name, true)
 		if err == nil {
 			err = o.client.PlaylistTracksAdd(id, ids)
@@ -464,5 +466,5 @@ func (o *Media) createPlaylistWithSongs(name string, ids []int64, done func(erro
 			}
 			done(err)
 		})
-	}()
+	})
 }

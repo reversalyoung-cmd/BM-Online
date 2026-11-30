@@ -766,7 +766,7 @@ func (ix *onlineIndex) DropTracks(id int64) {
 // FetchTracks 在后台加载歌单，就绪后执行 done。同一歌单的并发请求共用一次网络调用。
 func (ix *onlineIndex) FetchTracks(client *ncm.Client, id int64, done func(idxPlaylist, error)) {
 	if pl := ix.Playlist(id); pl != nil && pl.loaded && !pl.stale {
-		go done(*pl, nil)
+		goSafe("playlist load", func() { done(*pl, nil) })
 		return
 	}
 	ix.mu.Lock()
@@ -778,7 +778,7 @@ func (ix *onlineIndex) FetchTracks(client *ncm.Client, id int64, done func(idxPl
 	ix.fetching[id] = []func(idxPlaylist, error){done}
 	ix.mu.Unlock()
 
-	go func() {
+	goSafe("playlist fetch", func() {
 		pl, err := ix.fetchTracks(client, id)
 		ix.mu.Lock()
 		waiters := ix.fetching[id]
@@ -792,5 +792,5 @@ func (ix *onlineIndex) FetchTracks(client *ncm.Client, id int64, done func(idxPl
 		for _, waiter := range waiters {
 			waiter(pl, err)
 		}
-	}()
+	})
 }

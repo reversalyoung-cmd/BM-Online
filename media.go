@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -205,12 +206,32 @@ func (o *Media) fetchSearchGroupPage(searchType int, query string, page int) fun
 	return nil
 }
 
+// searchGroupLoaded reports how many rows of one result group landed so far.
+//
+// searchGroupLoaded 报告一个结果组已落地的行数。
+func searchGroupLoaded(data *onlineSearch, searchType int) int {
+	switch searchType {
+	case searchCatSongs:
+		return len(data.songs)
+	case searchCatArtists:
+		return len(data.artists)
+	case searchCatAlbums:
+		return len(data.albums)
+	case searchCatPlaylists:
+		return len(data.playlists)
+	case searchCatLyrics:
+		return len(data.lyrics)
+	}
+	return 0
+}
+
 // searchPageNext returns the page index a result group should fetch next, or
-// -1 when page zero has not landed yet, a fetch is already in flight or the
-// loaded pages already hold every result.
+// -1 when page zero has not landed yet, a fetch is already in flight, a landed
+// page came back short so the results ended, or the loaded pages already hold
+// every result.
 //
 // searchPageNext 返回结果组应抓取的下一页页号；首页未到、已有抓取在途、
-// 或已载分页装下全部结果时返回 -1。
+// 落地页不满一页说明结果到头、或已载分页装下全部结果时返回 -1。
 func searchPageNext(data *onlineSearch, searchType int) int {
 	if data == nil || searchType < 0 || searchType > searchCatLyrics {
 		return -1
@@ -223,6 +244,9 @@ func searchPageNext(data *onlineSearch, searchType int) int {
 		return -1
 	}
 	if data.totals[searchType] > 0 && page*searchResultLimit >= data.totals[searchType] {
+		return -1
+	}
+	if searchGroupLoaded(data, searchType) < page*searchResultLimit {
 		return -1
 	}
 	return page
@@ -375,6 +399,11 @@ type Media struct {
 	editSel  map[string]bool
 	editClip editClipboard
 
+	// tempLocate is the temporary root row of the song the locate landed on.
+	//
+	// tempLocate 是定位落上的歌的临时根行。
+	tempLocate *mediaEntry
+
 	// pickMode marks that the media tree picker is open on the search screen,
 	// pickEntry is the search result it carries, and pickBaseLevels is how many
 	// levels the search screen held when the picker opened.
@@ -428,10 +457,15 @@ func NewMedia(app *App) *Media {
 // installDownloadYield 让下载分片在正在播的歌报告缓冲不足时等待，
 // 并行下载不饿听者。
 func installDownloadYield() {
-	ncm.YieldToPlayback = func() {
+	ncm.YieldToPlayback = func(ctx context.Context) error {
 		for playbackBandwidth.thinNow() {
-			time.Sleep(streamPriorityPause)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(streamPriorityPause):
+			}
 		}
+		return ctx.Err()
 	}
 }
 
@@ -508,15 +542,17 @@ func (o *Media) accountEntry() mediaEntry {
 // buildRootLevel 构建媒体库树的根层：有网络时是在线树，无网络时直接是音乐目录，
 // 页面起步与纯离线播放器一致。
 func (o *Media) buildRootLevel() mediaLevel {
+	var level mediaLevel
 	if o.app != nil && o.app.offlineMode {
-		level := mediaLevel{title: uiText("Local Music", "本地音乐"), dirPath: o.app.LibraryPath}
+		level = mediaLevel{title: uiText("Local Music", "本地音乐"), dirPath: o.app.LibraryPath}
 		level.setLevelEntries(localEntries(o.app.LibraryPath, o.sortMode != 0))
 		o.rebuildLevelEntries(&level, false)
-		return level
+	} else {
+		level = mediaLevel{pinAccount: true}
+		level.setLevelEntries(o.rootEntries())
 	}
-	root := mediaLevel{pinAccount: true}
-	root.setLevelEntries(o.rootEntries())
-	return root
+	o.withTempLocate(&level)
+	return level
 }
 
 // currentLevel returns the level the cursor is on. When no level exists yet,
@@ -579,7 +615,7 @@ func (o *Media) refreshUser() {
 		return
 	}
 	o.loading = true
-	go func() {
+	o.app.goSafe("refresh user", func() {
 		err := o.index.RefreshUser(o.client)
 		o.app.enqueueAction(func() {
 			o.loading = false
@@ -590,7 +626,7 @@ func (o *Media) refreshUser() {
 			o.rebuildRoot()
 			o.setStatus(uiText("Playlists updated", "歌单已更新"))
 		})
-	}()
+	})
 }
 
 // rebuildRoot refreshes the root level in place, keeping the cursor. Without
@@ -603,6 +639,7 @@ func (o *Media) rebuildRoot() {
 		if len(o.levels) > 0 && o.levels[0].dirPath != "" {
 			root := &o.levels[0]
 			root.setLevelEntries(localEntries(root.dirPath, o.sortMode != 0))
+			o.withTempLocate(root)
 			if root.cursor >= len(root.entries) {
 				root.cursor = max(len(root.entries)-1, 0)
 			}
@@ -614,11 +651,13 @@ func (o *Media) rebuildRoot() {
 	if len(o.levels) == 0 || o.levels[0].dirPath != "" {
 		root := mediaLevel{pinAccount: true}
 		root.setLevelEntries(o.rootEntries())
+		o.withTempLocate(&root)
 		o.levels = []mediaLevel{root}
 		return
 	}
 	root := &o.levels[0]
 	root.setLevelEntries(o.rootEntries())
+	o.withTempLocate(root)
 	if root.cursor >= len(root.entries) {
 		root.cursor = max(len(root.entries)-1, 0)
 	}
@@ -1118,7 +1157,9 @@ func (o *Media) applyFilter() {
 		o.filterTimer.Stop()
 	}
 	o.filterTimer = time.AfterFunc(filterSettle, func() {
-		o.app.enqueueAction(o.runLevelFilter)
+		o.app.safeRun("filter level", func() {
+			o.app.enqueueAction(o.runLevelFilter)
+		})
 	})
 }
 
@@ -1141,7 +1182,7 @@ func (o *Media) runLevelFilter() {
 	level.cursor = 0
 	level.offset = 0
 	engine := level.filterEngine
-	go func() {
+	o.app.goSafe("filter level", func() {
 		if engine == nil || engine.DocCount() != len(full) {
 			engine = newLevelSearchEngine(full)
 		}
@@ -1192,7 +1233,7 @@ func (o *Media) runLevelFilter() {
 			}
 		}
 		flush(true)
-	}()
+	})
 }
 
 // levelSource returns the full row list of a level: the remembered order when
@@ -1339,11 +1380,13 @@ func (o *Media) submitOnlineSearch(query string) {
 // fetchSearchGroupFirst fetches page zero of one result group when no page
 // landed yet and merges it like a paged fetch. Every group fetches alone, so
 // moving the scope cursor starts the search of that group the way the FNE tab
-// switch followed by one search runs one request.
+// switch followed by one search runs one request. One landed page asks for the
+// next at once, so the group fills to its cap without the cursor walking.
 //
 // fetchSearchGroupFirst 在一个结果组一页都未到达时抓取其首页，
 // 并像分页抓取一样合并。每组单独抓取，因此移动范围光标就开搜该组，
-// 相当于 FNE 切标签后跟一次搜索，只发一个请求。
+// 相当于 FNE 切标签后跟一次搜索，链上一次只有一个请求在途。
+// 一页落地立即要下一页，该组装到页数上限为止，光标不必走近。
 func (o *Media) fetchSearchGroupFirst(searchType int) {
 	data := o.searchData
 	if data == nil || data.pages[searchType] != 0 || data.paging[searchType] {
@@ -1352,7 +1395,7 @@ func (o *Media) fetchSearchGroupFirst(searchType int) {
 	data.paging[searchType] = true
 	gen := o.searchGen
 	query := data.kw
-	go func() {
+	o.app.goSafe("search group", func() {
 		fill := o.fetchSearchGroupPage(searchType, query, 0)
 		o.app.enqueueAction(func() {
 			if !o.mergeSearchResult(gen, data, fill) {
@@ -1364,12 +1407,13 @@ func (o *Media) fetchSearchGroupFirst(searchType int) {
 				data.failedAt[searchType] = time.Time{}
 				o.refreshSearchGroup(searchType)
 				o.finishSearchGroup(data, searchType)
+				o.loadMoreSearch(searchType)
 			} else {
 				o.failSearchGroup(data, searchType, 0)
 			}
 			o.app.requestRedraw()
 		})
-	}()
+	})
 }
 
 // failSearchGroup records one failed page fetch of a result group and keeps
@@ -1391,15 +1435,17 @@ func (o *Media) failSearchGroup(data *onlineSearch, searchType, page int) {
 	}
 	gen := o.searchGen
 	time.AfterFunc(searchRetryDelay, func() {
-		o.app.enqueueAction(func() {
-			if gen != o.searchGen {
-				return
-			}
-			if page == 0 {
-				o.fetchSearchGroupFirst(searchType)
-				return
-			}
-			o.loadMoreSearch(searchType)
+		o.app.safeRun("search retry", func() {
+			o.app.enqueueAction(func() {
+				if gen != o.searchGen {
+					return
+				}
+				if page == 0 {
+					o.fetchSearchGroupFirst(searchType)
+					return
+				}
+				o.loadMoreSearch(searchType)
+			})
 		})
 	})
 }
@@ -1458,11 +1504,11 @@ func (o *Media) refreshSearchGroup(searchType int) {
 }
 
 // loadMoreSearch fetches the next page of one result group and appends it to
-// the result data, so the rows below the fold arrive only when the cursor
-// walks toward them.
+// the result data. One landed page asks for the next at once, so the rows
+// below the fold arrive without the cursor walking toward them.
 //
-// loadMoreSearch 抓取结果组的下一页并追加进结果数据，
-// 折叠线以下的行只在光标走近时才到达。
+// loadMoreSearch 抓取结果组的下一页并追加进结果数据。一页落地立即要下一页，
+// 折叠线以下的行不必等光标走近就到达。
 func (o *Media) loadMoreSearch(searchType int) {
 	page := searchPageNext(o.searchData, searchType)
 	if page < 0 {
@@ -1472,7 +1518,7 @@ func (o *Media) loadMoreSearch(searchType int) {
 	data.paging[searchType] = true
 	gen := o.searchGen
 	query := data.kw
-	go func() {
+	o.app.goSafe("search page", func() {
 		fill := o.fetchSearchGroupPage(searchType, query, page)
 		o.app.enqueueAction(func() {
 			if !o.mergeSearchResult(gen, data, fill) {
@@ -1483,26 +1529,13 @@ func (o *Media) loadMoreSearch(searchType int) {
 				data.pages[searchType] = page + 1
 				data.failedAt[searchType] = time.Time{}
 				o.refreshSearchGroup(searchType)
+				o.loadMoreSearch(searchType)
 			} else {
 				o.failSearchGroup(data, searchType, page)
 			}
 			o.app.requestRedraw()
 		})
-	}()
-}
-
-// maybePageSearch asks for the next page of one search result group once the
-// cursor walks within five rows of the end of the loaded rows.
-//
-// maybePageSearch 在光标走到已载行末尾 5 行以内时，请求该结果组的下一页。
-func (o *Media) maybePageSearch(level *mediaLevel) {
-	if o.view != onlineViewSearch || !level.searchGroup || len(level.entries) == 0 {
-		return
-	}
-	if level.cursor < len(level.entries)-5 {
-		return
-	}
-	o.loadMoreSearch(level.searchType)
+	})
 }
 
 // warmSearchPlaylists starts one background load for every searched playlist,
@@ -1668,7 +1701,7 @@ func (o *Media) playListStart(entries []mediaEntry) {
 	if o.app.randomStartPreferred() {
 		pick = rand.Intn(len(songs))
 	}
-	o.playEntry(songs[pick])
+	o.playEntry(songs[pick], songSource{})
 }
 
 // openAlbum loads the songs of one album: replacing the playlist plays from
@@ -1699,7 +1732,7 @@ func (o *Media) openAlbum(entry mediaEntry, replace bool) {
 			return
 		}
 		if replace {
-			o.replacePlaylistWith(rows)
+			o.replacePlaylistWith(rows, songSource{})
 			o.setStatus(fmt.Sprintf(uiText("%s · %d songs", "%s · %d 首"), name, len(rows)))
 			o.playListStart(rows)
 			o.redraw()
@@ -1791,7 +1824,7 @@ func (o *Media) openArtistAlbums(id int64, label string) {
 		open()
 		return
 	}
-	go func() {
+	o.app.goSafe("load artist albums", func() {
 		albums, err := o.client.ArtistAlbums(id)
 		o.app.enqueueAction(func() {
 			if err != nil {
@@ -1813,7 +1846,7 @@ func (o *Media) openArtistAlbums(id int64, label string) {
 			load.loaded = true
 			open()
 		})
-	}()
+	})
 }
 
 // sortLevel orders one level of entries by the active sort mode and returns
@@ -1978,10 +2011,14 @@ func (o *Media) cycleNameDisplayMode() {
 	o.sortDisplayTimer = 0
 }
 
-// moveCursor wraps the cursor inside the current level and wakes the preview
-// load of the playlist folder under it.
+// moveCursor moves the cursor one row inside the current level and wakes the
+// preview load of the playlist folder under it. A search screen level stops at
+// the first and the last row: the loaded last row of a paged result is not its
+// true end. Every other level wraps around.
 //
-// moveCursor 让光标在当前层内循环移动，并触发光标处歌单文件夹的预览加载。
+// moveCursor 把光标在当前层内移动一行。它触发光标处歌单文件夹的预览加载。
+// 搜索屏的层在首行与末行停住，因为分页结果已载的末行不是真正的最后行。
+// 其他层循环移动。
 func (o *Media) moveCursor(delta int) {
 	o.status = ""
 	if len(o.levels) == 0 {
@@ -1991,7 +2028,11 @@ func (o *Media) moveCursor(delta int) {
 	if len(level.entries) == 0 {
 		return
 	}
-	level.cursor = (level.cursor + delta + len(level.entries)) % len(level.entries)
+	if level.isSearch || level.searchGroup {
+		level.cursor = min(max(level.cursor+delta, 0), len(level.entries)-1)
+	} else {
+		level.cursor = (level.cursor + delta + len(level.entries)) % len(level.entries)
+	}
 	if level.isSearch {
 		if entry, ok := o.cursorEntry(); ok && entry.kind == mediaEntrySearchCat {
 			o.searchType = entry.searchType
@@ -2000,7 +2041,6 @@ func (o *Media) moveCursor(delta int) {
 	}
 	o.prefetchPreview()
 	o.warmCursorEntry()
-	o.maybePageSearch(level)
 }
 
 // previewListing returns the cached listing of one local directory for the
@@ -2019,7 +2059,7 @@ func (o *Media) previewListing(path string) ([]mediaEntry, bool) {
 	if !o.previewBusy[path] {
 		o.previewBusy[path] = true
 		needMtime := o.sortMode != 0
-		go func() {
+		o.app.goSafe("preview listing", func() {
 			entries := localEntries(path, needMtime)
 			o.app.enqueueAction(func() {
 				o.previewBusy[path] = false
@@ -2029,7 +2069,7 @@ func (o *Media) previewListing(path string) ([]mediaEntry, bool) {
 				o.previewListings[path] = entries
 				o.app.requestRedraw()
 			})
-		}()
+		})
 	}
 	return []mediaEntry{{name: uiText("Loading...", "加载中..."), kind: mediaEntryLoading}}, true
 }
@@ -2129,7 +2169,7 @@ func (o *Media) loadEntityRows(entry mediaEntry, take func(string, []mediaEntry,
 		return
 	}
 	load.flight = true
-	go func() {
+	o.app.goSafe("load album songs", func() {
 		var name string
 		var songs []ncm.SongItem
 		var err error
@@ -2162,7 +2202,7 @@ func (o *Media) loadEntityRows(entry mediaEntry, take func(string, []mediaEntry,
 			}
 			o.app.requestRedraw()
 		})
-	}()
+	})
 }
 
 // escapeBack steps one level outward and reports whether a step happened.
@@ -2170,16 +2210,16 @@ func (o *Media) loadEntityRows(entry mediaEntry, take func(string, []mediaEntry,
 //
 // escapeBack 向外退回一层，并报告是否发生了退回。歌单编辑模式下先退出该模式。
 func (o *Media) escapeBack() bool {
+	if o.searchMode == searchFilter {
+		o.closeFilterInput()
+		return true
+	}
 	if o.pickMode {
 		o.exitPickMode()
 		return true
 	}
 	if o.editMode {
 		o.exitEditMode()
-		return true
-	}
-	if o.searchMode == searchFilter {
-		o.closeFilterInput()
 		return true
 	}
 	if o.searchMode != searchNone {
@@ -2268,7 +2308,7 @@ func (o *Media) runCursor() {
 			o.startLogin()
 		}
 	case mediaEntrySong, mediaEntryLocalFile:
-		o.playEntry(entry)
+		o.playEntry(entry, levelSongSource(*o.currentLevel()))
 	case mediaEntrySearchCat:
 		o.pushSearchCategory(entry.searchType)
 	case mediaEntryArtist:
@@ -2316,17 +2356,7 @@ func (o *Media) pushPlaylists(entry mediaEntry) {
 		o.setStatus(uiText("No playlists", "暂无歌单"))
 		return
 	}
-	likedID := int64(0)
-	if liked := o.index.LikedPlaylist(); liked != nil {
-		likedID = liked.id
-	}
-	entries := make([]mediaEntry, 0, len(playlists))
-	for _, pl := range playlists {
-		if pl.id == likedID {
-			continue
-		}
-		entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned})
-	}
+	entries := o.accountPlaylistEntries()
 	level := mediaLevel{title: entry.name, accountList: true}
 	level.setLevelEntries(entries)
 	o.restoreBrowse(&level)
@@ -2454,14 +2484,14 @@ func (o *Media) pushLocalLevel(entry mediaEntry) {
 	o.queueBrowse(&level)
 	o.levels = append(o.levels, level)
 	slots := []localLevelScan{{index: len(o.levels) - 1, dirPath: entry.path, needMtime: o.sortMode != 0}}
-	go func() {
+	o.app.goSafe("scan local level", func() {
 		scanLocalLevels(slots)
 		o.app.enqueueAction(func() {
 			if o.applyLocalLevelScans(slots) {
 				o.redraw()
 			}
 		})
-	}()
+	})
 }
 
 // refreshLocalLevels re-reads the visible local directory levels on the
@@ -2564,7 +2594,7 @@ func (o *Media) enterLoaded(title string, pl idxPlaylist, replace bool, readonly
 		o.warmCursorEntry()
 		return
 	}
-	o.replacePlaylistWith(entries)
+	o.replacePlaylistWith(entries, songSource{PlaylistID: pl.id})
 	o.setStatus(fmt.Sprintf(uiText("%s · %d songs", "%s · %d 首"), pl.name, len(pl.tracks)))
 	o.playListStart(entries)
 }
@@ -2573,7 +2603,7 @@ func (o *Media) enterLoaded(title string, pl idxPlaylist, replace bool, readonly
 // paths of the songs in display order.
 //
 // replacePlaylistWith 清空播放列表，按显示顺序用歌曲的占位路径填充。
-func (o *Media) replacePlaylistWith(entries []mediaEntry) {
+func (o *Media) replacePlaylistWith(entries []mediaEntry, source songSource) {
 	paths := make([]string, 0, len(entries))
 	seen := make(map[string]bool, len(entries))
 	for _, entry := range entries {
@@ -2582,6 +2612,7 @@ func (o *Media) replacePlaylistWith(entries []mediaEntry) {
 		}
 		seen[entry.track.path] = true
 		paths = append(paths, entry.track.path)
+		RememberSongSource(entry.track.path, source)
 	}
 	o.commitPlaylist(paths)
 }
@@ -2613,9 +2644,9 @@ func (o *Media) toggleCursor() {
 	}
 	switch entry.kind {
 	case mediaEntrySong:
-		o.toggleTracks([]idxTrack{entry.track})
+		o.toggleTracks([]idxTrack{entry.track}, levelSongSource(*o.currentLevel()))
 	case mediaEntryLocalFile:
-		o.togglePaths([]string{entry.path})
+		o.togglePaths([]string{entry.path}, levelSongSource(*o.currentLevel()))
 	case mediaEntryPlaylist:
 		pl := o.index.Playlist(entry.trackID)
 		if pl == nil || !pl.loaded {
@@ -2623,9 +2654,9 @@ func (o *Media) toggleCursor() {
 			o.prefetchPreview()
 			return
 		}
-		o.toggleTracks(pl.tracks)
+		o.toggleTracks(pl.tracks, songSource{PlaylistID: entry.trackID})
 	case mediaEntryLocalRoot, mediaEntryLocalDir:
-		o.togglePaths(o.collectSongsSorted(entry.path))
+		o.togglePaths(o.collectSongsSorted(entry.path), songSource{DirPath: entry.path})
 	}
 }
 
@@ -2645,22 +2676,22 @@ func (o *Media) toggleLevel() {
 		}
 	}
 	if len(tracks) > 0 {
-		o.toggleTracks(tracks)
+		o.toggleTracks(tracks, levelSongSource(*level))
 	}
 	if len(paths) > 0 {
-		o.togglePaths(paths)
+		o.togglePaths(paths, levelSongSource(*level))
 	}
 }
 
 // toggleTracks flips the playlist membership of a batch of tracks.
 //
 // toggleTracks 切换一批曲目在播放列表中的状态。
-func (o *Media) toggleTracks(tracks []idxTrack) {
+func (o *Media) toggleTracks(tracks []idxTrack, source songSource) {
 	paths := make([]string, 0, len(tracks))
 	for _, track := range tracks {
 		paths = append(paths, track.path)
 	}
-	o.togglePaths(paths)
+	o.togglePaths(paths, source)
 }
 
 // togglePaths flips the playlist membership of a batch of paths: when every
@@ -2669,7 +2700,7 @@ func (o *Media) toggleTracks(tracks []idxTrack) {
 //
 // togglePaths 切换一批路径在播放列表中的状态：全部在内则全部移出，
 // 否则追加缺失的路径。
-func (o *Media) togglePaths(paths []string) {
+func (o *Media) togglePaths(paths []string, source songSource) {
 	o.status = ""
 	set := o.playlistSet()
 	allIn := len(paths) > 0
@@ -2687,6 +2718,7 @@ func (o *Media) togglePaths(paths []string) {
 		}
 		if !set[path] {
 			updated = append(updated, path)
+			RememberSongSource(path, source)
 		}
 	}
 	o.commitPlaylist(updated)

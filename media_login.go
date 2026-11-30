@@ -17,7 +17,7 @@ func (o *Media) startLogin() {
 	o.qrMessage = uiText("Requesting QR code...", "正在获取二维码...")
 	o.qrPolled = time.Now()
 	o.redraw()
-	go func() {
+	o.app.goSafe("login qr", func() {
 		key, err := o.client.LoginQRKey()
 		o.app.enqueueAction(func() {
 			if o.view != onlineViewQR {
@@ -40,7 +40,7 @@ func (o *Media) startLogin() {
 			o.qrPolled = time.Now()
 			o.redraw()
 		})
-	}()
+	})
 }
 
 // qrExpires returns the expiry moment of the current QR code.
@@ -75,13 +75,13 @@ func (o *Media) Tick() {
 	o.qrPolling = true
 	o.qrPolled = time.Now()
 	key := o.qrKey
-	go func() {
+	o.app.goSafe("login poll", func() {
 		code, err := o.client.LoginQRCheck(key)
 		o.app.enqueueAction(func() {
 			o.qrPolling = false
 			o.applyQRCode(code, err)
 		})
-	}()
+	})
 }
 
 // applyQRCode updates the login view from a poll result.

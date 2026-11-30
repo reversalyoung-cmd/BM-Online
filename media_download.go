@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,21 +36,36 @@ type mediaDownloader struct {
 
 	app    *App
 	client *ncm.Client
-	fetch  func(downloadTask) (string, bool, error)
+	ctx    context.Context
+	cancel context.CancelFunc
+	fetch  func(context.Context, downloadTask) (string, bool, error)
 	onItem func()
 	onDone func(done, failed, nocover int)
 }
 
 // newMediaDownloader creates a downloader bound to one app. The callback
 // fields run on the download goroutine and must reach the UI thread
-// themselves.
+// themselves. The context bounds the whole queue: stop cancels the running
+// download and drops the rest.
 //
 // newMediaDownloader 创建绑定到一个应用的下载器。回调字段在下载协程上执行，
-// 上 UI 线程由回调自己负责。
+// 上 UI 线程由回调自己负责。上下文覆盖整个队列：stop 取消在途下载并丢弃其余。
 func newMediaDownloader(app *App, client *ncm.Client) *mediaDownloader {
-	d := &mediaDownloader{app: app, client: client}
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &mediaDownloader{app: app, client: client, ctx: ctx, cancel: cancel}
 	d.fetch = d.fetchOne
 	return d
+}
+
+// stop cancels the running download and drops the queued tasks, so a quit
+// never waits on the network.
+//
+// stop 取消在途下载并丢弃排队任务，退出不等网络。
+func (d *mediaDownloader) stop() {
+	d.cancel()
+	d.mu.Lock()
+	d.tasks = nil
+	d.mu.Unlock()
 }
 
 // start queues download tasks and starts the queue when it is idle.
@@ -66,7 +82,7 @@ func (d *mediaDownloader) start(tasks []downloadTask) {
 	d.running = true
 	d.mu.Unlock()
 	if !wasRunning {
-		go d.run()
+		goSafe("download queue", d.run)
 	}
 }
 
@@ -82,9 +98,11 @@ func (d *mediaDownloader) progress() (done, total int) {
 }
 
 // run downloads the queued songs one at a time until the queue is empty, then
-// resets the counters and reports the summary.
+// resets the counters and reports the summary. A cancelled queue stops on the
+// spot without counting the interrupted song as a failure.
 //
 // run 依次下载排队的歌曲直到队列清空，随后重置计数并上报汇总。
+// 被取消的队列当场停下，被打断的歌不计为失败。
 func (d *mediaDownloader) run() {
 	base := time.Now()
 	for {
@@ -103,7 +121,14 @@ func (d *mediaDownloader) run() {
 		d.tasks = d.tasks[1:]
 		d.mu.Unlock()
 
-		name, coverMissing, err := d.fetch(task)
+		name, coverMissing, err := d.fetch(d.ctx, task)
+		if d.ctx.Err() != nil {
+			d.mu.Lock()
+			d.running = false
+			d.total, d.done, d.failed, d.nocover = 0, 0, 0, 0
+			d.mu.Unlock()
+			return
+		}
 		d.mu.Lock()
 		if err != nil {
 			d.failed++
@@ -131,10 +156,10 @@ func (d *mediaDownloader) run() {
 //
 // fetchOne 把一首歌下载进它的目录，写入元数据与封面。
 // 第二个结果报告封面是否缺失。
-func (d *mediaDownloader) fetchOne(task downloadTask) (string, bool, error) {
+func (d *mediaDownloader) fetchOne(ctx context.Context, task downloadTask) (string, bool, error) {
 	song := task.track.songItem()
 	level := ncm.BestLevel(d.client, song.ID)
-	return ncm.DownloadTrack(d.client, song, level, task.folder, GlobalConfig.Online.NameFormat)
+	return ncm.DownloadTrack(ctx, d.client, song, level, task.folder, GlobalConfig.Online.NameFormat)
 }
 
 // setFileOrderTime assigns the modification time that keeps the playlist

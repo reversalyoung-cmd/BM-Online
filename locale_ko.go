@@ -44,6 +44,7 @@ var localeKo = map[string]string{
 	"Loading...":                 "불러오는 중...",
 	"Loading: ":                  "불러오는 중: ",
 	"Local Music":                "로컬 음악",
+	"Locate in Media":            "미디어에서 찾기",
 	"Log Out (%s)":               "로그아웃 (%s)",
 	"Logged in":                  "로그인됨",
 	"Logged out":                 "로그아웃됨",

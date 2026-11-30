@@ -30,6 +30,9 @@ func TestDefaultConfigParses(t *testing.T) {
 	if config.App.NavColumnWidth != 36 {
 		t.Fatalf("nav_column_width = %d, want 36", config.App.NavColumnWidth)
 	}
+	if got := config.Keymap.Player.LocateSong; len(got) != 1 || got[0] != "alt+h" {
+		t.Fatalf("LocateSong = %v, want [alt+h]", got)
+	}
 }
 
 // TestMigrateConfigContent checks that a configuration written before the
@@ -325,6 +328,40 @@ func TestUpdateConfigFileDropsColumnRatio(t *testing.T) {
 	}
 	if got, _, _ := sectionValue(lines, "[app]", "nav_column_width"); got != "36" {
 		t.Fatalf("nav_column_width = %s, want 36", got)
+	}
+	if err := updateConfigFile(path); err != nil {
+		t.Fatalf("second config update failed: %v", err)
+	}
+	again, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(again) != string(data) {
+		t.Fatalf("the second update rewrote the config:\n%s", again)
+	}
+}
+
+// TestUpdateConfigFileAddsLocateSong checks that an old config file gains the
+// locate key of the player page once, and that a second update leaves the file
+// alone.
+//
+// TestUpdateConfigFileAddsLocateSong 检查旧配置文件补上播放页的定位键，
+// 再次更新不改动文件。
+func TestUpdateConfigFileAddsLocateSong(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[keymap.player]\n    TogglePause = [\"space\"]\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigFile(path); err != nil {
+		t.Fatalf("config update failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(data), "\n")
+	if got, _, _ := sectionValue(lines, "[keymap.player]", "LocateSong"); got != "[\"alt+h\"]" {
+		t.Fatalf("LocateSong = %s, want [\"alt+h\"]", got)
 	}
 	if err := updateConfigFile(path); err != nil {
 		t.Fatalf("second config update failed: %v", err)

@@ -507,7 +507,7 @@ func (p *PlayerPage) loadLyricsFor(songPath string) {
 			seconds = int(player.streamer.Len()) / rate
 		}
 	}
-	go func() {
+	p.app.goSafe("load lyrics", func() {
 		var doc ncm.Lyrics
 		var err error
 		if song, ok := onlineMetaFor(songPath); ok {
@@ -528,7 +528,7 @@ func (p *PlayerPage) loadLyricsFor(songPath string) {
 			p.lyrics.synced = doc.Synced
 			p.app.refreshCurrentView()
 		})
-	}()
+	})
 }
 
 // loadSongLyrics returns the lyrics of an online song, preferring the cache so

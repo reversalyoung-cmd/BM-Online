@@ -42,6 +42,7 @@ var localeJa = map[string]string{
 	"Loading...":                 "読み込み中...",
 	"Loading: ":                  "読み込み中：",
 	"Local Music":                "ローカル音楽",
+	"Locate in Media":            "メディアで特定",
 	"Log Out (%s)":               "ログアウト（%s）",
 	"Logged in":                  "ログインしました",
 	"Logged out":                 "ログアウトしました",

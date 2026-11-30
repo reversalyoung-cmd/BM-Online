@@ -210,11 +210,13 @@ func isNetworkFailure(err error) bool {
 func (a *App) retrySongNetwork(again func()) {
 	gen := a.playGen
 	time.AfterFunc(networkRetryDelay, func() {
-		a.enqueueAction(func() {
-			if !a.isCurrentPlayGen(gen) {
-				return
-			}
-			again()
+		a.safeRun("network retry", func() {
+			a.enqueueAction(func() {
+				if !a.isCurrentPlayGen(gen) {
+					return
+				}
+				again()
+			})
 		})
 	})
 }
@@ -231,16 +233,15 @@ func (a *App) handlePlayFailure(songPath, message string) {
 	a.skipFailedSong(songPath)
 }
 
-// skipFailedSong starts the first playable playlist entry after the failed
-// one. Paths already marked corrupted and the failed path itself are passed
-// over, so a playlist full of broken songs ends in silence instead of a loop.
+// pickSkipCandidate returns the first playable playlist entry after the
+// failed one. Paths already marked corrupted, the failed path itself, the
+// current song and the path a skip already started for are passed over.
 //
-// skipFailedSong 从失败条目之后第一条可播放的歌开始播放。已标记损坏的路径与
-// 失败路径本身跳过，整份歌单都损坏时以静音收场而不是死循环。
-func (a *App) skipFailedSong(failedPath string) {
+// pickSkipCandidate 返回失败条目之后第一条可播放的歌。已标记损坏的路径、
+// 失败路径本身、当前歌与跳歌已启动的路径都跳过。
+func (a *App) pickSkipCandidate(failedPath string) (string, bool) {
 	if len(a.Playlist) == 0 {
-		a.stopPlaybackAndClear()
-		return
+		return "", false
 	}
 	start := 0
 	if idx := slices.Index(a.Playlist, failedPath); idx >= 0 {
@@ -248,13 +249,29 @@ func (a *App) skipFailedSong(failedPath string) {
 	}
 	for i := range a.Playlist {
 		cand := a.Playlist[(start+i)%len(a.Playlist)]
-		if cand == failedPath || cand == a.currentSongPath || a.IsFileCorrupted(cand) {
+		if cand == failedPath || cand == a.currentSongPath || cand == a.pendingSongPath || a.IsFileCorrupted(cand) {
 			continue
 		}
-		a.PlaySongWithSwitchAndRender(cand, false, false)
+		return cand, true
+	}
+	return "", false
+}
+
+// skipFailedSong starts the first playable playlist entry after the failed
+// one. Paths already marked corrupted, the failed path itself and the path a
+// skip already started for are passed over, so a playlist full of broken
+// songs ends in silence instead of a loop.
+//
+// skipFailedSong 从失败条目之后第一条可播放的歌开始播放。已标记损坏的路径、
+// 失败路径本身与跳歌已启动的路径都跳过，整份歌单都损坏时以静音收场而不是死循环。
+func (a *App) skipFailedSong(failedPath string) {
+	cand, ok := a.pickSkipCandidate(failedPath)
+	if !ok {
+		a.stopPlaybackAndClear()
 		return
 	}
-	a.stopPlaybackAndClear()
+	a.pendingSongPath = cand
+	a.PlaySongWithSwitchAndRender(cand, false, false)
 }
 
 // nextPlayGen starts a new play generation. Every async install remembers its
@@ -286,7 +303,7 @@ func (a *App) isCurrentPlayGen(gen int) bool {
 func (a *App) decodeLocalAsync(songPath string, switchToPlayer, forceRender, recordHistory, notify bool) {
 	gen := a.nextPlayGen()
 	token := a.pauseForSwitch()
-	go func() {
+	a.goSafe("decode local song", func() {
 		streamer, format, err := decodeAudioFile(songPath)
 		a.enqueueAction(func() {
 			if !a.isCurrentPlayGen(gen) {
@@ -306,7 +323,7 @@ func (a *App) decodeLocalAsync(songPath string, switchToPlayer, forceRender, rec
 				a.handlePlayFailure(songPath, uiText("Playback failed: ", "播放失败：")+playErr.Error())
 			}
 		})
-	}()
+	})
 }
 
 // onSongCached returns the hook that fires when the cache of one song holds
@@ -413,7 +430,7 @@ const (
 // newStreamWarmer 启动预热工作协程。
 func newStreamWarmer(a *App) *streamWarmer {
 	w := &streamWarmer{requests: make(chan string, 1), quit: make(chan struct{}), app: a, client: a.ncmClient, index: a.onlineIndex}
-	go w.loop()
+	goSafe("stream warmer", w.loop)
 	return w
 }
 
@@ -580,7 +597,7 @@ func (a *App) takeWarmedStream(path string) (beep.StreamSeekCloser, beep.Format,
 // when it is missing.
 //
 // playEntry 播放一首歌曲行，缺失时先加入当前播放列表。
-func (o *Media) playEntry(entry mediaEntry) {
+func (o *Media) playEntry(entry mediaEntry, source songSource) {
 	path := entry.path
 	if entry.kind == mediaEntrySong {
 		path = entry.track.path
@@ -588,6 +605,7 @@ func (o *Media) playEntry(entry mediaEntry) {
 	if path == "" {
 		return
 	}
+	RememberSongSource(path, source)
 	set := o.playlistSet()
 	if !set[path] {
 		updated := append(append([]string(nil), o.app.Playlist...), path)
@@ -663,7 +681,7 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 	gen := a.nextPlayGen()
 	token := a.pauseForSwitch()
 	a.onlineStatus(uiText("Connecting: ", "连接中：") + song.Artists + " - " + song.Name)
-	go func() {
+	a.goSafe("stream online song", func() {
 		a.covers.request(song, placeholder, coverPriPlaying)
 		dec, format, ok := a.takeWarmedStream(placeholder)
 		var err error
@@ -687,7 +705,6 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 					})
 					return
 				}
-				a.markOnlineFailure(placeholder)
 				a.handlePlayFailure(placeholder, uiText("Connection failed: ", "连接失败：")+err.Error())
 				return
 			}
@@ -697,7 +714,7 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 				a.handlePlayFailure(placeholder, uiText("Playback failed: ", "播放失败：")+playErr.Error())
 			}
 		})
-	}()
+	})
 }
 
 // startOnlineAdvance streams the next playlist entry when the queue already
@@ -724,7 +741,7 @@ func (a *App) startOnlineAdvance(path string) {
 		return
 	}
 	a.onlineStatus(uiText("Connecting: ", "连接中：") + song.Artists + " - " + song.Name)
-	go func() {
+	a.goSafe("online advance", func() {
 		a.covers.request(song, path, coverPriPlaying)
 		dec, format, ok := a.takeWarmedStream(path)
 		var err error
@@ -747,7 +764,6 @@ func (a *App) startOnlineAdvance(path string) {
 					a.retrySongNetwork(func() { a.startOnlineAdvance(path) })
 					return
 				}
-				a.markOnlineFailure(path)
 				a.handlePlayFailure(path, uiText("Connection failed: ", "连接失败：")+err.Error())
 				return
 			}
@@ -758,5 +774,5 @@ func (a *App) startOnlineAdvance(path string) {
 			}
 			a.player.queue.armNext(a.wrapDeviceRate(dec, format), path)
 		})
-	}()
+	})
 }

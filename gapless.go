@@ -347,7 +347,7 @@ func (a *App) reloadCurrentSong() {
 		return
 	}
 	a.onlineStatus(uiText("Reloading: ", "重新加载：") + filepath.Base(path))
-	go func() {
+	a.goSafe("reload song", func() {
 		dec, format, err := a.decodeAudioSource(path)
 		a.enqueueAction(func() {
 			if err != nil {
@@ -358,7 +358,7 @@ func (a *App) reloadCurrentSong() {
 				l.Warnf("重新安装失败：%v", err)
 			}
 		})
-	}()
+	})
 }
 
 // computeNextPath determines which song follows currentPath under the active
@@ -444,51 +444,44 @@ func (a *App) prepareNextIfNeeded(pos, total int) {
 		return
 	}
 
-	go func() {
+	a.goSafe("prepare next song", func() {
 		dec, format, err := a.decodeAudioSource(path)
-		if err != nil {
-			a.enqueueAction(func() {
+		if err == nil {
+			if song, ok := a.onlineSongFor(path); ok {
+				a.covers.request(song, path, coverPriUpcoming)
+			}
+		}
+		a.enqueueAction(func() {
+			a.pendingMu.Lock()
+			stale := token != a.pendingToken
+			a.pendingPreparing = false
+			a.pendingMu.Unlock()
+			if err != nil {
 				if !isNetworkFailure(err) {
 					a.MarkFileAsCorrupted(path)
 				}
-				a.pendingMu.Lock()
-				a.pendingPreparing = false
-				a.pendingMu.Unlock()
-			})
-			return
-		}
-
-		if song, ok := a.onlineSongFor(path); ok {
-			a.covers.request(song, path, coverPriUpcoming)
-		}
-		a.pendingMu.Lock()
-		if token != a.pendingToken {
-			a.pendingMu.Unlock()
-			dec.Close()
-			return
-		}
-		a.pendingPreparing = false
-		if a.player != nil && a.player.queue == q {
+				return
+			}
+			if stale || a.player == nil || a.player.queue != q {
+				dec.Close()
+				return
+			}
 			q.setNext(a.wrapDeviceRate(dec, format), path)
-			a.pendingMu.Unlock()
-			return
-		}
-		dec.Close()
-		a.pendingMu.Unlock()
-	}()
+		})
+	})
 }
 
 // armQueueExhaust wires the queue's exhaust callback so the fallback advance
-// starts immediately instead of waiting up to one UI tick. The send is
-// non-blocking; the tick safety net remains as a fallback.
+// starts immediately instead of waiting up to one UI tick. The hand-off never
+// waits: the audio thread only appends when the pump lock is free, and the
+// tick safety net remains as a fallback.
 //
 // armQueueExhaust 接上队列的耗尽回调，使兜底推进立即启动而非等待最多一个
-// UI tick。发送为非阻塞；tick 安全网仍作兜底。
+// UI tick。交接从不等待：音频线程只在泵锁空闲时追加，tick 安全网仍作兜底。
 func (a *App) armQueueExhaust(q *gaplessQueue) {
 	q.onExhausted = func() {
-		select {
-		case a.actionQueue <- a.handleAutoAdvance:
-		default:
+		if a.actions != nil {
+			a.actions.tryPush(a.handleAutoAdvance)
 		}
 	}
 }
@@ -547,18 +540,20 @@ func (a *App) handleAutoAdvance() {
 		a.stopPlaybackAndClear()
 		return
 	}
-	if !fileExists(nextPath) {
-		if _, known := a.onlineSongFor(nextPath); known {
-			a.startOnlineAdvance(nextPath)
-			return
-		}
-	}
-
 	var dec beep.StreamSeekCloser
 	var format beep.Format
 	tried := map[string]bool{a.currentSongPath: true}
 	for range len(a.Playlist) + 1 {
 		tried[nextPath] = true
+		if a.IsFileCorrupted(nextPath) {
+			np, ok2 := a.computeNextPath(nextPath)
+			if !ok2 || tried[np] {
+				dec = nil
+				break
+			}
+			nextPath = np
+			continue
+		}
 		if !fileExists(nextPath) {
 			if _, known := a.onlineSongFor(nextPath); known {
 				a.startOnlineAdvance(nextPath)

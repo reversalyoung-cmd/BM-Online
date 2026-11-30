@@ -13,20 +13,127 @@ import (
 //
 // StorageData 保存存储在 storage.json 文件中的数据。
 type StorageData struct {
-	LibraryPath         string   `json:"library_path"`
-	Playlist            []string `json:"playlist"`
-	PlayHistory         []string `json:"play_history"`
-	CurrentSong         *string  `json:"current_song,omitempty"`
-	Volume              *float64 `json:"volume,omitempty"`
-	PlaybackRate        *float64 `json:"playback_rate,omitempty"`
-	PlayMode            *int     `json:"play_mode,omitempty"`
-	Sort                *int     `json:"sort,omitempty"`
-	LyricsOpen          *bool    `json:"lyrics_open,omitempty"`
-	TransOpen           *bool    `json:"trans_open,omitempty"`
-	NameDisplayLibrary  *int     `json:"name_display_library,omitempty"`
-	NameDisplayPlaylist *int     `json:"name_display_playlist,omitempty"`
-	Page                *int     `json:"page,omitempty"`
-	OverrideLayout      *int     `json:"override_layout,omitempty"`
+	LibraryPath         string                `json:"library_path"`
+	Playlist            []string              `json:"playlist"`
+	PlayHistory         []string              `json:"play_history"`
+	SongSources         map[string]songSource `json:"song_sources,omitempty"`
+	CurrentSong         *string               `json:"current_song,omitempty"`
+	Volume              *float64              `json:"volume,omitempty"`
+	PlaybackRate        *float64              `json:"playback_rate,omitempty"`
+	PlayMode            *int                  `json:"play_mode,omitempty"`
+	Sort                *int                  `json:"sort,omitempty"`
+	LyricsOpen          *bool                 `json:"lyrics_open,omitempty"`
+	TransOpen           *bool                 `json:"trans_open,omitempty"`
+	NameDisplayLibrary  *int                  `json:"name_display_library,omitempty"`
+	NameDisplayPlaylist *int                  `json:"name_display_playlist,omitempty"`
+	Page                *int                  `json:"page,omitempty"`
+	OverrideLayout      *int                  `json:"override_layout,omitempty"`
+}
+
+// songSource names the tree level one playlist entry came from: the playlist
+// id for an online song, the directory path for a local one. An empty source
+// marks an entry that joined the playlist outside any stable tree level.
+//
+// songSource 记录播放列表条目来自的树层：在线歌曲记歌单 id，本地歌曲记目录路径。
+// 空来源标记在稳定树层之外加入播放列表的条目。
+type songSource struct {
+	PlaylistID int64  `json:"playlist_id,omitempty"`
+	DirPath    string `json:"dir_path,omitempty"`
+}
+
+var (
+	songSourceMu sync.RWMutex
+	songSources  = make(map[string]songSource)
+)
+
+// RememberSongSource records the tree level one playlist path came from. An
+// empty source records nothing and keeps any earlier record.
+//
+// RememberSongSource 记录一个播放列表路径来自的树层。空来源不记录，
+// 保留早先的记录。
+func RememberSongSource(path string, source songSource) {
+	if source == (songSource{}) {
+		return
+	}
+	songSourceMu.Lock()
+	defer songSourceMu.Unlock()
+	songSources[path] = source
+}
+
+// SongSourceFor returns the recorded tree level of one playlist path.
+//
+// SongSourceFor 返回一个播放列表路径记录的树层。
+func SongSourceFor(path string) (songSource, bool) {
+	songSourceMu.RLock()
+	defer songSourceMu.RUnlock()
+	source, ok := songSources[path]
+	return source, ok
+}
+
+// PruneSongSources drops the sources of paths that left the playlist.
+//
+// PruneSongSources 清除已离开播放列表的路径的来源。
+func PruneSongSources(playlist []string) {
+	songSourceMu.Lock()
+	defer songSourceMu.Unlock()
+	keep := make(map[string]bool, len(playlist))
+	for _, path := range playlist {
+		keep[path] = true
+	}
+	for path := range songSources {
+		if !keep[path] {
+			delete(songSources, path)
+		}
+	}
+}
+
+// snapshotSongSources copies the recorded tree levels with storage-relative
+// keys and directory paths.
+//
+// snapshotSongSources 复制来源记录，键与目录路径转为存储用的相对路径。
+func snapshotSongSources(libraryPath string) map[string]songSource {
+	songSourceMu.RLock()
+	defer songSourceMu.RUnlock()
+	if len(songSources) == 0 {
+		return nil
+	}
+	out := make(map[string]songSource, len(songSources))
+	for path, source := range songSources {
+		stored := songSource{PlaylistID: source.PlaylistID}
+		if source.DirPath != "" {
+			stored.DirPath = storedPath(libraryPath, source.DirPath)
+		}
+		out[storedPath(libraryPath, path)] = stored
+	}
+	return out
+}
+
+// LoadSongSources restores the recorded tree levels of the playlist entries
+// from the storage.json file. Paths come back relative to the library root.
+//
+// LoadSongSources 从 storage.json 恢复播放列表条目的来源记录。
+// 路径转回基于音乐库根目录的绝对路径。
+func LoadSongSources(libraryPath string) {
+	songSourceMu.Lock()
+	defer songSourceMu.Unlock()
+	songSources = make(map[string]songSource)
+	if GlobalConfig.App.SessionMemory < 2 {
+		return
+	}
+	storageData, err := loadStorageData()
+	if err != nil {
+		return
+	}
+	for key, source := range storageData.SongSources {
+		path := key
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(libraryPath, path)
+		}
+		if source.DirPath != "" && !filepath.IsAbs(source.DirPath) {
+			source.DirPath = filepath.Join(libraryPath, source.DirPath)
+		}
+		songSources[path] = source
+	}
 }
 
 // getStoragePath returns the absolute path to the storage file.
@@ -97,7 +204,7 @@ var storageWriterStopped bool
 func init() {
 	go func() {
 		for job := range storageWriteQueue {
-			job()
+			safeRun("storage write", job)
 		}
 	}()
 }
@@ -289,6 +396,7 @@ func SavePlaylist(playlist []string, libraryPath string) {
 		}
 
 		storageData.Playlist = relativePlaylist
+		storageData.SongSources = snapshotSongSources(libraryPath)
 
 		if err := saveStorageData(storageData); err != nil {
 			return fmt.Errorf("could not save playlist data: %v\n\n无法保存播放列表数据: %v", err, err)

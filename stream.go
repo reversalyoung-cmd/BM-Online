@@ -201,21 +201,25 @@ type httpRangeStream struct {
 // newHTTPRangeStream opens a range stream over the given URL. total is the
 // file size reported by the API and must be positive. An upcoming stream
 // prefetches for a song that is not playing yet and yields the bandwidth to
-// the playing song while its buffer is thin.
+// the playing song while its buffer is thin. onCached runs once when the
+// cache holds every remaining byte of the song; the fetchers read it, so it
+// is fixed before they start.
 //
 // newHTTPRangeStream 在给定 URL 上打开范围流。total 是接口给出的文件大小，
 // 必须为正数。预取流为尚未播放的歌预下载，正在播的歌缓冲不足时让出带宽。
-func newHTTPRangeStream(url string, total int64, upcoming bool) *httpRangeStream {
+// onCached 在缓存装满剩余字节时运行一次；抓取协程会读它，因此在启动前定下。
+func newHTTPRangeStream(url string, total int64, upcoming bool, onCached func()) *httpRangeStream {
 	s := &httpRangeStream{
 		url:      url,
 		size:     total,
 		upcoming: upcoming,
 		chunks:   make(map[int64][]byte),
 		cancels:  make(map[int]context.CancelFunc),
+		onCached: onCached,
 	}
 	s.cond = sync.NewCond(&s.mu)
 	for lane := range streamParallelFetchers {
-		go s.fetchWorker(lane)
+		goSafe("stream fetcher", func() { s.fetchWorker(lane) })
 	}
 	return s
 }
@@ -321,16 +325,19 @@ func (s *httpRangeStream) cancelFetchersLocked() {
 }
 
 // refreshPriorityLocked reports the buffer state of a playing stream to the
-// bandwidth gate so the upcoming streams yield while it refills. The caller
-// must hold s.mu.
+// bandwidth gate so the upcoming streams yield while it refills. A stream in
+// its last threshold worth of bytes never reports thin: it has no refill to
+// win, and holding the gate would starve the next song that a finished song
+// cannot release before the handoff. The caller must hold s.mu.
 //
 // refreshPriorityLocked 向带宽闸报告正在播的流的缓冲状态，使其补足期间预取流
-// 让行。调用方必须持有 s.mu。
+// 让行。剩余字节不足一个阈值时从不报告缓冲不足：它没有补足可争，占住闸会让
+// 下一首挨饿，而播完的歌在交接前无法释放闸。调用方必须持有 s.mu。
 func (s *httpRangeStream) refreshPriorityLocked() {
 	if s.upcoming {
 		return
 	}
-	thin := s.bufferedAheadLocked() < streamPriorityThreshold
+	thin := s.bufferedAheadLocked() < streamPriorityThreshold && s.size-s.pos > streamPriorityThreshold
 	if thin == s.thinReported {
 		return
 	}
@@ -414,19 +421,26 @@ func (s *httpRangeStream) chunkDoneLocked(idx int64) bool {
 	return int64(len(chunk)) >= want
 }
 
-// windowEndLocked returns the end of the byte window the fetcher fills ahead
-// of the read position. A warm stream that nobody plays yet fetches only the
+// fetchAheadLocked returns how many bytes the fetchers fill ahead of the
+// read position. A warm stream that nobody plays yet fetches only the
 // opening bytes; the first read opens the full window. The caller must hold
 // s.mu.
 //
-// windowEndLocked 返回抓取器在读位置前方填充的字节窗口末端。还没人播放的
-// 预热流只抓开头字节，第一次读取才放开完整窗口。调用方必须持有 s.mu。
-func (s *httpRangeStream) windowEndLocked() int64 {
-	ahead := int64(streamReadAhead)
+// fetchAheadLocked 返回抓取器在读位置前方填充的字节数。还没人播放的预热流
+// 只抓开头字节，第一次读取才放开完整窗口。调用方必须持有 s.mu。
+func (s *httpRangeStream) fetchAheadLocked() int64 {
 	if !s.playing {
-		ahead = streamWarmAhead
+		return streamWarmAhead
 	}
-	return min(s.pos+ahead, s.size)
+	return streamReadAhead
+}
+
+// windowEndLocked returns the end of the byte window the fetcher fills ahead
+// of the read position. The caller must hold s.mu.
+//
+// windowEndLocked 返回抓取器在读位置前方填充的字节窗口末端。调用方必须持有 s.mu。
+func (s *httpRangeStream) windowEndLocked() int64 {
+	return min(s.pos+s.fetchAheadLocked(), s.size)
 }
 
 // windowStartLocked returns the first byte the chunk window keeps around the
@@ -440,30 +454,87 @@ func (s *httpRangeStream) windowStartLocked() int64 {
 	return 0
 }
 
-// claimSegmentLocked reports the byte range one fetcher streams next: the
-// first incomplete chunk of its file segment inside the window, up to the
-// segment end. Each fetcher owns one segment, so several points of the same
-// song buffer at once. The caller must hold s.mu.
+// laneSpanLocked returns the byte span one fetcher fills ahead of the read
+// position. Lane 0 starts at the read position and the rest split the
+// read-ahead window behind it, so the fetchers always work around the place
+// that plays now and a seek serves the sound from its target at once instead
+// of streaming from a segment head far behind it. The caller must hold s.mu.
 //
-// claimSegmentLocked 报告一个抓取器接下来传输的字节范围：其文件段内窗口里
-// 第一个未完成的块，到段末为止。每个抓取器负责一段，同一首歌可从多个位置
-// 同时缓冲。调用方必须持有 s.mu。
-func (s *httpRangeStream) claimSegmentLocked(lane int) (int64, int64, bool) {
-	last := (s.size + streamChunkSize - 1) / streamChunkSize
-	seg := (last + streamParallelFetchers - 1) / streamParallelFetchers
-	lo := int64(lane) * seg
-	hi := min(lo+seg, last)
-	lo = max(lo, s.windowStartLocked()/streamChunkSize)
-	hiEnd := s.windowEndLocked()/streamChunkSize + 1
-	if hi > hiEnd {
-		hi = hiEnd
+// laneSpanLocked 返回一个抓取器在读位置前方填充的字节区间。第 0 条从读位置
+// 开始，其余几条平分其后的预读窗口，抓取器因此总在当前播放处附近工作，
+// seek 立即从目标位置供数，而不是从远在后面的段头一路传过来。
+// 调用方必须持有 s.mu。
+func (s *httpRangeStream) laneSpanLocked(lane int) (int64, int64) {
+	from := s.pos
+	to := s.windowEndLocked()
+	if from >= to {
+		return to, to
 	}
+	span := (to - from + streamParallelFetchers - 1) / streamParallelFetchers
+	lo := from + int64(lane)*span
+	hi := min(lo+span, to)
+	if lo >= hi {
+		return to, to
+	}
+	return lo, hi
+}
+
+// behindSpanLocked returns the byte span one fetcher fills inside the window
+// kept behind the read position. Only the read-ahead window matters while a
+// song plays, so the fetchers turn to this part once nothing ahead waits, and
+// a backward seek then replays from the cache. The caller must hold s.mu.
+//
+// behindSpanLocked 返回一个抓取器在读位置后方保留窗口内的字节区间。播放期间
+// 只有预读窗口要紧，前方没有待抓数据后抓取器才转向这一段，向后跳转因此能
+// 从缓存重播。调用方必须持有 s.mu。
+func (s *httpRangeStream) behindSpanLocked(lane int) (int64, int64) {
+	from := s.windowStartLocked()
+	to := s.pos
+	if from >= to {
+		return to, to
+	}
+	span := (to - from + streamParallelFetchers - 1) / streamParallelFetchers
+	lo := from + int64(lane)*span
+	hi := min(lo+span, to)
+	if lo >= hi {
+		return to, to
+	}
+	return lo, hi
+}
+
+// claimSpanLocked reports the first incomplete chunk of one byte span, so a
+// fetcher streams from the head of its span and stops at the span end. The
+// caller must hold s.mu.
+//
+// claimSpanLocked 报告一个字节区间里第一个未完成的块，抓取器从其区间头部
+// 开始传输并在区间末端停下。调用方必须持有 s.mu。
+func (s *httpRangeStream) claimSpanLocked(from, to int64) (int64, int64, bool) {
+	if from >= to {
+		return 0, 0, false
+	}
+	lo := from / streamChunkSize
+	hi := (to + streamChunkSize - 1) / streamChunkSize
 	for idx := lo; idx < hi; idx++ {
 		if !s.chunkDoneLocked(idx) {
 			return idx * streamChunkSize, min((idx+1)*streamChunkSize, s.size), true
 		}
 	}
 	return 0, 0, false
+}
+
+// claimSegmentLocked reports the byte range one fetcher streams next: the
+// first incomplete chunk of its read-ahead span, then of its kept-behind span
+// once nothing ahead waits. Several points of the same song buffer at once,
+// all of them around the current read position. The caller must hold s.mu.
+//
+// claimSegmentLocked 报告一个抓取器接下来传输的字节范围：其预读区间内第一个
+// 未完成的块；前方没有待抓数据后转向后方区间。同一首歌从多个位置同时缓冲，
+// 且都在当前读位置附近。调用方必须持有 s.mu。
+func (s *httpRangeStream) claimSegmentLocked(lane int) (int64, int64, bool) {
+	if from, to, ok := s.claimSpanLocked(s.laneSpanLocked(lane)); ok {
+		return from, to, true
+	}
+	return s.claimSpanLocked(s.behindSpanLocked(lane))
 }
 
 // storeLocked appends streamed bytes into the chunk cache at the given
@@ -503,7 +574,7 @@ func (s *httpRangeStream) storeLocked(at int64, data []byte) {
 	if s.onCached != nil && s.bufferedAheadLocked() >= s.size-s.pos {
 		hook := s.onCached
 		s.onCached = nil
-		go hook()
+		goSafe("cached hook", hook)
 	}
 }
 
@@ -611,7 +682,9 @@ func (s *httpRangeStream) noteStall() bool {
 	if !s.stallSince.CompareAndSwap(0, time.Now().UnixNano()) {
 		return false
 	}
-	time.AfterFunc(stallGrace, func() { s.notifyStallIfStillWaiting() })
+	time.AfterFunc(stallGrace, func() {
+		safeRun("stream stall notice", func() { s.notifyStallIfStillWaiting() })
+	})
 	return true
 }
 
@@ -674,7 +747,9 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch 
 		return from, &httpStatusError{code: resp.StatusCode}
 	}
 	at := from
-	buf := make([]byte, 32*1024)
+	reader := newStallReader(resp.Body)
+	defer reader.close()
+	buf := make([]byte, streamReadBlock)
 	for {
 		s.mu.Lock()
 		stop := s.closed || s.epoch != epoch || at >= to || at >= s.windowEndLocked() || at < s.windowStartLocked()
@@ -685,7 +760,7 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch 
 		if s.upcoming {
 			s.waitBandwidth(epoch)
 		}
-		n, err := readStalled(resp.Body, buf)
+		n, err := reader.next(buf, streamStallTimeout)
 		if n > 0 {
 			s.mu.Lock()
 			if !s.closed {
@@ -703,57 +778,113 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch 
 	}
 }
 
-// readStalled fills one buffer from the body and aborts when no byte arrives
-// within the stall timeout. Every byte received resets the timeout, so a slow
-// but progressing network is never cut off while a true stall fails fast. One
-// goroutine runs the reads and reports each of them, so one call costs one
-// goroutine instead of one per read; a timed out call leaves that single
-// goroutine behind until the caller closes the body, which releases it at
-// once.
+// streamReadBlock is the size of one buffered read from a range response.
 //
-// readStalled 从响应体填充一个缓冲区，停顿时限内无字节到达时中止。每收到字节
-// 就重置时限，慢但有进展的网络不会被切断，真停顿则快速失败。读取由单个协程
-// 执行并逐次上报，一次调用只花一个协程，而不是每次读一个；超时的调用只留下
-// 这一个协程，调用方关闭响应体后它立即退出。
-func readStalled(body io.Reader, buf []byte) (int, error) {
-	type readResult struct {
-		n   int
-		err error
+// streamReadBlock 是从范围响应读入缓冲区的一次读取大小。
+const streamReadBlock = 32 * 1024
+
+// stallRead is one chunk the reading goroutine hands to the caller.
+//
+// stallRead 是读取协程交给调用方的一个数据块。
+type stallRead struct {
+	data []byte
+	err  error
+}
+
+// stallReader reads one response body on a single helper goroutine and
+// reports every read it made, so the caller can put a stall timeout on each
+// of them without starting a goroutine per call. Every byte received resets
+// the timeout, so a slow but progressing network is never cut off while a
+// true stall fails fast.
+//
+// stallReader 在单个辅助协程上读一个响应体并逐次上报，调用方因此能给每次读
+// 加停顿时限，而不必每次调用都起一个协程。每收到字节就重置时限，
+// 慢但有进展的网络不会被切断，真停顿则快速失败。
+type stallReader struct {
+	body      io.Reader
+	results   chan stallRead
+	abandoned chan struct{}
+	pending   []byte
+	once      sync.Once
+}
+
+// newStallReader starts the reading goroutine of one response body.
+//
+// newStallReader 启动一个响应体的读取协程。
+func newStallReader(body io.Reader) *stallReader {
+	r := &stallReader{
+		body:      body,
+		results:   make(chan stallRead, 1),
+		abandoned: make(chan struct{}),
 	}
-	ch := make(chan readResult, 1)
-	abandoned := make(chan struct{})
-	defer close(abandoned)
-	go func() {
-		off := 0
-		for off < len(buf) {
-			n, err := body.Read(buf[off:])
-			if n == 0 && err == nil {
-				err = io.ErrUnexpectedEOF
-			}
+	goSafe("stream read", r.loop)
+	return r
+}
+
+// loop reads the body until it ends and reports each read.
+//
+// loop 读到响应体结束，并上报每次读取。
+func (r *stallReader) loop() {
+	buf := make([]byte, streamReadBlock)
+	for {
+		n, err := r.body.Read(buf)
+		if n == 0 && err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		if n > 0 {
+			data := make([]byte, n)
+			copy(data, buf[:n])
 			select {
-			case ch <- readResult{n, err}:
-			case <-abandoned:
-				return
-			}
-			off += n
-			if err != nil {
+			case r.results <- stallRead{data: data}:
+			case <-r.abandoned:
 				return
 			}
 		}
-	}()
+		if err != nil {
+			select {
+			case r.results <- stallRead{err: err}:
+			case <-r.abandoned:
+			}
+			return
+		}
+	}
+}
+
+// next fills buf from the body and reports a stall when no byte arrives
+// within the timeout.
+//
+// next 从响应体填满 buf，超时内无字节到达时报告停顿。
+func (r *stallReader) next(buf []byte, timeout time.Duration) (int, error) {
 	total := 0
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	for total < len(buf) {
+		if len(r.pending) > 0 {
+			n := copy(buf[total:], r.pending)
+			r.pending = r.pending[n:]
+			total += n
+			continue
+		}
 		select {
-		case res := <-ch:
-			total += res.n
+		case res := <-r.results:
 			if res.err != nil {
 				return total, res.err
 			}
-		case <-time.After(streamStallTimeout):
+			r.pending = res.data
+			timer.Reset(timeout)
+		case <-timer.C:
 			return total, errStreamStall
 		}
 	}
 	return total, nil
+}
+
+// close releases the reading goroutine. A read still blocked on the body ends
+// when the caller closes the body.
+//
+// close 释放读取协程。仍阻塞在响应体上的读在调用方关闭响应体后结束。
+func (r *stallReader) close() {
+	r.once.Do(func() { close(r.abandoned) })
 }
 
 // bufferedStream wraps a decoded stream and fills sample chunks on a
@@ -771,6 +902,11 @@ type bufferedStream struct {
 	src      beep.StreamSeekCloser
 	resumeAt int64
 
+	primeTable  bool
+	primeAfter  int
+	primeQueued int64
+	primed      bool
+
 	mu        sync.Mutex
 	ch        chan [][2]float64
 	cur       [][2]float64
@@ -783,23 +919,58 @@ type bufferedStream struct {
 	done      chan struct{}
 	wantPos   int
 	fillPos   int
+	seeking   bool
 	finishMu  sync.Mutex
 	stopped   bool
 	srcMu     sync.Mutex
 }
 
 // streamResumeBuffer is how much audio the buffer must hold again before
-// playback resumes after a stall.
+// playback resumes after a stall. A seek keeps the same threshold, so this is
+// also how much audio a jump answers with.
 //
-// streamResumeBuffer 是停顿后恢复播放所需的缓冲量。
-const streamResumeBuffer = 2 * time.Second
+// streamResumeBuffer 是停顿后恢复播放所需的缓冲量。seek 用同一个阈值，
+// 因此它也是跳转后重新出声所需的音频量。
+const streamResumeBuffer = 500 * time.Millisecond
+
+// streamSeekWait bounds how long a seek waits for the fill goroutine of the
+// old position to stop. A fill parked on the network would otherwise hold the
+// hand lock forever and swallow every later seek.
+//
+// streamSeekWait 限制一次跳转等待旧位置填充协程停下的时长。卡在网络上的填充
+// 否则会永久占着交接锁，吞掉之后的所有跳转。
+const streamSeekWait = 500 * time.Millisecond
+
+// primeSeekTableDelay is how much audio plays before the decoder builds its
+// seek table in the background. A FLAC stream without a seek table otherwise
+// re-reads the whole song on its first seek.
+//
+// 这是播放多久之后解码器在后台预建定位表。没有定位表的 FLAC 流
+// 第一次跳转时本来要重读整首歌。
+const primeSeekTableDelay = 3 * time.Second
+
+// primeSeekTableBuffered is how much audio must already wait in the buffer
+// before the table build starts. The build reads the whole song, so the sound
+// needs a deep cushion to play from meanwhile.
+//
+// 这是开始预建定位表前缓冲里必须已积压的音频量。建表会读整首歌，
+// 声音因此需要足够深的垫底。
+const primeSeekTableBuffered = 8 * time.Second
 
 // newBufferedStream starts buffering the given decoded stream and waits
-// briefly for the first samples.
+// briefly for the first samples. primeTable asks for the seek table of a
+// source that pays for it on every seek, which is FLAC without one.
 //
 // newBufferedStream 开始缓冲给定的已解码流，并短暂等待第一批采样。
-func newBufferedStream(src beep.StreamSeekCloser, rate beep.SampleRate) *bufferedStream {
-	s := &bufferedStream{src: src, resumeAt: int64(rate.N(streamResumeBuffer))}
+// primeTable 表示该源的定位表值得预建；没有定位表的 FLAC 每次跳转都要重扫全曲。
+func newBufferedStream(src beep.StreamSeekCloser, rate beep.SampleRate, primeTable bool) *bufferedStream {
+	s := &bufferedStream{
+		src:         src,
+		resumeAt:    int64(rate.N(streamResumeBuffer)),
+		primeTable:  primeTable,
+		primeAfter:  int(rate.N(primeSeekTableDelay)),
+		primeQueued: int64(rate.N(primeSeekTableBuffered)),
+	}
 	s.startFillLocked()
 	s.mu.Lock()
 	s.prerollLocked()
@@ -834,7 +1005,8 @@ func (s *bufferedStream) startFillLocked() {
 	s.quit = make(chan struct{})
 	s.done = make(chan struct{})
 	s.ch = make(chan [][2]float64, 512)
-	go s.fill(s.quit, s.done, s.ch)
+	quit, done, ch := s.quit, s.done, s.ch
+	goSafe("stream fill", func() { s.fill(quit, done, ch) })
 }
 
 // fill pulls fixed size sample chunks from the source and queues them until
@@ -918,7 +1090,53 @@ func (s *bufferedStream) Stream(samples [][2]float64) (int, bool) {
 		s.queued.Add(-int64(take))
 		n += take
 	}
+	s.startPrimingLocked()
 	return n, true
+}
+
+// startPrimingLocked starts the background seek-table build once the sound has
+// been playing long enough and the buffer holds a deep cushion. The caller
+// must hold s.mu.
+//
+// startPrimingLocked 在声音已播够时长且缓冲足够深之后启动后台定位表构建。
+// 调用方必须持有 s.mu。
+func (s *bufferedStream) startPrimingLocked() {
+	if !s.primeTable || s.primed || s.stopped || s.seeking {
+		return
+	}
+	if s.passed < s.primeAfter || s.queued.Load() < s.primeQueued {
+		return
+	}
+	s.primed = true
+	goSafe("prime seek table", s.primeSeekTable)
+}
+
+// primeSeekTable builds the seek table of the source while playback runs from
+// the buffer. It runs inside the hand lock and takes the source away from the
+// fill goroutine for the length of the build, so the first real seek lands
+// without re-reading the whole song. A seek that arrives meanwhile waits for
+// the build to end and then wins.
+//
+// primeSeekTable 在播放从缓冲里继续的同时构建源定位表。它在交接锁内运行，
+// 建表期间把源从填充协程手里拿走，第一次真正的跳转因此不必重读整首歌。
+// 期间到达的跳转等建表结束后生效。
+func (s *bufferedStream) primeSeekTable() {
+	s.finishMu.Lock()
+	defer s.finishMu.Unlock()
+	s.mu.Lock()
+	if s.stopped || s.seeking {
+		s.mu.Unlock()
+		return
+	}
+	pos := s.passed + int(s.queued.Load())
+	s.mu.Unlock()
+
+	s.srcMu.Lock()
+	err := s.src.Seek(pos)
+	s.srcMu.Unlock()
+	if err != nil {
+		l.Warnf("定位表预建失败：%v", err)
+	}
 }
 
 // Len returns the total number of samples of the source stream.
@@ -940,13 +1158,15 @@ func (s *bufferedStream) Position() int {
 // Seek repositions the stream and never blocks the caller. The background
 // hand repositions the source and restarts the fill, and the stream plays
 // silence until the new position is in place, so a seek held inside the
-// speaker lock costs microseconds even on a dead network. The last requested
-// position wins: the finishing hand rechecks the wanted position before it
-// restarts the fill and runs another round when the position moved again.
+// speaker lock costs microseconds even on a dead network. Only one hand runs:
+// a seek that arrives while it works updates the wanted position, and the
+// hand loops until the newest position is installed, so holding the key never
+// piles up goroutines.
 //
 // Seek 重定位流，绝不阻塞调用方。后台交接重定位源并重启填充，落地之前流
-// 输出静音，因此在 speaker 锁内跳转只花微秒，网络断开也一样。最后一次请求的
-// 位置生效：收尾在重启填充前复查目标位置，位置又变时再跑一轮。
+// 输出静音，因此在 speaker 锁内跳转只花微秒，网络断开也一样。同一时刻只有
+// 一个交接在跑：它工作期间到达的跳转只更新目标位置，交接循环到最新位置装上
+// 为止，长按跳转不会堆起协程。
 func (s *bufferedStream) Seek(p int) error {
 	s.mu.Lock()
 	if s.stopped {
@@ -959,30 +1179,36 @@ func (s *bufferedStream) Seek(p int) error {
 	s.buffering = false
 	s.passed = p
 	s.wantPos = p
+	start := !s.seeking
+	s.seeking = true
 	s.mu.Unlock()
 
-	go s.finishSeek()
+	if start {
+		goSafe("stream seek", s.finishSeek)
+	}
 	return nil
 }
 
 // finishSeek repositions the source and restarts the fill. The rounds run
-// serialized with each other and with the fill goroutine, and each round
-// stops the fill of a stale position first, so a burst of seeks leaves the
-// source at the newest position with exactly one fill running.
+// serialized with the fill goroutine, and each round stops the fill of a
+// stale position first, so a burst of seeks leaves the source at the newest
+// position with exactly one fill running.
 //
-// finishSeek 重定位源并重启填充。各轮相互串行，并与填充协程串行，每轮先停掉
-// 旧位置的填充，因此一阵跳转后源停在最新位置且只有一个填充在跑。
+// finishSeek 重定位源并重启填充。各轮与填充协程串行，每轮先停掉旧位置的填充，
+// 因此一阵跳转后源停在最新位置且只有一个填充在跑。
 func (s *bufferedStream) finishSeek() {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
 	for {
 		s.mu.Lock()
 		if s.stopped {
+			s.seeking = false
 			s.mu.Unlock()
 			return
 		}
 		pos := s.wantPos
 		if s.ch != nil && s.fillPos == pos {
+			s.seeking = false
 			s.mu.Unlock()
 			return
 		}
@@ -996,29 +1222,38 @@ func (s *bufferedStream) finishSeek() {
 		if quit != nil {
 			close(quit)
 		}
-		if done != nil {
-			<-done
+		if done != nil && !waitDone(done, streamSeekWait) {
+			// The fill of the old position is parked on the network and
+			// cannot stop now. Release the hand lock so a later seek retries
+			// at once, and let the stall watch rebuild the chain if nothing
+			// moves. The old fill keeps its own quit and drain channels, so
+			// it leaves on its own once the network answers.
+			//
+			// 旧位置的填充协程卡在网络上，现在停不下来。释放交接锁，
+			// 让后续跳转马上重试；什么都不动时由停摆监视重建整条链。
+			// 旧填充协程持有自己的 quit 与 done 通道，网络响应后自行退出。
+			s.mu.Lock()
+			s.seeking = false
+			s.mu.Unlock()
+			return
 		}
 		s.srcMu.Lock()
 		err := s.src.Seek(pos)
 		s.srcMu.Unlock()
-		if err != nil {
-			l.Warnf("跳转失败 pos=%d: %v", pos, err)
-			s.mu.Lock()
-			if s.stopped || s.ch != nil {
-				s.mu.Unlock()
-				return
-			}
-			s.queued.Store(0)
-			s.fillPos = pos
-			s.startFillLocked()
-			s.mu.Unlock()
-			return
-		}
 
 		s.mu.Lock()
 		if s.stopped {
+			s.seeking = false
 			s.mu.Unlock()
+			return
+		}
+		if err != nil {
+			s.queued.Store(0)
+			s.fillPos = pos
+			s.startFillLocked()
+			s.seeking = false
+			s.mu.Unlock()
+			l.Warnf("跳转失败 pos=%d: %v", pos, err)
 			return
 		}
 		if s.wantPos != pos {
@@ -1028,6 +1263,7 @@ func (s *bufferedStream) finishSeek() {
 		s.queued.Store(0)
 		s.fillPos = pos
 		s.startFillLocked()
+		s.seeking = false
 		s.mu.Unlock()
 		return
 	}
@@ -1104,11 +1340,11 @@ func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool, onCach
 			lastErr = fmt.Errorf("song %d has no streamable url\n\n歌曲 %d 没有可串流的地址", song.ID, song.ID)
 			continue
 		}
-		raw := newHTTPRangeStream(info.URL, info.Size, upcoming)
-		raw.onCached = onCached
+		raw := newHTTPRangeStream(info.URL, info.Size, upcoming, onCached)
 		var streamer beep.StreamSeekCloser
 		var format beep.Format
-		if strings.ToLower(info.Type) == "flac" {
+		isFLAC := strings.ToLower(info.Type) == "flac"
+		if isFLAC {
 			streamer, format, err = flac.Decode(raw)
 		} else {
 			streamer, format, err = decodeMP3Gapless(raw)
@@ -1118,7 +1354,7 @@ func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool, onCach
 			lastErr = err
 			continue
 		}
-		return newBufferedStream(streamer, format.SampleRate), format, nil
+		return newBufferedStream(streamer, format.SampleRate, isFLAC), format, nil
 	}
 	return nil, beep.Format{}, lastErr
 }

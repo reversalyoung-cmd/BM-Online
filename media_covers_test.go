@@ -739,7 +739,7 @@ func TestGetCoverDataPreparesInBackground(t *testing.T) {
 	onlineCoverFileFor = func(string) string { return coverPath }
 	defer func() { onlineCoverFileFor = oldHook }()
 
-	app := &App{actionQueue: make(chan func(), 4)}
+	app := &App{actions: newActionPump()}
 	page := &PlayerPage{app: app, flacPath: "placeholder-path"}
 
 	img, _, _, _, fromCover := page.getCoverData()
@@ -750,12 +750,7 @@ func TestGetCoverDataPreparesInBackground(t *testing.T) {
 		t.Fatal("the fallback claimed a cover color")
 	}
 
-	select {
-	case fn := <-app.actionQueue:
-		fn()
-	case <-time.After(2 * time.Second):
-		t.Fatal("the cover job never finished")
-	}
+	waitAction(t, app)
 
 	img, _, _, _, fromCover = page.getCoverData()
 	if img == nil {

@@ -54,7 +54,7 @@ func TestHTTPRangeStreamReadsAndSeeks(t *testing.T) {
 	data := buildPatternFile(streamChunkSize*3 + 1234)
 	server, _ := patternServer(t, data)
 
-	s := newHTTPRangeStream(server.URL, int64(len(data)), false)
+	s := newHTTPRangeStream(server.URL, int64(len(data)), false, nil)
 	defer s.Close()
 
 	all, err := readStreamAll(s, len(data))
@@ -124,7 +124,7 @@ func readStreamAll(s *httpRangeStream, size int) ([]byte, error) {
 // TestCloseDuringStore 检查流关闭后到达的字节被丢弃，
 // 不会因写入已释放的块缓存而崩溃。
 func TestCloseDuringStore(t *testing.T) {
-	s := newHTTPRangeStream("http://127.0.0.1:0", streamChunkSize*4, true)
+	s := newHTTPRangeStream("http://127.0.0.1:0", streamChunkSize*4, true, nil)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -162,7 +162,7 @@ func TestHTTPRangeStreamFetchesInParallel(t *testing.T) {
 	}))
 	defer server.Close()
 
-	s := newHTTPRangeStream(server.URL, int64(len(data)), false)
+	s := newHTTPRangeStream(server.URL, int64(len(data)), false, nil)
 	defer s.Close()
 
 	done := make(chan []byte, 1)
@@ -221,6 +221,44 @@ func TestUpcomingYieldsToPlaying(t *testing.T) {
 	}
 }
 
+// TestFinishedPlayingStreamReleasesBandwidth checks that a playing stream
+// that read to its end stops holding the bandwidth gate, so an upcoming
+// stream fetches at once instead of waiting for a release that only the
+// handoff of the next song could give.
+//
+// TestFinishedPlayingStreamReleasesBandwidth 检查读到文件尾的正在播的流不再占住
+// 带宽闸，预取流因此立刻抓取，而不必等只有下一首交接才能给出的释放。
+func TestFinishedPlayingStreamReleasesBandwidth(t *testing.T) {
+	data := buildPatternFile(streamChunkSize * 3)
+	server, _ := patternServer(t, data)
+
+	playing := newHTTPRangeStream(server.URL, int64(len(data)), false, nil)
+	defer playing.Close()
+	if _, err := readStreamAll(playing, len(data)); err != nil {
+		t.Fatalf("playing read: %v", err)
+	}
+	if playbackBandwidth.thinNow() {
+		t.Fatal("finished playing stream still holds the bandwidth gate")
+	}
+
+	upcoming := newHTTPRangeStream(server.URL, int64(len(data)), true, nil)
+	defer upcoming.Close()
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		_, err := upcoming.Read(buf)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("upcoming read: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("upcoming read blocked on a finished playing stream")
+	}
+}
+
 // stubStreamer is a sample source with a fixed pattern for the buffered
 // stream tests.
 //
@@ -268,7 +306,7 @@ func (s *stubStreamer) Close() error { return nil }
 // TestBufferedStreamPlaysThrough 检查缓冲层按序转发全部采样并报告源结束。
 func TestBufferedStreamPlaysThrough(t *testing.T) {
 	src := &stubStreamer{len: 10000}
-	s := newBufferedStream(src, beep.SampleRate(44100))
+	s := newBufferedStream(src, beep.SampleRate(44100), false)
 	defer s.Close()
 
 	got := make([][2]float64, 0, 10000)
@@ -306,7 +344,7 @@ func TestBufferedStreamPlaysThrough(t *testing.T) {
 // TestBufferedStreamSeek 检查跳转后从新采样位置重新填充。
 func TestBufferedStreamSeek(t *testing.T) {
 	src := &stubStreamer{len: 10000}
-	s := newBufferedStream(src, beep.SampleRate(44100))
+	s := newBufferedStream(src, beep.SampleRate(44100), false)
 	defer s.Close()
 
 	buf := make([][2]float64, 10)
@@ -405,19 +443,25 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 // 已读到的字节，并上报一次什么都没读到的读取。
 func TestReadStalledProgressAndErrors(t *testing.T) {
 	buf := make([]byte, 8)
-	n, err := readStalled(&chunkReader{chunk: 3}, buf)
+	reader := newStallReader(&chunkReader{chunk: 3})
+	n, err := reader.next(buf, streamStallTimeout)
+	reader.close()
 	if err != nil || n != len(buf) {
 		t.Fatalf("fill: got %d %v, want %d nil", n, err, len(buf))
 	}
 
 	buf = make([]byte, 8)
-	n, err = readStalled(&chunkReader{chunk: 3, failAfter: 2}, buf)
+	reader = newStallReader(&chunkReader{chunk: 3, failAfter: 2})
+	n, err = reader.next(buf, streamStallTimeout)
+	reader.close()
 	if err == nil || n != 6 {
 		t.Fatalf("partial: got %d %v, want 6 with an error", n, err)
 	}
 
 	buf = make([]byte, 8)
-	n, err = readStalled(&chunkReader{}, buf)
+	reader = newStallReader(&chunkReader{})
+	n, err = reader.next(buf, streamStallTimeout)
+	reader.close()
 	if err == nil || n != 0 {
 		t.Fatalf("empty read: got %d %v, want 0 with an error", n, err)
 	}
@@ -432,7 +476,7 @@ func TestReadStalledProgressAndErrors(t *testing.T) {
 // 存活：跳转超时后交给收割协程，关闭不得关闭已被跳转拿走的 quit 通道。
 func TestBufferedStreamCloseAfterStalledSeek(t *testing.T) {
 	src := &stalledSource{release: make(chan struct{})}
-	s := newBufferedStream(src, beep.SampleRate(44100))
+	s := newBufferedStream(src, beep.SampleRate(44100), false)
 	if err := s.Seek(10); err != nil {
 		t.Fatalf("seek: %v", err)
 	}
@@ -479,8 +523,7 @@ func TestOnCachedFiresOnce(t *testing.T) {
 	defer server.Close()
 
 	var fired atomic.Int32
-	s := newHTTPRangeStream(server.URL, int64(len(payload)), true)
-	s.onCached = func() { fired.Add(1) }
+	s := newHTTPRangeStream(server.URL, int64(len(payload)), true, func() { fired.Add(1) })
 	deadline := time.Now().Add(2 * time.Second)
 	for fired.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
@@ -565,7 +608,7 @@ func (f *fakeSeekSrc) Close() error { return nil }
 // 只有一个填充在跑：流播出的第一个采样携带该位置，旧的一轮永远不会胜出。
 func TestBufferedStreamSeekBurstLastWins(t *testing.T) {
 	src := &fakeSeekSrc{size: 200000}
-	s := newBufferedStream(src, 44100)
+	s := newBufferedStream(src, 44100, false)
 	defer s.Close()
 	for i := 1; i <= 20; i++ {
 		if err := s.Seek(i * 137); err != nil {
@@ -606,7 +649,7 @@ func TestBufferedStreamSeekBurstLastWins(t *testing.T) {
 // 返回，网络断开时跳转键依旧瞬时。
 func TestBufferedStreamSeekNeverBlocks(t *testing.T) {
 	src := &fakeSeekSrc{size: 100000, delay: 200 * time.Millisecond}
-	s := newBufferedStream(src, 44100)
+	s := newBufferedStream(src, 44100, false)
 	defer s.Close()
 	start := time.Now()
 	if err := s.Seek(12345); err != nil {
@@ -657,7 +700,7 @@ func (f *failSeekSrc) Seek(int) error { return errors.New("seek rejected") }
 // 静音：填充在源当前位置重启，采样继续流动，歌曲继续播，之后的跳转仍可重试。
 func TestBufferedStreamSeekFailureKeepsPlaying(t *testing.T) {
 	src := &failSeekSrc{fakeSeekSrc{size: 400000}}
-	s := newBufferedStream(src, 44100)
+	s := newBufferedStream(src, 44100, false)
 	defer s.Close()
 	if err := s.Seek(1234); err != nil {
 		t.Fatal(err)
