@@ -641,14 +641,16 @@ const keymapEditSection = `
 // [keymap.media], the page jump keys collapse into SwitchToMedia and the
 // options of the two retired pages take their merged names. Old values carry
 // over. It also rewrites the retired media icon defaults in [icons.default] to
-// the current glyphs and the old default delete keys of the playlist edit
-// mode. Values that differ from the old defaults stay unchanged.
+// the current glyphs, the old default delete keys of the playlist edit mode
+// and the old default song locate key, which gains its second binding. Values
+// that differ from the old defaults stay unchanged.
 //
 // migrateConfigContent 升级媒体库页面合并之前写入的配置文件。[keymap.library]
 // 与 [keymap.online] 变为 [keymap.media]，页面跳转键合并为 SwitchToMedia，
 // 两个下线页面的选项改为合并后的名字。旧取值全部沿用。它同时把
-// [icons.default] 里已换掉的媒体库图标默认值改写为当前字符。
-// 与旧默认值不同的图标取值保持不变。
+// [icons.default] 里已换掉的媒体库图标默认值改写为当前字符，
+// 把歌单编辑模式的旧默认删除键与旧默认的定位歌曲键一并升级，
+// 后者补上第二个按键。与旧默认值不同的取值保持不变。
 // configPredatesPageMerge reports whether the configuration still carries the
 // keys and sections of the four-page layout. The page number migration must
 // run only for such files: a current configuration reuses the same numbers
@@ -870,6 +872,21 @@ func migrateConfigContent(content string) (string, bool) {
 		}
 	}
 
+	if s, e := sectionRange(lines, "[keymap.player]"); s >= 0 {
+		for i := s; i < e; i++ {
+			k, v, ok := splitKeyValue(lines[i])
+			if !ok || k != "LocateSong" {
+				continue
+			}
+			normalized := strings.ReplaceAll(v, " ", "")
+			if normalized != `["alt+h"]` && normalized != `"alt+h"` {
+				continue
+			}
+			lines[i] = lineIndent(lines[i]) + `LocateSong = ["alt+h", "alt+x"]`
+			updated = true
+		}
+	}
+
 	result := strings.Join(lines, "\n")
 	for _, retired := range []string{"SwitchToOnline", "SwitchToLibrary", "confirm_quit_online", "confirm_quit_library", "default_name_display_library", "cache_size"} {
 		var stripped bool
@@ -931,7 +948,7 @@ func updateConfigFile(configPath string) error {
 		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
 		{"[keymap.player]", "ToggleLyrics", "    ToggleLyrics = [\"y\"]", "    # Toggle the lyric panel on the player page.\n    #\n    # 切换播放页的歌词面板。"},
 		{"[keymap.player]", "ToggleTranslation", "    ToggleTranslation = [\"t\"]", "    # Toggle the translation under each lyric line. Only works while the\n    # lyric panel is open.\n    #\n    # 切换歌词下方的翻译。仅在歌词面板打开时有效。"},
-		{"[keymap.player]", "LocateSong", "    LocateSong = [\"alt+h\"]", "    # Jump to the Media page on one temporary root row for the playing song\n    # and open the playlist edit mode. The row lands in the clipboard and the\n    # cursor parks on My Liked Music, so one paste key saves it and leaves\n    # the edit mode.\n    #\n    # 跳到媒体库，把正在播放的歌落到根层临时行上，打开歌单编辑模式。\n    # 该行进剪贴板，光标停在「我喜欢的音乐」上，按一次粘贴键即可收藏并退出编辑模式。"},
+		{"[keymap.player]", "LocateSong", "    LocateSong = [\"alt+h\", \"alt+x\"]", "    # Jump to the Media page on one temporary root row for the playing song\n    # and open the playlist edit mode. The row lands in the clipboard and the\n    # cursor parks on My Liked Music, so one paste key saves it and leaves\n    # the edit mode.\n    #\n    # 跳到媒体库，把正在播放的歌落到根层临时行上，打开歌单编辑模式。\n    # 该行进剪贴板，光标停在「我喜欢的音乐」上，按一次粘贴键即可收藏并退出编辑模式。"},
 		{"[icons.default]", "play", "play = \"▶\"", "# Play icon - shown when paused.\n#\n# 播放图标 - 暂停时显示。"},
 		{"[icons.default]", "pause", "pause = \"⏸\"", "# Pause icon - shown when playing.\n#\n# 暂停图标 - 播放时显示。"},
 		{"[icons.default]", "progress_filled", "progress_filled = \"█\"", "# Progress bar filled character.\n#\n# 进度条已播放部分字符。"},

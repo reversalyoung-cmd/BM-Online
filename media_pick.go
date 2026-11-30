@@ -53,9 +53,11 @@ func (o *Media) enterPickMode() {
 }
 
 // buildPickRootLevel builds the media tree root for the picker: the same root
-// the tree view uses, without the account row.
+// the tree view uses, without the account row. The root marker stays on, so
+// the rows of the root level keep the deletion protection of the tree root.
 //
 // buildPickRootLevel 为选择器构建媒体库树根：与树视图同一个根，去掉账号行。
+// 根层标记保留，根层的行因此与树根一样受删除保护。
 func (o *Media) buildPickRootLevel() mediaLevel {
 	root := o.buildRootLevel()
 	rows := make([]mediaEntry, 0, len(root.entries))
@@ -65,7 +67,6 @@ func (o *Media) buildPickRootLevel() mediaLevel {
 		}
 		rows = append(rows, entry)
 	}
-	root.pinAccount = false
 	root.setLevelEntries(rows)
 	return root
 }

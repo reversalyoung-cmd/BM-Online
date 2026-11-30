@@ -356,6 +356,17 @@ type Media struct {
 	status        string
 	loading       bool
 
+	// userRefreshing marks an account playlist list refresh in flight and
+	// userRefreshPending remembers one asked for while it flies. Refreshes run
+	// one at a time and a remembered one runs after the current lands, so a
+	// playlist created mid-refresh never loses its refresh.
+	//
+	// userRefreshing 标记账号歌单列表刷新正在途中，userRefreshPending 记住
+	// 途中到达的刷新请求。刷新一次只跑一个，记住的请求在当前刷新落地后补跑，
+	// 刷新途中新建的歌单不会丢掉它的刷新。
+	userRefreshing     bool
+	userRefreshPending bool
+
 	qrKey     string
 	qrCells   [][]bool
 	qrMessage string
@@ -631,33 +642,65 @@ func (o *Media) Init() {
 	}
 }
 
-// refreshUser fetches the account playlist list in the background.
+// refreshUser fetches the account playlist list in the background and then
+// rebuilds the open account levels from it. Refreshes run one at a time: a
+// call that arrives while one is in flight is remembered and runs after the
+// current one lands, so a playlist created mid-refresh never loses its
+// refresh.
 //
-// refreshUser 在后台取回账号歌单列表。
+// refreshUser 在后台取回账号歌单列表，随后按它重建已打开的账号层。
+// 刷新一次只跑一个：途中到达的调用被记住，当前刷新落地后补跑，
+// 刷新途中新建的歌单不会丢掉它的刷新。
 func (o *Media) refreshUser() {
-	if o.loading {
+	if o.userRefreshing {
+		o.userRefreshPending = true
 		return
 	}
-	o.loading = true
+	o.userRefreshing = true
 	o.app.goSafe("refresh user", func() {
 		err := o.index.RefreshUser(o.client)
 		o.app.enqueueAction(func() {
-			o.loading = false
+			o.userRefreshing = false
 			if err != nil {
 				o.app.sendErrorNotification(uiText("Failed to refresh playlists: ", "刷新歌单失败：") + err.Error())
-				return
+			} else {
+				o.rebuildRoot()
+				o.refreshAccountLevels()
+				o.setStatus(uiText("Playlists updated", "歌单已更新"))
 			}
-			o.rebuildRoot()
-			o.setStatus(uiText("Playlists updated", "歌单已更新"))
+			if o.userRefreshPending {
+				o.userRefreshPending = false
+				o.refreshUser()
+			}
 		})
 	})
 }
 
+// refreshAccountLevels rewrites every open account playlist list level from
+// the index, so a playlist created on the server shows up without leaving the
+// folder. The cursor stays on the row it sat on.
+//
+// refreshAccountLevels 按索引重写所有已打开的账号歌单列表层，
+// 服务端新建的歌单无需退出文件夹即显示。光标留在原行上。
+func (o *Media) refreshAccountLevels() {
+	for i := range o.levels {
+		level := &o.levels[i]
+		if !level.accountList {
+			continue
+		}
+		level.setLevelEntries(o.accountPlaylistEntries())
+		o.rebuildLevelEntries(level, true)
+	}
+}
+
 // rebuildRoot refreshes the root level in place, keeping the cursor. Without
-// network it re-reads the music directory instead of the online tree.
+// network it re-reads the music directory instead of the online tree. While
+// the search screen or the picker holds the level stack, the parked tree root
+// refreshes instead and the visible levels stay untouched.
 //
 // rebuildRoot 就地刷新根层，保留光标位置。无网络时改为重读音乐目录，
-// 不碰在线树。
+// 不碰在线树。搜索屏或选择器持有层栈时改为刷新停放的树根，
+// 可见的层保持不动。
 func (o *Media) rebuildRoot() {
 	if o.app != nil && o.app.offlineMode {
 		o.libCache = nil
@@ -678,6 +721,14 @@ func (o *Media) rebuildRoot() {
 		root.setLevelEntries(o.rootEntries())
 		o.withTempLocate(&root)
 		o.levels = []mediaLevel{root}
+		return
+	}
+	if !o.levels[0].pinAccount {
+		if len(o.savedLevels) > 0 && o.savedLevels[0].pinAccount {
+			parked := &o.savedLevels[0]
+			parked.setLevelEntries(o.rootEntries())
+			o.withTempLocate(parked)
+		}
 		return
 	}
 	root := &o.levels[0]
@@ -839,6 +890,11 @@ func (o *Media) HandleKey(key rune) (Page, bool, error) {
 	}
 	if IsKey(key, GlobalConfig.Keymap.Media.Search) {
 		o.startSearch()
+		o.redraw()
+		return nil, false, nil
+	}
+	if o.view == onlineViewSearch && IsKey(key, GlobalConfig.Keymap.Media.Edit.Delete) {
+		o.deleteFavEntry()
 		o.redraw()
 		return nil, false, nil
 	}

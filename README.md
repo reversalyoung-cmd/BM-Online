@@ -27,7 +27,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
   - The title is Library. The footer shows `Path: <library name>/<relative path>`, and `Sort: …` or `Name: …` right after a switch.
   - Row prefixes: `▸ name/` for a directory, two spaces for a file, `✓ name` for a selected row and for a directory holding a selected song. No type icons and no column dividers.
   - Columns take the width their names need. Deeper levels fold the leftmost column once the current one reaches the middle of the screen. The preview takes the next slot.
-  - `enter`, `ctrl+e`, `y`, `t` and `alt+h` do nothing.
+  - `enter`, `ctrl+e`, `y`, `t`, `alt+h` and `alt+x` do nothing.
   - `space` selects a row and moves one row down. When the playlist was empty, the first selected song starts playing at once.
   - `e` selects the whole level, songs inside subdirectories included.
   - `/` searches the whole music library. Directory results come first, capped by `max_search_dirs`, and a separator line sits between the two groups. `l`, `d` and `→` enter a directory result. `esc` clears the search.
@@ -61,6 +61,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - `enter` lands the selection on the target under the cursor. A playlist row or level takes it in and a local directory row or level downloads it, while a playlist, an album or an artist opens a folder of its own name there
 - An artist result is editable too: its hot songs take part in adding, downloading and playlist creation like album tracks
 - An album or an artist landing on the account playlist list creates a playlist of its own name there and fills it with its songs
+- `Shift+D` or `Z` deletes an album row or a favorited playlist row in the search results. The delete runs as an unsubscribe against NetEase and every delete asks for confirmation first
 - `e` creates a new row in the edit mode: on a local directory row the folder lands in that directory, on a local level in that level, and on the playlist list a playlist
 - `esc` closes the tree and puts the cursor back on the search result. The left key on the picker root closes it too
 - `ctrl+c` force closes the search page and `tab` closes it before it switches away, leaving no search state behind
@@ -296,7 +297,7 @@ Notes:
 - Local files and local directories pasted into a local directory move on a cut and copy on a copy.
 - Online songs and playlists pasted cut into `Local Music` ask whether to copy instead.
 - Cut, delete and paste do nothing on Daily Recommendations and Personal Radar.
-- Cut, delete and paste do nothing on a playlist the account cannot modify. Copy stays possible.
+- Cut and paste do nothing on a playlist the account cannot modify. Copy and delete stay possible. A delete runs as an unsubscribe against NetEase.
 - Leaving the playlist edit mode throws the clipboard away.
 - The playlists of the root level cannot be deleted.
 - Every delete asks for confirmation first.
@@ -322,6 +323,7 @@ Notes:
 | `Backspace` | Reset volume and speed |
 | `Y` | Toggle the lyric panel |
 | `T` | Toggle the lyric translation. Only while the panel is open and the interface is Chinese |
+| `Alt+H` / `Alt+X` | Locate the playing song in the Media page and favorite it |
 
 ### PlayList page
 

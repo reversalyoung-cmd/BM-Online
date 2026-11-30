@@ -411,7 +411,7 @@ radar_playlist_id = 3136952023
     #
     # 跳到媒体库，把正在播放的歌落到根层临时行上，打开歌单编辑模式。
     # 该行进剪贴板，光标停在「我喜欢的音乐」上，按一次粘贴键即可收藏并退出编辑模式。
-    LocateSong = ["alt+h"]
+    LocateSong = ["alt+h", "alt+x"]
 
   # Media page keybindings - the media library tree that merges the online
   # catalog and the local music browsing.

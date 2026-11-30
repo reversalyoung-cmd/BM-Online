@@ -615,9 +615,13 @@ func (ix *onlineIndex) PlaylistList() []idxPlaylist {
 }
 
 // RefreshUser fetches the account playlist list from the server and keeps the
-// track files that are already stored.
+// track lists it already holds: the stored files stay on disk and the loaded
+// songs stay in memory, so a refresh never turns a browsable playlist back
+// into a loading row.
 //
-// RefreshUser 从服务器取回账号歌单列表，并保留已存的歌单文件内容。
+// RefreshUser 从服务器取回账号歌单列表，并保留已有的曲目列表：
+// 已存文件留在磁盘上，已加载的歌曲留在内存里，
+// 刷新不会把可浏览的歌单变回加载中的行。
 func (ix *onlineIndex) RefreshUser(client *ncm.Client) error {
 	items, err := client.UserPlaylists()
 	if err != nil {
@@ -627,11 +631,24 @@ func (ix *onlineIndex) RefreshUser(client *ncm.Client) error {
 	ix.mu.Lock()
 	ix.failed = make(map[int64]time.Time)
 	ix.userName = name
+	loaded := make(map[int64]idxPlaylist, len(ix.playlists))
+	for _, pl := range ix.playlists {
+		loaded[pl.id] = pl
+	}
 	ix.playlists = nil
 	ix.byID = make(map[int64]int)
 	for _, item := range items {
+		entry := idxPlaylist{id: item.ID, name: item.Name, count: item.TrackCount, owned: item.Owned}
+		if old, ok := loaded[item.ID]; ok {
+			entry.tracks = old.tracks
+			entry.loaded = old.loaded
+			entry.stale = old.stale
+			if entry.count == 0 {
+				entry.count = old.count
+			}
+		}
 		ix.byID[item.ID] = len(ix.playlists)
-		ix.playlists = append(ix.playlists, idxPlaylist{id: item.ID, name: item.Name, count: item.TrackCount, owned: item.Owned})
+		ix.playlists = append(ix.playlists, entry)
 	}
 	ix.saveUser()
 	ix.mu.Unlock()

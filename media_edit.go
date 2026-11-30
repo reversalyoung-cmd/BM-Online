@@ -856,12 +856,14 @@ func (o *Media) editPasteLocalRows(rows []mediaEntry) {
 }
 
 // editDelete removes song rows from their playlist, deletes playlist rows and
-// removes local rows from the disk after a confirmation prompt. Playlists of
+// removes local rows from the disk after a confirmation prompt. Deleting a
+// favorited playlist row runs as an unsubscribe against NetEase. Playlists of
 // the root level never delete. The rows that succeed take their marks with
 // them, marks of other rows stay.
 //
 // editDelete 从歌单移除歌曲行、删除歌单行，并在确认提示后从磁盘删除本地行。
-// 根层的歌单不删除。成功的行连同它们的标记一起消失，其他行的标记保留。
+// 删除收藏的歌单行时，向网易云执行取消收藏。根层的歌单不删除。
+// 成功的行连同它们的标记一起消失，其他行的标记保留。
 func (o *Media) editDelete() {
 	level := o.currentLevel()
 	rows := o.editTargets()
@@ -874,12 +876,12 @@ func (o *Media) editDelete() {
 		if o.editRowBlocked(entry, level) {
 			continue
 		}
-		if o.editRowReadonly(entry, level) {
-			readonlyBlocked = true
-			continue
-		}
 		switch {
 		case entry.kind == mediaEntrySong && level.playlistID != 0:
+			if o.editRowReadonly(entry, level) {
+				readonlyBlocked = true
+				continue
+			}
 			songRows = append(songRows, entry)
 		case entry.kind == mediaEntryPlaylist:
 			if level.pinAccount {
@@ -889,6 +891,8 @@ func (o *Media) editDelete() {
 			playlistRows = append(playlistRows, entry)
 		case entry.kind == mediaEntryLocalFile, entry.kind == mediaEntryLocalDir:
 			localRows = append(localRows, entry)
+		case o.editRowReadonly(entry, level):
+			readonlyBlocked = true
 		}
 	}
 	if len(songRows) == 0 && len(playlistRows) == 0 && len(localRows) == 0 {
@@ -920,11 +924,11 @@ func (o *Media) editDelete() {
 	})
 }
 
-// editDeleteRun removes songs from one playlist, deletes playlists and removes
-// local rows from the disk in the background, then applies whatever part
-// succeeded and reports the rest.
+// editDeleteRun removes songs from one playlist, deletes or unfavorites
+// playlists and removes local rows from the disk in the background, then
+// applies whatever part succeeded and reports the rest.
 //
-// editDeleteRun 在后台从一个歌单移除歌曲、删除歌单并从磁盘删除本地行，
+// editDeleteRun 在后台从一个歌单移除歌曲、删除或取消收藏歌单、从磁盘删除本地行，
 // 随后应用成功的部分并上报其余失败。
 func (o *Media) editDeleteRun(sourceID int64, levelKey string, songRows, playlistRows, localRows []mediaEntry) {
 	songIDs := make([]int64, 0, len(songRows))
@@ -940,7 +944,13 @@ func (o *Media) editDeleteRun(sourceID int64, levelKey string, songRows, playlis
 		deleted := make(map[int64]bool, len(playlistRows))
 		var playlistErr error
 		for _, entry := range playlistRows {
-			if err := o.client.PlaylistDelete(entry.trackID); err != nil {
+			var err error
+			if entry.readonly {
+				err = o.client.PlaylistUnsubscribe(entry.trackID)
+			} else {
+				err = o.client.PlaylistDelete(entry.trackID)
+			}
+			if err != nil {
 				playlistErr = err
 				continue
 			}
@@ -971,7 +981,7 @@ func (o *Media) editDeleteRun(sourceID int64, levelKey string, songRows, playlis
 					deletedIDs = append(deletedIDs, entry.trackID)
 					deletedRows = append(deletedRows, entry)
 				}
-				o.editDropPlaylistRows(deletedIDs)
+				o.editDropEntityRows(mediaEntryPlaylist, deletedIDs)
 				for _, id := range deletedIDs {
 					o.index.RemovePlaylist(id)
 				}
@@ -994,6 +1004,64 @@ func (o *Media) editDeleteRun(sourceID int64, levelKey string, songRows, playlis
 			default:
 				o.setStatus(uiText("Deleted", "已删除"))
 			}
+			o.redraw()
+		})
+	})
+}
+
+// deleteFavEntry deletes the favorited playlist or the album under the cursor
+// of a search result level: against NetEase the delete runs as an unsubscribe
+// and the row leaves the results on success. Every other row refuses it with a
+// reason. Daily recommendations and the personal radar never take part.
+//
+// deleteFavEntry 删除搜索结果层光标处的收藏歌单或专辑：删除在网易云执行为
+// 取消收藏，成功后该行离开结果列表。其余行拒绝执行并给出理由。
+// 每日推荐与私人雷达永不参与。
+func (o *Media) deleteFavEntry() {
+	level := o.currentLevel()
+	entry, ok := entryAtCursor(level)
+	if !ok {
+		return
+	}
+	album := false
+	switch {
+	case entry.kind == mediaEntryAlbum:
+		album = true
+	case entry.kind == mediaEntryPlaylist && entry.readonly && !isDailyRadarID(entry.trackID):
+	default:
+		o.setStatus(uiText("Only a favorited playlist or album can be deleted here", "此处只能删除收藏的歌单或专辑"))
+		return
+	}
+	o.app.openConfirm(fmt.Sprintf(uiText("Delete %s?", "删除 %s？"), entry.name), func() {
+		o.deleteFavRun(entry, album)
+	})
+}
+
+// deleteFavRun unfavorites one playlist or album in the background and drops
+// its rows everywhere on success, reporting the failure otherwise.
+//
+// deleteFavRun 在后台取消收藏一个歌单或专辑，成功后移除其全部行，失败则上报。
+func (o *Media) deleteFavRun(entry mediaEntry, album bool) {
+	o.setStatus(uiText("Deleting…", "删除中…"))
+	o.app.goSafe("delete favorite", func() {
+		var err error
+		if album {
+			err = o.client.AlbumUnsubscribe(entry.trackID)
+		} else {
+			err = o.client.PlaylistUnsubscribe(entry.trackID)
+		}
+		o.app.enqueueAction(func() {
+			if err != nil {
+				o.app.sendErrorNotification(uiText("Failed to delete: ", "删除失败：") + err.Error())
+				o.setStatus(uiText("Failed to delete: ", "删除失败：") + err.Error())
+				return
+			}
+			o.editDropEntityRows(entry.kind, []int64{entry.trackID})
+			if entry.kind == mediaEntryPlaylist {
+				o.index.RemovePlaylist(entry.trackID)
+				o.rebuildRoot()
+			}
+			o.setStatus(uiText("Deleted", "已删除"))
 			o.redraw()
 		})
 	})
@@ -1072,12 +1140,15 @@ func (o *Media) editDropSongRows(id int64, trackIDs []int64) {
 	})
 }
 
-// editDropPlaylistRows removes playlist rows from every level.
+// editDropEntityRows removes rows of one kind and the given ids from every
+// level and from the online result caches, so a deleted or unfavorited
+// playlist or album leaves no row behind anywhere.
 //
-// editDropPlaylistRows 从各层移除歌单行。
-func (o *Media) editDropPlaylistRows(playlistIDs []int64) {
-	drop := make(map[int64]bool, len(playlistIDs))
-	for _, id := range playlistIDs {
+// editDropEntityRows 从各层与在线结果缓存中移除给定类型与 id 的行，
+// 使已删除或已取消收藏的歌单与专辑在任何地方都不留行。
+func (o *Media) editDropEntityRows(kind int, trackIDs []int64) {
+	drop := make(map[int64]bool, len(trackIDs))
+	for _, id := range trackIDs {
 		drop[id] = true
 	}
 	for i := range o.levels {
@@ -1086,7 +1157,7 @@ func (o *Media) editDropPlaylistRows(playlistIDs []int64) {
 		out := make([]mediaEntry, 0, len(rows))
 		changed := false
 		for _, row := range rows {
-			if row.kind == mediaEntryPlaylist && drop[row.trackID] {
+			if row.kind == kind && drop[row.trackID] {
 				changed = true
 				continue
 			}
@@ -1097,6 +1168,37 @@ func (o *Media) editDropPlaylistRows(playlistIDs []int64) {
 		}
 		level.setLevelEntries(out)
 		o.rebuildLevelEntries(level, true)
+	}
+	if data := o.searchData; data != nil {
+		switch kind {
+		case mediaEntryPlaylist:
+			kept := make([]ncm.PlaylistItem, 0, len(data.playlists))
+			for _, pl := range data.playlists {
+				if !drop[pl.ID] {
+					kept = append(kept, pl)
+				}
+			}
+			data.playlists = kept
+		case mediaEntryAlbum:
+			kept := make([]ncm.AlbumItem, 0, len(data.albums))
+			for _, al := range data.albums {
+				if !drop[al.ID] {
+					kept = append(kept, al)
+				}
+			}
+			data.albums = kept
+		}
+	}
+	for _, load := range o.artistAlbums {
+		rows := load.rows
+		out := make([]mediaEntry, 0, len(rows))
+		for _, row := range rows {
+			if row.kind == kind && drop[row.trackID] {
+				continue
+			}
+			out = append(out, row)
+		}
+		load.rows = out
 	}
 }
 
