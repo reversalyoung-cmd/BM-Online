@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -38,12 +39,26 @@ const offlineProbeTimeout = 3 * time.Second
 // offlineReprobeInterval 是离线会话为寻找恢复而复探的间隔。
 const offlineReprobeInterval = 60 * time.Second
 
-// networkLinkPoll is how often the session re-reads the interface table for a
-// link change. A lost physical link turns the session offline at once, so this
-// is also how long a switched-off WLAN takes to show.
+// offlineConfirmProbes is how many failed probes in a row turn the session
+// offline. One failure only logs and retries, so a single blip never ends the
+// playback.
 //
-// networkLinkPoll 是会话重读接口表找链路变化的间隔。物理链路一断，会话立刻
-// 转离线，因此它也是关闭 WLAN 到显形的时长。
+// offlineConfirmProbes 是连续多少次探测失败才把会话转离线。
+// 单次失败只记日志并复探，一次短暂抖动不会结束播放。
+const offlineConfirmProbes = 2
+
+// offlineRetryDelay is the pause between two probes of one confirmation round,
+// long enough for a WiFi roam to finish associating.
+//
+// offlineRetryDelay 是一轮确认中两次探测之间的停顿，足够 WiFi 漫游完成关联。
+const offlineRetryDelay = 1500 * time.Millisecond
+
+// networkLinkPoll is how often the session re-reads the interface table for a
+// link change. A lost link only nudges a probe round, so a switched-off WLAN
+// shows once the probes agree.
+//
+// networkLinkPoll 是会话重读接口表找链路变化的间隔。链路丢失只催一轮探测，
+// 关闭 WLAN 在探测一致后才显形。
 const networkLinkPoll = 1 * time.Second
 
 // sysClassNet is the sysfs directory that holds one subdirectory per network
@@ -131,12 +146,15 @@ func hasNetworkLink() bool {
 // hasPhysicalLink reports whether any physical interface holds an active link.
 // The answer comes from the operstate of the interfaces that sit on a real
 // device, so a virtual interface such as a VPN or a docker bridge never hides
-// a switched-off WLAN. An environment without such interfaces falls back to
-// the plain interface check.
+// a switched-off WLAN. A WiFi roam keeps the carrier down for well under a
+// second, so the answer only joins the log line of a probe round and never
+// ends the session on its own. An environment without such interfaces falls
+// back to the plain interface check.
 //
 // hasPhysicalLink 报告是否有物理接口处于活动链路。答案来自挂在真实设备上的
 // 接口的 operstate，VPN、docker 桥这类虚拟接口因此藏不住关闭的 WLAN。
-// 没有这类接口的环境退回普通接口检查。
+// WiFi 漫游的载波中断不到 1 秒，因此该回答只进探测轮的日志行，从不单独
+// 结束会话。没有这类接口的环境退回普通接口检查。
 func hasPhysicalLink() bool {
 	entries, err := os.ReadDir(sysClassNet)
 	if err != nil {
@@ -241,20 +259,12 @@ func (a *App) watchConnectivity() {
 					continue
 				}
 			}
-			if !hasPhysicalLink() {
-				online = false
-				recoveryAsked = false
-				a.applyOfflineMode(true)
+			if !a.confirmOffline() {
 				continue
 			}
-			if netease, anyAnswer := probeReachability(offlineProbeURLs, offlineProbeTimeout); !netease {
-				if anyAnswer {
-					l.Warn("NetEase unreachable while other hosts answer\n\n网易云不可达，其他站点有应答")
-				}
-				online = false
-				recoveryAsked = false
-				a.applyOfflineMode(true)
-			}
+			online = false
+			recoveryAsked = false
+			a.applyOfflineMode(true)
 			continue
 		}
 		select {
@@ -301,22 +311,58 @@ func (a *App) watchConnectivity() {
 	}
 }
 
-// applyOfflineMode switches the session mode on the main thread: the media
-// root rebuilds around the new mode and the interface repaints. The mode stays
-// out of the interface and only the log records the switch.
+// confirmOffline runs one confirmation round against the probe roots and
+// reports whether the session really lost the NetEase service. A round probes
+// twice with a short pause between the attempts, so a WiFi roam or one stalled
+// request never ends the session. The physical link state joins the log line
+// only.
 //
-// applyOfflineMode 在主线程上切换会话模式：媒体库根层按新模式重建，界面重绘。
-// 模式本身不上界面，只有日志记录这次切换。
+// confirmOffline 对探测根路径跑一轮确认，报告会话是否真的失去网易云服务。
+// 一轮探测两次，两次之间短暂停顿，WiFi 漫游或一次请求停住都不会结束会话。
+// 物理链路状态只进日志行。
+func (a *App) confirmOffline() bool {
+	for attempt := 1; ; attempt++ {
+		link := hasPhysicalLink()
+		netease, anyAnswer := probeReachability(offlineProbeURLs, offlineProbeTimeout)
+		if netease {
+			return false
+		}
+		if attempt >= offlineConfirmProbes {
+			l.Warnf("offline after %d probes: physical link %v, other hosts answer %v\n\n%d 次探测后转离线：物理链路 %v，其他站点应答 %v", attempt, link, anyAnswer, attempt, link, anyAnswer)
+			return true
+		}
+		l.Warnf("probe failed, retrying in %v: physical link %v, other hosts answer %v\n\n探测失败，%v 后复探：物理链路 %v，其他站点应答 %v", offlineRetryDelay, link, anyAnswer, offlineRetryDelay, link, anyAnswer)
+		select {
+		case <-a.quitChan:
+			return false
+		case <-time.After(offlineRetryDelay):
+		}
+	}
+}
+
+// applyOfflineMode switches the session mode on the main thread. Going offline
+// archives the playlist and the current song, then clears the player page and
+// the playlist; coming back online restores the archive unless the user took
+// the offline session over. The media root rebuilds around the new mode and
+// the interface repaints. The mode stays out of the interface and only the log
+// records the switch.
+//
+// applyOfflineMode 在主线程上切换会话模式。转离线时存档播放列表与当前歌曲，
+// 再清空播放页与播放列表；恢复联网时恢复存档，除非用户已接管离线会话。
+// 媒体库根层按新模式重建，界面重绘。模式本身不上界面，只有日志记录这次切换。
 func (a *App) applyOfflineMode(offline bool) {
 	a.enqueueAction(func() {
 		if a.offlineMode == offline {
 			return
 		}
-		a.offlineMode = offline
 		if offline {
+			a.offlineMode = true
 			l.Warn("Network unreachable, running as the offline-only player\n\n网络不可达，转纯离线播放器运行")
+			a.enterOfflineSession()
 		} else {
+			a.offlineMode = false
 			l.Warn("Network restored, leaving the offline-only player\n\n网络恢复，退出纯离线模式")
+			a.leaveOfflineSession()
 		}
 		if a.mediaPage != nil {
 			a.mediaPage.rebuildRoot()
@@ -325,52 +371,80 @@ func (a *App) applyOfflineMode(offline bool) {
 	})
 }
 
-// offlineHides reports whether the offline session treats a playlist path as
-// absent because it is an online song: the playlist view, the advance order
-// and playback all skip such paths, so the session behaves like the
-// offline-only player.
+// enterOfflineSession archives the playlist and the current song, then clears
+// the player page and the playlist: the offline session starts from an empty
+// list and the user picks local songs. The archive stays valid until the user
+// changes the playlist.
 //
-// offlineHides 报告无网络会话是否把一个播放列表路径当作不存在，因为它是在线歌曲：
-// 播放列表视图、推进顺序与播放都跳过这类路径，会话行为与纯离线播放器一致。
-func (a *App) offlineHides(path string) bool {
-	if !a.offlineMode {
-		return false
-	}
-	_, ok := a.onlineSongFor(path)
-	return ok
+// enterOfflineSession 存档播放列表与当前歌曲，再清空播放页与播放列表：
+// 离线会话从空列表开始，由用户选择本地歌曲。存档在用户改动播放列表前一直有效。
+func (a *App) enterOfflineSession() {
+	a.offlineArchive = slices.Clone(a.Playlist)
+	a.offlineArchiveSong = a.currentSongPath
+	a.offlineArchiveOn = true
+	offlineArchiveHold.Store(true)
+	SaveOfflineArchive(a.offlineArchive, a.offlineArchiveSong, a.LibraryPath)
+	a.stopPlaybackAndClear()
+	a.offlineSwitching = true
+	a.setPlaylist(nil)
+	a.offlineSwitching = false
 }
 
-// nextPlayablePath returns the playlist path at start. Without network it
-// walks forward past the online songs the session cannot play and reports
-// false when every entry is one.
+// leaveOfflineSession restores the archived playlist and plays the archived
+// song from the start while the archive is valid. A dropped archive leaves the
+// offline playlist and its playback untouched.
 //
-// nextPlayablePath 返回从 start 起的播放列表路径。无网络时向前越过会话无法播放的
-// 在线歌曲，全部条目都是在线歌曲时报告 false。
-func (a *App) nextPlayablePath(start int) (string, bool) {
-	if !a.offlineMode {
-		return a.Playlist[start], true
+// leaveOfflineSession 在存档仍然有效时恢复存档的播放列表，并从头播放存档的歌曲。
+// 存档已销毁时保持离线播放列表与当前播放不动。
+func (a *App) leaveOfflineSession() {
+	offlineArchiveHold.Store(false)
+	if !a.offlineArchiveOn {
+		return
 	}
-	for i := range a.Playlist {
-		candidate := a.Playlist[(start+i)%len(a.Playlist)]
-		if _, ok := a.onlineSongFor(candidate); !ok {
-			return candidate, true
-		}
+	playlist := a.offlineArchive
+	songPath := a.offlineArchiveSong
+	a.dropOfflineArchive()
+	a.setPlaylist(playlist)
+	SavePlaylist(a.Playlist, a.LibraryPath)
+	if songPath == "" || !slices.Contains(a.Playlist, songPath) {
+		return
 	}
-	return "", false
+	a.PlaySongWithSwitchAndRender(songPath, false, false)
 }
 
-// nextPlayableHistory returns the play history path at start, walking past the
-// online songs a session without network cannot play.
+// dropOfflineArchive invalidates the archive: the offline playlist becomes the
+// list the app keeps, so returning online continues what the user plays.
 //
-// nextPlayableHistory 返回从 start 起的历史路径，越过无网络会话无法播放的在线歌曲。
-func (a *App) nextPlayableHistory(start int) (string, bool) {
-	if !a.offlineMode {
-		return a.playHistory[start], true
+// dropOfflineArchive 销毁存档：离线播放列表成为程序保留的列表，
+// 联网后继续播用户正在播的内容。
+func (a *App) dropOfflineArchive() {
+	if !a.offlineArchiveOn {
+		return
 	}
-	for i := start; i < len(a.playHistory); i++ {
-		if _, ok := a.onlineSongFor(a.playHistory[i]); !ok {
-			return a.playHistory[i], true
-		}
+	a.offlineArchiveOn = false
+	a.offlineArchive = nil
+	a.offlineArchiveSong = ""
+	offlineArchiveHold.Store(false)
+	ClearOfflineArchive()
+}
+
+// beginOfflineAtStartup opens the session without network: a stored archive is
+// reused, otherwise the loaded playlist is archived, and the active list
+// starts empty.
+//
+// beginOfflineAtStartup 在没有网络时开启会话：有已存存档就复用，
+// 否则把加载到的播放列表存为存档，活动列表从空开始。
+func (a *App) beginOfflineAtStartup() {
+	if playlist, songPath, ok := LoadOfflineArchive(a.LibraryPath); ok {
+		a.offlineArchive = playlist
+		a.offlineArchiveSong = songPath
+	} else {
+		a.offlineArchive = slices.Clone(a.Playlist)
+		SaveOfflineArchive(a.offlineArchive, "", a.LibraryPath)
 	}
-	return "", false
+	a.offlineArchiveOn = true
+	offlineArchiveHold.Store(true)
+	a.offlineSwitching = true
+	a.setPlaylist(nil)
+	a.offlineSwitching = false
 }

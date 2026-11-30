@@ -375,12 +375,12 @@ func (a *App) computeNextPath(currentPath string) (string, bool) {
 	}
 	switch a.playMode {
 	case 1:
-		return a.nextPlayablePath((idx + 1) % len(a.Playlist))
+		return a.Playlist[(idx+1)%len(a.Playlist)], true
 	case 2:
 		if a.isNavigatingHistory && a.historyIndex >= 0 && a.historyIndex < len(a.playHistory)-1 {
-			return a.nextPlayableHistory(a.historyIndex + 1)
+			return a.playHistory[a.historyIndex+1], true
 		}
-		return a.nextPlayablePath(a.pickRandomIndex(currentPath))
+		return a.Playlist[a.pickRandomIndex(currentPath)], true
 	default:
 		return "", false
 	}

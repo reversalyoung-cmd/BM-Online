@@ -22,7 +22,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 ![](images/image2.png)
 
 - One tree holds the online catalog and the local music browsing, with a preview column
-- Rows start with a type icon: `●` liked songs, `●` daily recommendations, `●` personal radar, `●` my music, folders and artists, `☰` playlist, `●` a playlist the account cannot modify, `☰` album, `●` local music, `♪` song, `●` search category, `●` QR code login, `✕` log out. Every glyph has display width one and the same visual weight. Folder rows in the offline mode and Local Music carry no icon and no leading spaces: the name starts at the row edge, like the folders of the original BM. In the offline mode the row prefix follows the original BM: `▸ ` for a directory row, `✓ ` for a selected row, two spaces for a file row. The offline mode keybindings also match the original BM. In the offline mode `enter`, `ctrl+e`, `y`, `t`, `alt+h` do nothing. When the network returns, a confirmation box asks before the session goes back online
+- Rows start with a type icon: `●` liked songs, `●` daily recommendations, `●` personal radar, `●` my music, folders and artists, `☰` playlist, `●` a playlist the account cannot modify, `☰` album, `●` local music, `♪` song, `●` search category, `●` QR code login, `✕` log out. Every glyph has display width one and the same visual weight. Folder rows in the offline mode and Local Music carry no icon and no leading spaces: the name starts at the row edge, like the folders of the original BM. In the offline mode the row prefix follows the original BM: `▸ ` for a directory row, `✓ ` for a selected row, two spaces for a file row. The offline mode keybindings also match the original BM. In the offline mode `enter`, `ctrl+e`, `y`, `t`, `alt+h` do nothing. When the network returns, a confirmation box asks before the session goes back online. Going offline archives the playlist and the playing song, then clears the player page and the playlist. Playing local songs from the Media tab during the offline session takes the session over and drops the archive. When the network returns, a valid archive restores the playlist and plays the archived song from the start; a dropped archive continues the offline playlist. The archive lives in `offline_archive` inside `storage.json`, so it survives a restart during the offline session.
 - Back out one level and enter again and the cursor lands on the same row, like the original BM
 - QR code login, session stored in `~/.config/BM-online/ncm_cookie.json`
 - Playlist info lives in flat text indexes: the tree and the previews read them without a network wait
@@ -60,7 +60,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 
 ### Terminal UI
 
-- Logs land in `~/.cache/BM-online/bm-online.log`, written to both the terminal and the file
+- Logs land in `~/.cache/BM-online/bm-online.log`. Once the interface starts, logs go to the file only and never cover the screen; user-facing errors use desktop notifications
 
 - Responsive layout that adapts to the terminal size
 - Column dividers and a scrollbar in the yazi border style

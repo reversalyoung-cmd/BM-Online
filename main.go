@@ -173,6 +173,23 @@ type App struct {
 	//
 	// offlineMode 表示连通性探测发现网易云服务不可达，会话按纯离线播放器运行。
 	offlineMode bool
+	// offlineArchive, offlineArchiveSong and offlineArchiveOn hold the session
+	// that went offline: the playlist, the song playing at that moment and
+	// whether the archive is still valid. Any playlist change during the
+	// offline session drops the archive, so returning online continues what the
+	// user plays instead of jumping back.
+	//
+	// offlineArchive、offlineArchiveSong 与 offlineArchiveOn 保存转入离线时的
+	// 会话：播放列表、当时正在播的歌、存档是否仍然有效。离线期间改动播放列表
+	// 会销毁存档，联网后继续播用户正在播的内容，而不是跳回原处。
+	offlineArchive     []string
+	offlineArchiveSong string
+	offlineArchiveOn   bool
+	// offlineSwitching marks the playlist clear that belongs to the mode switch
+	// itself, which must not count as a user change that drops the archive.
+	//
+	// offlineSwitching 标记模式切换自身的列表清空，它不算用户改动，不销毁存档。
+	offlineSwitching bool
 	// netHint carries reachability hints into the connectivity watcher: true
 	// when something saw the network work and false when something saw it
 	// fail. netGoOnline carries the user's confirmation about returning to
@@ -478,6 +495,9 @@ func (a *App) finishPlaylistRecovery() {
 }
 
 func (a *App) setPlaylist(pl []string) {
+	if a.offlineArchiveOn && !a.offlineSwitching && !slices.Equal(a.Playlist, pl) {
+		a.dropOfflineArchive()
+	}
 	old := a.playlistLen.Load()
 	a.Playlist = pl
 	a.playlistLen.Store(int64(len(pl)))
@@ -493,7 +513,9 @@ func (a *App) setPlaylist(pl []string) {
 	}
 	a.publishCoverPlaylist()
 	a.prefetchPlaylistCovers()
-	PruneSongSources(pl)
+	if !a.offlineSwitching {
+		PruneSongSources(pl)
+	}
 }
 
 // PlaylistLen returns the current playlist length. Safe to call from any
@@ -878,8 +900,10 @@ func (a *App) PlaySongWithSwitch(songPath string, switchToPlayer bool) {
 // 播放页面和是否强制重新渲染。会话无网络时忽略在线路径。解码不在本线程上
 // 运行，因此失败稍后经通知与跳歌路径上报，而不是通过返回值。
 func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, forceRender bool) {
-	if a.offlineHides(songPath) {
-		return
+	if a.offlineMode {
+		if _, online := a.onlineSongFor(songPath); online {
+			return
+		}
 	}
 	if a.currentSongPath == songPath && a.player != nil {
 		if switchToPlayer {
@@ -1928,6 +1952,9 @@ func runApplication(dirPath string, songPath string) error {
 	app.offlineMode = <-offlineCh
 	if app.offlineMode {
 		l.Warn("NetEase unreachable at startup, running as the offline-only player\n\n启动时网易云不可达，按纯离线播放器运行")
+		app.beginOfflineAtStartup()
+	} else {
+		ClearOfflineArchive()
 	}
 	ncm.SetRequestObserver(app.reportRequestOutcome)
 	streamHTTPClient.Transport = reportingTransport{base: streamHTTPClient.Transport, report: app.reportRequestOutcome}
@@ -2018,7 +2045,7 @@ func runApplication(dirPath string, songPath string) error {
 
 	if songPath != "" {
 		app.PlaySongWithSwitchAndRender(songPath, true, false)
-	} else if GlobalConfig.App.SessionMemory >= 3 {
+	} else if GlobalConfig.App.SessionMemory >= 3 && !app.offlineMode {
 		currentSong, err := LoadCurrentSong(dirPath)
 		if err != nil {
 			l.Warnf("Could not load current song: %v\n\n无法加载当前歌曲: %v", err, err)
@@ -2031,10 +2058,6 @@ func runApplication(dirPath string, songPath string) error {
 			}
 		} else if len(app.playHistory) > 0 {
 			songToPlay = app.playHistory[len(app.playHistory)-1]
-		}
-
-		if app.offlineHides(songToPlay) {
-			songToPlay = ""
 		}
 
 		if songToPlay != "" {
@@ -2051,6 +2074,11 @@ func runApplication(dirPath string, songPath string) error {
 		}
 	}
 
+	// The interface owns the terminal from here on: log lines go to the file
+	// only, and user-facing messages use desktop notifications.
+	//
+	// 从这里起界面独占终端：日志只写文件，用户可见的信息走系统通知。
+	l.MuteScreen()
 	runErr := app.Run()
 	app.stopWorkers()
 	return runErr

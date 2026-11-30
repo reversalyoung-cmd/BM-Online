@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // StorageData holds the data stored in the storage.json file.
@@ -18,6 +19,8 @@ type StorageData struct {
 	PlayHistory         []string              `json:"play_history"`
 	SongSources         map[string]songSource `json:"song_sources,omitempty"`
 	CurrentSong         *string               `json:"current_song,omitempty"`
+	OfflineArchive      []string              `json:"offline_archive,omitempty"`
+	OfflineArchiveSong  *string               `json:"offline_archive_song,omitempty"`
 	Volume              *float64              `json:"volume,omitempty"`
 	PlaybackRate        *float64              `json:"playback_rate,omitempty"`
 	PlayMode            *int                  `json:"play_mode,omitempty"`
@@ -45,6 +48,14 @@ var (
 	songSourceMu sync.RWMutex
 	songSources  = make(map[string]songSource)
 )
+
+// offlineArchiveHold blocks the playlist and current-song writes while an
+// offline session keeps a valid archive: the stored playlist and current song
+// are the archive themselves, so an offline write would overwrite it.
+//
+// offlineArchiveHold 在离线会话存档有效期间拦住播放列表与当前歌曲的写入：
+// 存储里的播放列表与当前歌曲就是存档本身，离线时写入会覆盖它。
+var offlineArchiveHold atomic.Bool
 
 // RememberSongSource records the tree level one playlist path came from. An
 // empty source records nothing and keeps any earlier record.
@@ -381,7 +392,7 @@ func storedPath(libraryPath, songPath string) string {
 
 func SavePlaylist(playlist []string, libraryPath string) {
 	queueStorageWrite(func() error {
-		if GlobalConfig.App.SessionMemory < 2 {
+		if offlineArchiveHold.Load() || GlobalConfig.App.SessionMemory < 2 {
 			return nil
 		}
 
@@ -436,6 +447,96 @@ func LoadPlaylist(libraryPath string) ([]string, error) {
 	return absolutePlaylist, nil
 }
 
+// SaveOfflineArchive stores the playlist and the song that were in use when
+// the session went offline, so the archive survives a restart during the
+// offline session. The playlist and current song entries stay untouched: while
+// the archive is valid they already hold the same session data.
+//
+// SaveOfflineArchive 保存转入离线时刻的播放列表与歌曲，让存档在离线期间重启后
+// 仍然存在。playlist 与 current_song 条目不写入：存档有效期间它们已经持有同一份
+// 会话数据。
+func SaveOfflineArchive(playlist []string, songPath string, libraryPath string) {
+	queueStorageWrite(func() error {
+		if GlobalConfig.App.SessionMemory < 2 {
+			return nil
+		}
+
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for the offline archive: %v\n\n无法加载离线存档的存储数据: %v", err, err)
+		}
+
+		relativePlaylist := make([]string, len(playlist))
+		for i, path := range playlist {
+			relativePlaylist[i] = storedPath(libraryPath, path)
+		}
+		storageData.OfflineArchive = relativePlaylist
+		if songPath == "" {
+			storageData.OfflineArchiveSong = nil
+		} else {
+			relativeSong := storedPath(libraryPath, songPath)
+			storageData.OfflineArchiveSong = &relativeSong
+		}
+
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not save the offline archive: %v\n\n无法保存离线存档: %v", err, err)
+		}
+		return nil
+	})
+}
+
+// ClearOfflineArchive drops the stored offline archive.
+//
+// ClearOfflineArchive 删除已存的离线存档。
+func ClearOfflineArchive() {
+	queueStorageWrite(func() error {
+		storageData, err := loadStorageData()
+		if err != nil {
+			return fmt.Errorf("could not load storage data for the offline archive: %v\n\n无法加载离线存档的存储数据: %v", err, err)
+		}
+		if storageData.OfflineArchive == nil && storageData.OfflineArchiveSong == nil {
+			return nil
+		}
+		storageData.OfflineArchive = nil
+		storageData.OfflineArchiveSong = nil
+		if err := saveStorageData(storageData); err != nil {
+			return fmt.Errorf("could not clear the offline archive: %v\n\n无法删除离线存档: %v", err, err)
+		}
+		return nil
+	})
+}
+
+// LoadOfflineArchive reads the stored offline archive and reports whether one
+// exists. Paths come back relative to the library root resolved to absolute
+// ones.
+//
+// LoadOfflineArchive 读取已存的离线存档，并报告是否存在。
+// 路径从基于音乐库根目录的相对路径转回绝对路径。
+func LoadOfflineArchive(libraryPath string) ([]string, string, bool) {
+	storageData, err := loadStorageData()
+	if err != nil || storageData.OfflineArchive == nil {
+		return nil, "", false
+	}
+
+	playlist := make([]string, len(storageData.OfflineArchive))
+	for i, relPath := range storageData.OfflineArchive {
+		if filepath.IsAbs(relPath) {
+			playlist[i] = relPath
+		} else {
+			playlist[i] = filepath.Join(libraryPath, relPath)
+		}
+	}
+
+	songPath := ""
+	if storageData.OfflineArchiveSong != nil {
+		songPath = *storageData.OfflineArchiveSong
+		if !filepath.IsAbs(songPath) {
+			songPath = filepath.Join(libraryPath, songPath)
+		}
+	}
+	return playlist, songPath, true
+}
+
 // SavePlayHistory saves the current play history to the storage.json file.
 // It converts absolute paths to paths relative to the library root.
 //
@@ -473,7 +574,7 @@ func SavePlayHistory(playHistory []string, libraryPath string) {
 // 它将绝对路径转换为相对于音乐库根目录的相对路径。
 func SaveCurrentSong(songPath string, libraryPath string) {
 	queueStorageWrite(func() error {
-		if GlobalConfig.App.SessionMemory < 3 {
+		if offlineArchiveHold.Load() || GlobalConfig.App.SessionMemory < 3 {
 			return nil
 		}
 

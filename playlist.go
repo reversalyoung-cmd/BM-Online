@@ -102,21 +102,15 @@ func (p *PlayList) Init() {
 	p.filterPlaylist()
 }
 
-// filterPlaylist updates the viewPlaylist based on the searchQuery. Without
-// network the view drops the online songs, so the list matches the
-// offline-only player.
+// filterPlaylist updates the viewPlaylist based on the searchQuery.
 //
-// filterPlaylist 根据 searchQuery 更新 viewPlaylist。无网络时视图隐去在线歌曲，
-// 列表与纯离线播放器一致。
+// filterPlaylist 根据 searchQuery 更新 viewPlaylist。
 func (p *PlayList) filterPlaylist() {
 	p.viewPlaylist = make([]string, 0)
 	p.originalIndices = make([]int, 0)
 
 	if p.searchQuery == "" {
 		for i, songPath := range p.app.Playlist {
-			if p.app.offlineHides(songPath) {
-				continue
-			}
 			p.viewPlaylist = append(p.viewPlaylist, songPath)
 			p.originalIndices = append(p.originalIndices, i)
 		}
@@ -132,9 +126,6 @@ func (p *PlayList) filterPlaylist() {
 
 		query := p.searchEngine.Prepare(p.searchQuery)
 		for i, songPath := range p.app.Playlist {
-			if p.app.offlineHides(songPath) {
-				continue
-			}
 			songName := filepath.Base(songPath)
 			score := p.searchEngine.ScorePrepared(query, songName)
 			if score > 0 {
@@ -390,7 +381,7 @@ func (p *PlayList) View() {
 	}
 
 	title := uiText("PlayList", "播放列表")
-	titleX := (w - cellWidth(title)) / 2
+	titleX := max((w-cellWidth(title))/2, 1)
 	fmt.Fprintf(&buf, "\x1b[1;1H\x1b[K\x1b[1;%dH\x1b[1m%s\x1b[0m", titleX, title)
 	buf.WriteString("\x1b[2;1H\x1b[K")
 

@@ -29,8 +29,24 @@ type Logger struct {
 	out *os.File
 	log *os.File
 
+	muted bool
+
 	afterWriteMu sync.Mutex
 	afterWrite   func()
+}
+
+// MuteScreen stops writing log lines to the terminal so a diagnostic line
+// never lands on the full-screen interface. Every line still reaches the log
+// file, and user-facing messages use desktop notifications instead. Launchers
+// that run without the interface call it before the interface starts.
+//
+// MuteScreen 停止向终端写日志行，使诊断信息不会压在全屏界面上。
+// 每行仍写入日志文件，用户可见的信息改用桌面通知。不以界面运行的程序在界面
+// 启动前调用它。
+func (l *Logger) MuteScreen() {
+	l.mu.Lock()
+	l.muted = true
+	l.mu.Unlock()
 }
 
 // SetAfterWrite registers a hook that runs after every log write, or clears it
@@ -95,23 +111,34 @@ func (l *Logger) writeFileLocked(text string) {
 // per language instead of a single shared prefix.
 func (l *Logger) writeLine(prefix, color, msg string) {
 	l.mu.Lock()
+	onScreen := false
 	for part := range strings.SplitSeq(msg, "\n\n") {
 		if strings.TrimSpace(part) == "" {
 			continue
 		}
-		fmt.Fprintln(l.out, color+prefix+colorReset+" "+part)
+		if !l.muted {
+			fmt.Fprintln(l.out, color+prefix+colorReset+" "+part)
+			onScreen = true
+		}
 		l.writeFileLocked(prefix + part)
 	}
 	l.mu.Unlock()
-	l.runAfterWrite()
+	if onScreen {
+		l.runAfterWrite()
+	}
 }
 
 func (l *Logger) writeNoNewline(prefix, color, msg string) {
 	l.mu.Lock()
-	fmt.Fprint(l.out, color+prefix+colorReset+" "+msg)
+	if !l.muted {
+		fmt.Fprint(l.out, color+prefix+colorReset+" "+msg)
+	}
 	l.writeFileLocked(prefix + msg)
+	muted := l.muted
 	l.mu.Unlock()
-	l.runAfterWrite()
+	if !muted {
+		l.runAfterWrite()
+	}
 }
 
 func (l *Logger) Prompt(msg string)  { l.writeLine(prefixPrompt, colorBlue, msg) }
