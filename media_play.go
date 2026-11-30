@@ -594,9 +594,11 @@ func (a *App) takeWarmedStream(path string) (beep.StreamSeekCloser, beep.Format,
 }
 
 // playEntry plays one song row and joins it to the current playlist first
-// when it is missing.
+// when it is missing. A play started from the search page keeps the search
+// screen on display, so the user goes on browsing the results.
 //
-// playEntry 播放一首歌曲行，缺失时先加入当前播放列表。
+// playEntry 播放一首歌曲行，缺失时先加入当前播放列表。搜索页发起的播放
+// 留在搜索屏上，用户可继续浏览搜索结果。
 func (o *Media) playEntry(entry mediaEntry, source songSource) {
 	path := entry.path
 	if entry.kind == mediaEntrySong {
@@ -611,7 +613,7 @@ func (o *Media) playEntry(entry mediaEntry, source songSource) {
 		updated := append(append([]string(nil), o.app.Playlist...), path)
 		o.commitPlaylist(updated)
 	}
-	o.app.PlaySongWithSwitchAndRender(path, true, true)
+	o.app.PlaySongWithSwitchAndRender(path, o.view != onlineViewSearch, true)
 }
 
 // pauseForSwitch silences the current playback the moment a switch is

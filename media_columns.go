@@ -76,16 +76,40 @@ func (o *Media) searchFolderWidth(col mediaLevel, widths nameWidths) int {
 	return width
 }
 
+// searchPlayingRow reports whether one row of the search screen is the song
+// the audio chain plays, so the playing song stands out in the search results
+// the way the PlayList page marks it red.
+//
+// searchPlayingRow 报告搜索屏的某一行是否为音频链正在播放的歌，
+// 使搜索结果里正在播的歌与播放列表页一样标红。
+func (o *Media) searchPlayingRow(entry mediaEntry) bool {
+	if o.view != onlineViewSearch {
+		return false
+	}
+	var path string
+	switch entry.kind {
+	case mediaEntrySong:
+		path = entry.track.path
+	case mediaEntryLocalFile:
+		path = entry.path
+	default:
+		return false
+	}
+	return path != "" && path == o.app.playingSongPath()
+}
+
 // entryLine builds the row text and style of one entry. Marker widths are
 // fixed, so the column width never depends on the selection state. An entry
 // without an icon starts its name at the row edge. The playlist edit mode
 // paints its marks over the cursor accent, so a marked row keeps its yellow
 // whatever stands under it; the other modes keep the marks under the cursor
-// highlight.
+// highlight. On the search screen the playing song wears the red of the
+// PlayList page and it wins over the green selection mark.
 //
 // entryLine 生成一个条目的行文本与样式。标记宽度固定，列宽与选中状态无关。
 // 没有图标的条目从行首开始。歌单编辑模式把标记画在光标主题色之上，
 // 标记行无论光标与否都保持黄色；其他模式的标记在光标高亮之下。
+// 搜索屏上正在播放的歌用播放列表页的红色，且压过绿色选中标记。
 func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set map[string]bool) (rowText, string) {
 	if o.offlineLibrary() {
 		return o.libraryRow(entry, isCursor, set)
@@ -101,11 +125,15 @@ func (o *Media) entryLine(col mediaLevel, entry mediaEntry, isCursor bool, set m
 		row.first = entry.name
 	}
 	style := "\x1b[0m"
+	playing := o.searchPlayingRow(entry)
+	if playing {
+		style = "\x1b[31m"
+	}
 	if isDirEntry(entry.kind) && entry.kind != mediaEntryAccount {
 		row.first += " ›"
 	}
 	marked := o.rowMarked(col, entry, set)
-	if marked && !o.editMode {
+	if marked && !o.editMode && !playing {
 		style += "\x1b[32m"
 	}
 	if entry.kind == mediaEntryLoading {

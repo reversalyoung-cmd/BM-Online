@@ -621,19 +621,16 @@ func entryAtCursor(level *mediaLevel) (mediaEntry, bool) {
 }
 
 // Init rebuilds the root when the page has no state and refreshes the account
-// playlist list the first time it is missing. It leaves the search screen and
-// closes the search input, so typed keys reach the tree again. Without
-// network the root is the music directory and no account refresh runs.
+// playlist list the first time it is missing. It closes the search input and
+// keeps the search screen, so a page switch never loses the results and the
+// user goes on finding songs there. Without network the root is the music
+// directory and no account refresh runs.
 //
 // Init 在页面没有状态时重建根层，账号歌单列表首次缺失时刷新。
-// 它离开搜索屏并关闭搜索输入，按键重新作用于树。无网络时根层是音乐目录，
-// 且不刷新账号。
+// 它关闭搜索输入并保留搜索屏，切页不丢搜索结果，用户可继续在结果里找歌。
+// 无网络时根层是音乐目录，且不刷新账号。
 func (o *Media) Init() {
-	if o.view == onlineViewSearch {
-		o.exitSearchView()
-	}
 	o.searchMode = searchNone
-	o.searchQuery = ""
 	if len(o.levels) == 0 && o.view == onlineViewTree {
 		o.levels = []mediaLevel{o.buildRootLevel()}
 	}
@@ -2818,6 +2815,9 @@ func (o *Media) runCursor() {
 		}
 	case mediaEntrySong, mediaEntryLocalFile:
 		o.playEntry(entry, levelSongSource(*o.currentLevel()))
+		if o.view == onlineViewSearch {
+			o.setStatus(uiText("Playing: ", "正在播放：") + entry.name)
+		}
 	case mediaEntrySearchCat:
 		o.pushSearchCategory(entry.searchType)
 	case mediaEntryArtist:

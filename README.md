@@ -57,6 +57,10 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - A query that is a NetEase share link or a plain numeric ID opens its entity at once: an album opens its tracks, an artist opens its album list, and everything else searches by ID
 - A failed fetch retries every 3 seconds and the status bar reports the failure only after 20 seconds of trying. The first landed rows repaint the preview at once
 - On the online search screen `/` and `f` reopen the input with the current query. The back keys only step out of a result category and stop at the scope column
+- `enter` starts the entry under the cursor: a song joins the playlist and plays, and a playlist or an album replaces the playlist and starts playing
+- The screen stays on the search page after a start and the status bar shows what started playing, so one goes on trying songs without switching pages
+- The playing song is red in the search results, the same rule as the PlayList page
+- A page switch away and back keeps the search screen: only the input box closes and the query and the results stay
 - On the online search screen `ctrl+e`, `shift+e`, `alt+x` or `ctrl+y` opens the media library tree. The tree sits to the right of the results and the picker selects the result under the cursor
 - `enter` lands the selection on the target under the cursor. A playlist row or level takes it in and a local directory row or level downloads it, while a playlist, an album or an artist opens a folder of its own name there
 - An artist result is editable too: its hot songs take part in adding, downloading and playlist creation like album tracks
