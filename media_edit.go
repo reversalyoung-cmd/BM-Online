@@ -146,6 +146,38 @@ func (o *Media) exitEditMode() {
 	o.setStatus("")
 }
 
+// cancelForPageSwitch cancels every running operation before the page
+// switches: it leaves the edit mode or the picker, drops the clipboard,
+// removes the temporary locate row and cancels the create input.
+//
+// cancelForPageSwitch 在切页前取消全部当前操作：退出编辑模式或选择器，
+// 丢弃剪贴板，移除定位临时行，取消新建输入。
+func (o *Media) cancelForPageSwitch() {
+	if o.pickMode {
+		o.exitPickMode()
+	}
+	if o.editMode {
+		o.exitEditMode()
+	}
+	o.editClip = editClipboard{}
+	o.cancelCreate()
+	o.clearTempLocate()
+}
+
+// pageKeyLeavesMode reports whether one page switch key press leaves the edit
+// mode or the picker right now. The cycle key always leaves. The direct page
+// keys leave too, except inside the create-name input where they stay name
+// characters.
+//
+// pageKeyLeavesMode 报告一个切页键此刻是否立即离开编辑模式或选择器。
+// 循环键一律离开。直达页键也离开，只在新建命名输入里留作名字字符。
+func (o *Media) pageKeyLeavesMode(key rune) bool {
+	if pageIndexForKey(key) >= 0 {
+		return !o.createActive && o.searchMode == searchNone
+	}
+	return IsKey(key, GlobalConfig.Keymap.Global.CyclePages)
+}
+
 // handleEditKey processes one key press in the playlist edit mode.
 //
 // handleEditKey 处理歌单编辑模式的一次按键。

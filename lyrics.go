@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dhowden/tag"
+	"golang.org/x/term"
 
 	"bm-online/ncm"
 )
@@ -176,17 +177,35 @@ func lyricWindowRows(rows []lyricRow, active, height int) []lyricRow {
 	return out
 }
 
+// lyricTextBounds returns the visible column bounds of the lyric text band:
+// the band is centered on centerCol and at most maxTextWidth wide, and its
+// right edge clamps to the terminal width. Text drawn inside these bounds
+// never wraps to the next row and never lands on the cover.
+//
+// lyricTextBounds 返回歌词文本带的可见列范围：文本带以 centerCol 居中、
+// 宽度不超过 maxTextWidth，右缘夹到终端宽度。在这两个界限内绘制的文字
+// 绝不折到下一行，绝不落到封面上。
+func lyricTextBounds(centerCol, maxTextWidth int) (int, int) {
+	left := max(centerCol-maxTextWidth/2, 1)
+	right := centerCol + maxTextWidth/2
+	if w, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
+		right = min(right, w)
+	}
+	return left, max(right, left-1)
+}
+
 // drawLyricsWindow renders the lyric panel centered on the current line. The
 // current original keeps the song color and its translation sits one tier
 // below it, then the context originals and finally the context translations,
-// the closest a terminal gets to a smaller font. Every row of the window is repainted and its blank band
-// cleared, so no row of a previous content survives. Unsynced documents show
-// their rows from the top without a highlight.
+// the closest a terminal gets to a smaller font. Every row of the window is repainted, truncated to the visible text band and its blank band
+// cleared, so no row of a previous content survives and no row wraps onto
+// the cover. Unsynced documents show their rows from the top without a
+// highlight.
 //
 // drawLyricsWindow 绘制以当前行居中的歌词面板。当前原文保持歌曲色，当前句的
 // 翻译低一层，上下文原文再低一层，上下文翻译在深色档，这是终端能做的最接近
-// 小字号的效果。窗口每行重绘并清空本行空白带，旧内容不留残行。无时间戳的
-// 文档从顶部显示且无高亮。
+// 小字号的效果。窗口每行重绘、按可见文本带截断并清空本行空白带，旧内容不留
+// 残行，文字也不折到封面上。无时间戳的文档从顶部显示且无高亮。
 func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, colorCode string) {
 	if height <= 0 {
 		return
@@ -208,7 +227,8 @@ func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, 
 	if active >= 0 {
 		activeLine = rows[active].line
 	}
-	left := max(centerCol-maxTextWidth/2, 1)
+	left, right := lyricTextBounds(centerCol, maxTextWidth)
+	budget := min(maxTextWidth, right-left+1)
 	for i := range height {
 		fmt.Printf("\x1b[%d;%dH\x1b[K", top+i, left)
 		rowIdx := i - topOffset
@@ -220,32 +240,38 @@ func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, 
 		if strings.TrimSpace(text) == "" {
 			text = "♪"
 		}
-		text = truncateToWidthFromStart(text, maxTextWidth)
+		text = truncateToWidthFromStart(text, budget)
 		width := cellWidth(text)
+		col := min(max(centerCol-width/2, left), right-width+1)
 		switch {
 		case !row.original && lyricRowActive(row, activeLine):
-			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), p.activeTransColorCode(), text)
+			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, col, p.activeTransColorCode(), text)
 		case !row.original:
 			style := p.transColorCode()
-			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), style, text)
+			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, col, style, text)
 		case lyricRowActive(row, activeLine):
-			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), colorCode, text)
+			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, col, colorCode, text)
 		default:
-			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, max(centerCol-width/2, 1), p.contextColorCode(), text)
+			fmt.Printf("\x1b[%d;%dH%s%s\x1b[0m", top+i, col, p.contextColorCode(), text)
 		}
 	}
 }
 
-// drawSongLine renders one centered line of song text in the song color.
+// drawSongLine renders one centered line of song text in the song color. The
+// line is truncated to the visible text band so it never wraps onto the cover.
 //
-// drawSongLine 在歌曲色下绘制一行居中的歌曲文本。
+// drawSongLine 在歌曲色下绘制一行居中的歌曲文本。文本按可见文本带截断，
+// 绝不折行到封面上。
 func (p *PlayerPage) drawSongLine(row, centerCol, maxTextWidth int, text string) {
 	band := max(maxTextWidth, 1)
-	text = truncateToWidthFromStart(text, band)
+	left, right := lyricTextBounds(centerCol, band)
+	budget := min(band, right-left+1)
+	text = truncateToWidthFromStart(text, budget)
 	width := cellWidth(text)
+	col := min(max(centerCol-width/2, left), right-width+1)
 	colorCode := p.getColorCode()
-	fmt.Printf("\x1b[%d;%dH\x1b[K", row, max(centerCol-band/2, 1))
-	fmt.Printf("\x1b[%d;%dH%s\x1b[1m%s\x1b[0m", row, max(centerCol-width/2, 1), colorCode, text)
+	fmt.Printf("\x1b[%d;%dH\x1b[K", row, left)
+	fmt.Printf("\x1b[%d;%dH%s\x1b[1m%s\x1b[0m", row, col, colorCode, text)
 }
 
 // lyricCachePath returns the cache file of one song's lyrics.

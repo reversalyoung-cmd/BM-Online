@@ -6,6 +6,7 @@ import (
 	"image/draw"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/nfnt/resize"
 	"golang.org/x/term"
@@ -533,13 +534,14 @@ func (p *PlayerPage) scaleCoverForLayout(coverImg image.Image, metrics *LayoutMe
 
 // coverImageFor loads the cover of one song from the online cache, the audio
 // file, the folder and the configured default, in that order. It returns the
-// online cover path when the first source answered. A cached cover that no
-// longer decodes is deleted instead of sticking in the cache.
+// online cover path when the first source answered and reports whether it fell
+// back to the configured default. A cached cover that no longer decodes is
+// deleted instead of sticking in the cache.
 //
 // coverImageFor 按在线缓存、音频文件、同目录图片、配置默认图的顺序加载一首歌的
-// 封面。第一个来源命中时同时返回在线封面路径。无法解码的缓存封面会被删除，
-// 不在缓存里留着。
-func coverImageFor(path string) (image.Image, string) {
+// 封面。第一个来源命中时同时返回在线封面路径，并报告是否回退到配置的默认图。
+// 无法解码的缓存封面会被删除，不在缓存里留着。
+func coverImageFor(path string) (image.Image, string, bool) {
 	var coverImg image.Image
 	var coverPath string
 	if onlineCoverFileFor != nil {
@@ -560,9 +562,10 @@ func coverImageFor(path string) (image.Image, string) {
 		coverImg = getFolderCoverImage(path)
 	}
 	if coverImg == nil {
-		coverImg, _ = decodedDefaultCover()
+		img, _ := decodedDefaultCover()
+		return img, coverPath, true
 	}
-	return coverImg, coverPath
+	return coverImg, coverPath, false
 }
 
 // coverNormSize is the edge length every cover is normalized to before it
@@ -574,18 +577,33 @@ func coverImageFor(path string) (image.Image, string) {
 // 小图与大图一样占满画框，封面大小不在歌曲之间跳变。
 const coverNormSize = 960
 
-// coverPrepare is the result of preparing one song's cover off the UI thread.
+// coverHoldWait bounds how long a song switch keeps the last shown picture on
+// the screen while the cover of the new song prepares. A cover ready within
+// the window replaces the held picture at once; the default cover shows only
+// after the window expires. The value equals notifyCoverWait, so the interface
+// and the desktop notification give a cover download the same time.
 //
-// coverPrepare 是在 UI 线程之外准备一首歌封面的结果。
+// coverHoldWait 限制切歌时最后一幅上屏画面的保留时长，新歌封面在此窗口内
+// 准备。窗口内就绪立即替换保留画面；窗口超时后才显示默认封面。该值与
+// notifyCoverWait 相同，界面与桌面通知给封面下载的时间一致。
+const coverHoldWait = 3 * time.Second
+
+// coverPrepare is the result of preparing one song's cover off the UI thread.
+// A provisional result carries only the default cover while the real cover of
+// an online song is still downloading, so it does not count as ready.
+//
+// coverPrepare 是在 UI 线程之外准备一首歌封面的结果。provisional 的结果只是
+// 在线歌曲真封面下载期间的默认封面替身，不算就绪。
 type coverPrepare struct {
-	path      string
-	img       image.Image
-	norm      image.Image
-	file      string
-	colorR    int
-	colorG    int
-	colorB    int
-	fromCover bool
+	path        string
+	img         image.Image
+	norm        image.Image
+	file        string
+	colorR      int
+	colorG      int
+	colorB      int
+	fromCover   bool
+	provisional bool
 }
 
 var (
@@ -623,7 +641,9 @@ func decodedDefaultCover() (image.Image, image.Image) {
 // 大尺寸内嵌图片不再让切歌卡顿。
 func prepareCover(path string) coverPrepare {
 	result := coverPrepare{path: path}
-	result.img, result.file = coverImageFor(path)
+	var fallbackDefault bool
+	result.img, result.file, fallbackDefault = coverImageFor(path)
+	result.provisional = fallbackDefault && onlineCoverExpected(path)
 	if result.img == nil {
 		result.colorR, result.colorG, result.colorB = 255, 255, 255
 		return result
@@ -668,6 +688,7 @@ func (p *PlayerPage) startCoverPrepare() {
 			p.coverCacheFile = result.file
 			p.coverCacheR, p.coverCacheG, p.coverCacheB = result.colorR, result.colorG, result.colorB
 			p.coverCacheFromCover = result.fromCover
+			p.coverCacheProvisional = result.provisional
 			p.coverCacheValid = true
 			if len(app.pages) > 0 && app.currentPageIndex == 0 {
 				app.refreshCurrentView()
@@ -676,12 +697,12 @@ func (p *PlayerPage) startCoverPrepare() {
 	})
 }
 
-// fallbackCoverData returns the picture and the color shown until the
-// background job finishes: the configured default cover with the configured
-// default color.
+// fallbackCoverData returns the configured default cover with the configured
+// default text color, the picture a song shows only after the cover switch
+// window expires without a ready cover.
 //
-// fallbackCoverData 返回后台任务完成前显示的图片与颜色：配置的默认封面配
-// 配置的默认文字颜色。
+// fallbackCoverData 返回配置的默认封面与默认取色：封面切换窗口超时而封面
+// 未就绪时，歌曲才显示的画面。
 func (p *PlayerPage) fallbackCoverData() (image.Image, int, int, int, bool) {
 	if GlobalConfig == nil {
 		return nil, 255, 255, 255, false
@@ -694,18 +715,100 @@ func (p *PlayerPage) fallbackCoverData() (image.Image, int, int, int, bool) {
 		false
 }
 
-// getCoverData returns the cover of the current song once it is prepared.
-// Otherwise it starts the background job that prepares it and returns the
-// fallback, so the first draw of a song never decodes a cover on the UI
-// thread. Results are cached per song path, so redraws do not re-decode.
+// coverDisplay is the picture the cover frame shows now together with the text
+// color taken from it. It holds the last shown picture through a song switch,
+// so the frame never falls back to the default cover while the cover of the
+// new song prepares.
 //
-// getCoverData 在当前歌曲的封面准备好后返回它。否则启动后台任务准备它并返回
-// 兜底图，一首歌的首次绘制不在 UI 线程解码封面。结果按歌曲路径缓存，
-// 重绘不再重新解码。
+// coverDisplay 是封面框当前显示的画面及随之取的文字颜色。切歌期间它保留
+// 最后一幅上屏画面，新歌封面准备期间画面不回退到默认封面。
+type coverDisplay struct {
+	img       image.Image
+	colorR    int
+	colorG    int
+	colorB    int
+	fromCover bool
+	valid     bool
+}
+
+// set records the picture on screen together with the text color taken from it.
+//
+// set 记录上屏画面及随之取的文字颜色。
+func (d *coverDisplay) set(img image.Image, colorR, colorG, colorB int, fromCover bool) {
+	d.img = img
+	d.colorR = colorR
+	d.colorG = colorG
+	d.colorB = colorB
+	d.fromCover = fromCover
+	d.valid = true
+}
+
+// data returns the recorded picture with the text color taken from it.
+//
+// data 返回记录的画面及随之取的文字颜色。
+func (d *coverDisplay) data() (image.Image, int, int, int, bool) {
+	return d.img, d.colorR, d.colorG, d.colorB, d.fromCover
+}
+
+// heldCoverData returns the picture kept on screen with the text color taken
+// from it. A switch that starts before any cover showed returns no picture
+// with the default text color instead, so the frame stays empty and the
+// default cover never pops up during the switch.
+//
+// heldCoverData 返回屏上保留的画面及随之取的文字颜色。还没有任何封面上过屏
+// 就切换时，返回空画面配默认取色，封面框留空，切换期间默认封面不露面。
+func (p *PlayerPage) heldCoverData() (image.Image, int, int, int, bool) {
+	if p.coverDisp.valid {
+		return p.coverDisp.data()
+	}
+	_, r, g, b, from := p.fallbackCoverData()
+	return nil, r, g, b, from
+}
+
+// defaultCoverData shows the default cover with the default text color, the
+// only picture allowed once the switch window expires before the cover of the
+// new song is ready. It records the picture as shown, so later redraws stay
+// consistent until the real cover lands.
+//
+// defaultCoverData 显示默认封面与默认取色：切换窗口超时而新歌封面未就绪时
+// 唯一允许的画面。它把该画面记录为已上屏，后续重绘保持一致，直到真封面
+// 落地。
+func (p *PlayerPage) defaultCoverData() (image.Image, int, int, int, bool) {
+	img, r, g, b, from := p.fallbackCoverData()
+	p.coverDisp.set(img, r, g, b, from)
+	return p.coverDisp.data()
+}
+
+// getCoverData returns the picture the cover frame shows for the current song
+// together with the text color taken from it. The cover of the current song
+// shows as soon as it is prepared; a provisional result for an online song
+// still downloading does not count. Until the cover is ready the frame keeps
+// the last shown picture inside the switch window, and the default cover
+// appears only after the window expires. Results are cached per song path, so
+// redraws do not re-decode.
+//
+// getCoverData 返回当前歌曲封面框应显示的画面及随之取的文字颜色。当前歌曲的
+// 封面准备好后立即显示；在线歌曲下载中的替身结果不算就绪。封面就绪前，
+// 切换窗口内画面保留最后一幅上屏画面；窗口超时后才显示默认封面。结果按歌曲
+// 路径缓存，重绘不再重新解码。
 func (p *PlayerPage) getCoverData() (image.Image, int, int, int, bool) {
 	if p.coverCacheValid && p.coverCachePath == p.flacPath {
-		return p.coverCacheNorm, p.coverCacheR, p.coverCacheG, p.coverCacheB, p.coverCacheFromCover
+		if !p.coverCacheProvisional {
+			p.coverDisp.set(p.coverCacheNorm, p.coverCacheR, p.coverCacheG, p.coverCacheB, p.coverCacheFromCover)
+			p.coverCurrentShown = true
+			return p.coverDisp.data()
+		}
+	} else {
+		p.startCoverPrepare()
 	}
-	p.startCoverPrepare()
-	return p.fallbackCoverData()
+	if p.flacPath != "" && !p.coverCurrentShown {
+		if time.Since(p.coverSwitchAt) < coverHoldWait {
+			return p.heldCoverData()
+		}
+		return p.defaultCoverData()
+	}
+	if p.coverDisp.valid {
+		return p.coverDisp.data()
+	}
+	return p.defaultCoverData()
 }

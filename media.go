@@ -1531,17 +1531,21 @@ func clampSelectable(level *mediaLevel) {
 	level.cursor = 0
 }
 
-// commitSelectionPlaylist publishes a playlist change of the offline library
-// page and starts playback when the change filled an empty playlist, which is
-// what the original BM library does for the first selected song.
+// commitSelectionPlaylist publishes a playlist change of the media selection
+// and starts playback when the change added songs while no song is loaded.
+// A loaded song is playing or paused and keeps its place in both states. The
+// online tree and the offline library share this one rule. The start takes
+// the first song of the playlist, or a random one in the shuffle mode, the
+// way the original BM library starts a selection.
 //
-// commitSelectionPlaylist 发布离线媒体库页的播放列表变更，变更把空列表填上时
-// 立即开始播放，这是原版 BM 媒体库选中第一首歌的做法。
-func (o *Media) commitSelectionPlaylist(playlist []string) {
-	wasEmpty := len(o.app.Playlist) == 0
+// commitSelectionPlaylist 发布媒体库选中动作的播放列表变更，变更加入歌曲且
+// 没有歌曲载入时立即开始播放。载入的歌处于播放或暂停，两种状态都保留原位。
+// 在线树与离线媒体库共用这条规则。起播取播放列表的第一首，随机模式下取
+// 随机一首，与原版 BM 媒体库选中即起播的做法一致。
+func (o *Media) commitSelectionPlaylist(playlist []string, added bool) {
 	o.app.setPlaylist(playlist)
 	SavePlaylist(o.app.Playlist, o.app.LibraryPath)
-	if !o.offlineLibrary() || !wasEmpty || len(playlist) == 0 {
+	if !added || len(playlist) == 0 || o.app.player != nil {
 		return
 	}
 	start := playlist[0]
@@ -2415,13 +2419,16 @@ func keepMediaCursor(level *mediaLevel, before mediaEntry, had bool) {
 	level.offset = min(level.offset, level.cursor)
 }
 
-// browsePosition remembers where a level was scrolled to and which row the
-// cursor sat on, so re-entering the level shows the same window.
+// browsePosition remembers where a level was scrolled to, which row the
+// cursor sat on and whether the sort key was on, so re-entering the level
+// shows the same window on the same rows.
 //
-// browsePosition 记住一层的滚动窗口与光标所在行，重新进入该层时恢复同一窗口。
+// browsePosition 记住一层的滚动窗口、光标所在行与排序键状态，
+// 重新进入该层时恢复同一窗口与同一批行。
 type browsePosition struct {
 	cursor int
 	offset int
+	sorted bool
 }
 
 // rememberBrowse records the browse position of a level that leaves the tree.
@@ -2435,7 +2442,7 @@ func (o *Media) rememberBrowse(level mediaLevel) {
 	if o.browseHistory == nil {
 		o.browseHistory = make(map[string]browsePosition)
 	}
-	o.browseHistory[editLevelKey(level)] = browsePosition{cursor: level.cursor, offset: level.offset}
+	o.browseHistory[editLevelKey(level)] = browsePosition{cursor: level.cursor, offset: level.offset, sorted: level.sorted}
 }
 
 // queueBrowse hangs the remembered browse position of one level onto it. The
@@ -2452,13 +2459,20 @@ func (o *Media) queueBrowse(level *mediaLevel) {
 }
 
 // restoreBrowse lands a freshly built level on its remembered browse
-// position at once. It serves the builders whose rows are already in; a
-// level whose rows arrive later queues the position and lands in applyBrowse.
+// position at once: the sort key first, so the rows order the way they did,
+// then the cursor and the scroll window. It serves the builders whose rows
+// are already in; a level whose rows arrive later queues the position and
+// lands in applyBrowse.
 //
-// restoreBrowse 让新建的层立刻落在记忆的浏览位置上。它服务行已就位的构建方；
-// 行晚到的层挂起位置，由 applyBrowse 落位。
+// restoreBrowse 让新建的层立刻落在记忆的浏览位置上：先落排序键，让行序与
+// 之前一致，再落光标与滚动窗口。它服务行已就位的构建方；行晚到的层挂起
+// 位置，由 applyBrowse 落位。
 func (o *Media) restoreBrowse(level *mediaLevel) {
 	o.queueBrowse(level)
+	if level.pendingBrowse != nil && level.pendingBrowse.sorted {
+		level.sorted = true
+		o.rebuildLevelEntries(level, true)
+	}
 	applyBrowse(level)
 }
 
@@ -3253,7 +3267,7 @@ func (o *Media) togglePaths(paths []string, source songSource) {
 			RememberSongSource(path, source)
 		}
 	}
-	o.commitSelectionPlaylist(updated)
+	o.commitSelectionPlaylist(updated, len(paths) > 0 && !allIn)
 }
 
 // removePaths drops every listed path from a playlist copy.

@@ -1441,16 +1441,25 @@ func (a *App) Run() error {
 				a.helpOpen = true
 				a.drawHelpPage()
 			} else if isEditModeActive(currentPage) {
-				// In the playlist edit mode the mode consumes every key, so the
-				// page switch keys never leave the editor.
-				//
-				// 歌单编辑模式消费所有按键，切页键不会离开编辑器。
-				_, needsRedraw, err := currentPage.HandleKey(key)
-				if err != nil {
-					return nil
-				}
-				if needsRedraw {
-					currentPage.View()
+				if media, ok := currentPage.(*Media); ok && media.pageKeyLeavesMode(key) {
+					media.cancelForPageSwitch()
+					target := pageIndexForKey(key)
+					if target < 0 {
+						target = (a.currentPageIndex + 1) % len(a.pages)
+					}
+					if target == a.currentPageIndex {
+						currentPage.View()
+					} else {
+						a.switchToPage(target)
+					}
+				} else {
+					_, needsRedraw, err := currentPage.HandleKey(key)
+					if err != nil {
+						return nil
+					}
+					if needsRedraw {
+						currentPage.View()
+					}
 				}
 			} else if IsKey(key, GlobalConfig.Keymap.Global.CyclePages) {
 				a.switchToPage((a.currentPageIndex + 1) % len(a.pages))
@@ -1547,11 +1556,11 @@ func isActivelySearching(page Page) bool {
 }
 
 // isEditModeActive reports whether the media page is inside the playlist edit
-// mode or the tree picker, where the mode consumes the page keys and the page
-// switch keys.
+// mode or the tree picker. Both hand every ordinary key to the mode handler,
+// while one page switch key press cancels the mode and then switches pages.
 //
-// isEditModeActive 报告媒体库页是否在歌单编辑模式或树选择器内，
-// 这两种状态消费页面按键与切页按键。
+// isEditModeActive 报告媒体库页是否在歌单编辑模式或树选择器内。
+// 这两种状态把普通按键交给模式处理器，按切页键则先取消模式再切页。
 func isEditModeActive(page Page) bool {
 	media, ok := page.(*Media)
 	return ok && (media.editMode || media.pickMode)

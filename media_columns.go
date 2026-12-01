@@ -78,7 +78,7 @@ func (o *Media) searchFolderWidth(col mediaLevel, widths nameWidths) int {
 			if entry.kind == mediaEntrySeparator {
 				break
 			}
-			width = max(width, o.coverCardItemWidth(entry, cellW, cellH))
+			width = max(width, o.coverCardItemWidth(cellW, cellH))
 		}
 		return width
 	}
@@ -315,12 +315,39 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 	return nil, false
 }
 
+// previewLevelKey builds the browse-history key of the level one entry opens.
+// It reproduces the identity editLevelKey gives that level when the tree
+// pushes it, so the preview column and the level share one browse position.
+//
+// previewLevelKey 构造一个条目所开的层的浏览记忆键。它复刻该层压栈后
+// editLevelKey 得到的身份，预览列与真实层因此共用同一个浏览位置。
+func (o *Media) previewLevelKey(entry mediaEntry) string {
+	switch entry.kind {
+	case mediaEntryPlaylist:
+		return editLevelKey(mediaLevel{title: entry.name, playlistID: entry.trackID})
+	case mediaEntryAlbum:
+		title := entry.name
+		if load := o.previewLoads[previewKey{kind: entry.kind, trackID: entry.trackID}]; load != nil && load.name != "" {
+			title = load.name
+		}
+		return editLevelKey(mediaLevel{title: title})
+	case mediaEntryArtist, mediaEntryFolder:
+		return editLevelKey(mediaLevel{title: entry.name})
+	case mediaEntryLocalRoot, mediaEntryLocalDir:
+		return editLevelKey(mediaLevel{title: entry.name, dirPath: entry.path})
+	}
+	return ""
+}
+
 // previewColumn returns the preview of the folder under the cursor, or nil
 // when the cursor is not on a folder. The preview lists one level only and
-// keeps the cursor out of it.
+// keeps the cursor out of it. Its rows take the order the level shows and its
+// window lands on the remembered browse position, so the column mirrors the
+// level the entry opens.
 //
 // previewColumn 返回光标所在文件夹的预览，光标不在文件夹上时返回 nil。
-// 预览只列出一层内容，光标不会进入预览列。
+// 预览只列出一层内容，光标不会进入预览列。行取该层显示的顺序，
+// 滚动窗口落在记忆的浏览位置上，预览列因此镜像条目所开的层。
 func (o *Media) previewColumn() *mediaLevel {
 	entry, ok := o.cursorEntry()
 	if !ok {
@@ -330,11 +357,17 @@ func (o *Media) previewColumn() *mediaLevel {
 	if !ok {
 		return nil
 	}
-	level := &mediaLevel{title: entry.name, dirPath: entry.path, entries: children, cursor: -1, offset: 0}
-	if pos, ok := o.browseHistory[editLevelKey(*level)]; ok {
-		level.offset = min(pos.offset, max(len(children)-1, 0))
+	pos, remembered := o.browseHistory[o.previewLevelKey(entry)]
+	rows := children
+	if entry.kind == mediaEntryLocalRoot || entry.kind == mediaEntryLocalDir {
+		rows = o.sortLevel(append([]mediaEntry(nil), children...))
+	} else if remembered && pos.sorted {
+		rows = sortOnlineLevel(append([]mediaEntry(nil), children...))
 	}
-	level.dirPath = ""
+	level := &mediaLevel{title: entry.name, entries: rows, cursor: -1, offset: 0}
+	if remembered {
+		level.offset = min(pos.offset, max(len(rows)-1, 0))
+	}
 	return level
 }
 

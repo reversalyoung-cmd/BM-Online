@@ -73,6 +73,12 @@ type PlayerPage struct {
 	coverPrepPath       string
 	coverPrepRunning    bool
 
+	coverCacheProvisional bool
+	coverDisp             coverDisplay
+	coverCurrentShown     bool
+	coverSwitchAt         time.Time
+	coverHoldGen          uint64
+
 	// Debounce mechanism for song switching. / 切歌防抖机制。
 	lastSwitchTime time.Time
 }
@@ -99,18 +105,59 @@ func NewPlayerPage(app *App, flacPath string, cellW, cellH int, overrideLayout i
 // PlayerPage的Init是一个占位符，因为设置在构造函数中完成。
 func (p *PlayerPage) Init() {}
 
-// UpdateSong updates the path of the currently playing song.
+// UpdateSong updates the path of the currently playing song. It starts the
+// cover switch window: the cover frame keeps the last shown picture until the
+// cover of the new song is ready, and the default cover shows only after the
+// window expires. Clearing the song also clears the held picture.
 //
-// UpdateSong 更新当前播放歌曲的路径。
+// UpdateSong 更新当前播放歌曲的路径。它启动封面切换窗口：新歌封面就绪前
+// 封面框保留最后一幅上屏画面，窗口超时后才显示默认封面。清空歌曲时一并
+// 清空保留画面。
 func (p *PlayerPage) UpdateSong(songPath string) {
 	p.flacPath = songPath
 	p.imageTop = 0
 	p.imageHeight = 0
 	p.imageRightEdge = 0
 	p.lyrics = playerLyrics{}
+	p.coverCurrentShown = false
+	p.coverSwitchAt = time.Now()
+	p.coverHoldGen++
+	if songPath == "" {
+		p.coverDisp = coverDisplay{}
+	} else {
+		p.armCoverHoldTimer()
+	}
 	if p.lyricsVisible() && songPath != "" {
 		p.loadLyricsFor(songPath)
 	}
+}
+
+// armCoverHoldTimer schedules the repaint that ends the cover switch window of
+// the current song at its deadline, so the default cover appears on time and
+// not at the next stray event. The generation check drops the timer of a
+// switch that a later switch replaced. A cover already on screen ends the
+// window early and needs no repaint.
+//
+// armCoverHoldTimer 安排当前歌曲封面切换窗口在期限时刻的重绘，默认封面因此
+// 准时出现，不等下一个无关事件。代号检查丢掉已被后续切换取代的定时器。
+// 封面已上屏时窗口提前结束，无需重绘。
+func (p *PlayerPage) armCoverHoldTimer() {
+	if p.app == nil {
+		return
+	}
+	gen := p.coverHoldGen
+	app := p.app
+	time.AfterFunc(coverHoldWait, func() {
+		app.enqueueAction(func() {
+			if p.coverHoldGen != gen || p.coverCurrentShown {
+				return
+			}
+			if len(app.pages) == 0 || app.currentPageIndex != 0 {
+				return
+			}
+			app.refreshCurrentView()
+		})
+	})
 }
 
 // ensureLyrics loads the lyrics of the current song when the panel opens
@@ -1034,16 +1081,19 @@ func (p *PlayerPage) updateStatus() {
 // updateRightPanel renders the song info and the progress bar in the panel
 // right of the cover for the wide layout. The panel is as wide as the capped
 // progress bar plus its side padding, and both share its horizontal center.
+// If that width passes the terminal edge, the panel shrinks to the columns
+// left of the edge and the cover keeps its size.
 //
 // updateRightPanel 为宽屏布局在封面右侧的面板中渲染歌曲信息与进度条。
 // 面板宽度为封顶后的进度条宽度加两侧留白，两者共享面板的水平中心。
+// 宽度越过终端右缘时，面板收缩到剩余列宽，封面宽度不变。
 func (p *PlayerPage) updateRightPanel(w int) {
 	if p.imageHeight < rightPanelMinHeight {
 		return
 	}
 
 	bar := progressBarWidth(w)
-	panelWidth := bar + 2*progressBarPad
+	panelWidth := min(bar+2*progressBarPad, w-p.imageRightEdge-widePanelGap)
 	centerCol := p.imageRightEdge + widePanelGap + panelWidth/2
 
 	partHeight := p.imageHeight / 3

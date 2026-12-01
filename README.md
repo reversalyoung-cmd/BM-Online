@@ -28,7 +28,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
   - Row prefixes: `▸ name/` for a directory, two spaces for a file, `✓ name` for a selected row and for a directory holding a selected song. No type icons and no column dividers.
   - Columns take the width their names need. Deeper levels fold the leftmost column once the current one reaches the middle of the screen. The preview takes the next slot.
   - `enter`, `ctrl+e`, `y`, `t`, `alt+h` and `alt+x` do nothing.
-  - `space` selects a row and moves one row down. When the playlist was empty, the first selected song starts playing at once, a random one while shuffle mode is active or remembered.
+  - `space` selects a row and moves one row down. When nothing is playing, the selection starts playing at once, a random one while shuffle mode is active or remembered.
   - `e` selects the whole level, songs inside subdirectories included.
   - `/` searches the whole music library. Directory results come first, capped by `max_search_dirs`, and a separator line sits between the two groups. `l`, `d` and `→` enter a directory result. `esc` clears the search. The music library root never appears among the directory results.
   - `.` cycles to the cover card mode: songs become three-row cards, the cover on the left, the title on the right top and the artist with the album below. In the search results the folder cards sit above the separator and the song cards below. Cards render ahead of the scroll. Inside terminal multiplexers the mode stays out of the cycle and the rows fall back to the default display.
@@ -36,12 +36,12 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 The PlayList draws the same cover cards as the offline media library. Online songs take their covers from the online cover cache. A late cover drops the cached card and repaints. The card text width comes from `card_text_width`, every card row takes the same width and column positions stay put while song metadata loads.
   - The lyric panel is hidden. It comes back with its saved switch when the session returns online.
 - When the network returns, a confirmation box asks before the session goes back online. Going offline archives the playlist and the playing song, then clears the player page and the playlist. Playing local songs from the Media tab during the offline session takes the session over and drops the archive. When the network returns, a valid archive restores the playlist and plays the archived song from the start; a dropped archive continues the offline playlist. The archive lives in `offline_archive` inside `storage.json`, so it survives a restart during the offline session.
-- Back out one level and enter again and the cursor lands on the same row, like the original BM
+- Back out one level and enter again and the rows, the order, the cursor and the scroll position all come back, and the preview column with them, like the original BM
 - QR code login, session stored in `~/.config/BM-online/ncm_cookie.json`
 - Playlist info lives in flat text indexes: the tree and the previews read them without a network wait
 - `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing without opening the song list. In shuffle mode the starting song is picked at random
 - `L`, `D` and `→` enter a layer without replacing the playlist
-- `space` adds a song to the playlist and moves one row down, so holding it builds the list row after row. A song already inside stays; folder rows toggle their whole content
+- `space` adds a song to the playlist and moves one row down, so holding it builds the list row after row. A song already inside stays; folder rows toggle their whole content. When nothing is playing, the added songs start playing at once, a random one in shuffle mode. A song already playing keeps playing and is not interrupted
 - Online songs stream over HTTP byte ranges and never touch the disk. Several range requests buffer one song from different points at the same time and a seek re-anchors them
 - A fetch attempt aborts 10 seconds after the last received byte, so a dead connection moves playback to the next song. The playing song keeps the bandwidth: prefetching streams pause while its buffer is thin
 - An underrun buffers silently and playback resumes after 2 seconds of audio, so a thin network shows a pause instead of a stutter
@@ -306,6 +306,9 @@ Notes:
 - Cut, delete and paste do nothing on Daily Recommendations and Personal Radar.
 - Cut and paste do nothing on a playlist the account cannot modify. Copy and delete stay possible. A delete runs as an unsubscribe against NetEase.
 - Leaving the playlist edit mode throws the clipboard away.
+- The page switch key `tab` and the direct page keys work inside the edit mode and the picker. Switching away cancels the operation first.
+- Cancelling leaves the edit mode or the picker, drops the clipboard, removes the `alt+h` temporary root row and cancels the new row input.
+- Inside the new row input the direct page keys type digits and `tab` switches pages. `esc` only leaves the edit mode.
 - The playlists of the root level cannot be deleted.
 - Every delete asks for confirmation first.
 - Every key is configurable in `[keymap.media]` and `[keymap.media.EditMode]`.
@@ -360,6 +363,8 @@ Notes:
 4. The default cover at `~/.config/BM-online/default.jpg`
 
 The cover card mode also takes covers for directories. With `folder_cover_image` a directory prefers its own cover image. Without one the directory falls back to the embedded cover of one song, chosen by `folder_cover_mode`: 0 = name order, 1 = newest modified song, 2 = the library sort mode.
+
+A song switch keeps the previous cover. The new cover replaces it as soon as it is ready within 3 seconds. The default cover appears only after that timeout.
 
 ### Image formats
 

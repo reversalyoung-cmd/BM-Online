@@ -180,6 +180,20 @@ func (a *App) coverImageFor(songPath string, sortMode int) image.Image {
 	return nil
 }
 
+// onlineCoverExpected reports whether the real cover of one path comes from
+// the online cover download: the path hides an online song record with a cover
+// address, so a fallback picture is only a stand-in until the download lands.
+//
+// onlineCoverExpected 报告一个路径的真封面是否来自在线封面下载：路径背后是
+// 带封面地址的在线歌曲记录，下载落地前的兜底图只是替身。
+func onlineCoverExpected(path string) bool {
+	if onlineMetaFor == nil {
+		return false
+	}
+	song, ok := onlineMetaFor(path)
+	return ok && song.CoverURL != ""
+}
+
 // coverCardCellWidth returns the width in cells one cover occupies in the
 // cover card name display mode.
 //
