@@ -89,7 +89,7 @@ func (o *Media) footerText(set map[string]bool) string {
 		}
 		text := o.editFooterText()
 		if o.sortDisplayTimer > 0 {
-			text += " | " + uiText("Sort: ", "排序: ") + sortModeName(o.sortMode)
+			text += " | " + uiText("Sort: ", "排序: ") + o.sortDisplayName(*o.currentLevel())
 		}
 		if o.nameDisplayTimer > 0 {
 			text += " | " + uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards() || o.showCards()))
@@ -123,7 +123,7 @@ func (o *Media) footerText(set map[string]bool) string {
 		parts = append(parts, fmt.Sprintf(uiText("In playlist %d/%d", "已加入 %d/%d 首"), inside, total))
 	}
 	if o.sortDisplayTimer > 0 {
-		parts = append(parts, uiText("Sort: ", "排序: ")+sortModeName(o.sortMode))
+		parts = append(parts, uiText("Sort: ", "排序: ")+o.sortDisplayName(*o.currentLevel()))
 	}
 	if o.nameDisplayTimer > 0 {
 		parts = append(parts, uiText("Name: ", "名称: ")+nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards() || o.showCards())))

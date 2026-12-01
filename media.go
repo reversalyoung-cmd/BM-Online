@@ -1524,7 +1524,7 @@ func (o *Media) libraryFooterText() string {
 		return uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards() || o.showCards()))
 	}
 	if o.sortDisplayTimer > 0 {
-		return uiText("Sort: ", "排序: ") + sortModeName(o.sortMode)
+		return uiText("Sort: ", "排序: ") + o.sortDisplayName(*o.currentLevel())
 	}
 	dir := o.app.LibraryPath
 	if len(o.levels) > 0 && o.currentLevel().dirPath != "" {
@@ -2602,6 +2602,22 @@ func applyBrowse(level *mediaLevel) {
 	level.pendingBrowse = nil
 	level.cursor = min(pos.cursor, max(len(level.entries)-1, 0))
 	level.offset = min(pos.offset, level.cursor)
+}
+
+// sortDisplayName returns the footer name of the active sort state of one
+// level: a local level shows its sort mode and an online level shows name
+// order or the level's own order.
+//
+// sortDisplayName 返回一层当前排序状态的页脚名称：本地层显示排序方式，
+// 在线层显示名称序或自身顺序。
+func (o *Media) sortDisplayName(level mediaLevel) string {
+	if level.dirPath != "" {
+		return sortModeName(o.sortMode)
+	}
+	if level.sorted {
+		return "name"
+	}
+	return "default"
 }
 
 // cycleSortMode applies the sort key to the current level only. Local levels
