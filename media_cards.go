@@ -2,11 +2,7 @@ package main
 
 import (
 	"fmt"
-	"image"
-	"image/draw"
 	"strings"
-
-	"github.com/nfnt/resize"
 )
 
 // cardMode reports whether the offline library draws cover cards: the cover
@@ -354,56 +350,6 @@ func (o *Media) drawCoverCardColumn(buf *strings.Builder, geom mediaGeometry, di
 	}
 }
 
-// coverBlockSeq is one cached preview cover render of the search screen: the
-// image sequence and the cached cover file it rendered from.
-//
-// coverBlockSeq 是搜索屏预览封面的一张缓存渲染：图像序列与渲染所用的
-// 缓存封面文件。
-type coverBlockSeq struct {
-	seq string
-	src string
-}
-
-// searchCoverSeq renders one cover key into a fixed cell block: the cached
-// cover scales to fit inside the block with its aspect kept and centers on it.
-// The render caches per key, block size and cell size and re-renders when the
-// cached cover file changes. An uncached cover yields an empty sequence and
-// the block stays blank until the download lands.
-//
-// searchCoverSeq 把一个封面键渲染进固定格子区块：已缓存封面保比例缩放到
-// 区块内并居中。渲染按键、区块尺寸与单元格尺寸缓存，缓存封面文件变化时
-// 重新渲染。封面未缓存时返回空序列，区块保持留白，等下载落地。
-func (o *Media) searchCoverSeq(key string, cellW, cellH, cols, rows int) string {
-	path := cachedCoverFile(key)
-	if path == "" || cols <= 0 || rows <= 0 {
-		return ""
-	}
-	ck := fmt.Sprintf("%s|%d|%d|%d|%d", key, cellW, cellH, cols, rows)
-	if cached, ok := o.coverBlocks[ck]; ok && cached.src == path {
-		return cached.seq
-	}
-	seq := ""
-	if img, err := loadImageFile(path); err == nil {
-		pxW := cols * cellW
-		pxH := rows * cellH
-		scaled := resize.Thumbnail(uint(pxW), uint(pxH), img, resize.Bilinear)
-		b := scaled.Bounds()
-		canvas := image.NewRGBA(image.Rect(0, 0, pxW, pxH))
-		x := (pxW - b.Dx()) / 2
-		y := (pxH - b.Dy()) / 2
-		draw.Draw(canvas, image.Rect(x, y, x+b.Dx(), y+b.Dy()), scaled, b.Min, draw.Over)
-		var out strings.Builder
-		if renderImageTo(&out, canvas, cols, rows, true) == nil {
-			seq = out.String()
-		}
-	}
-	if o.coverBlocks == nil {
-		o.coverBlocks = make(map[string]coverBlockSeq)
-	}
-	o.coverBlocks[ck] = coverBlockSeq{seq: seq, src: path}
-	return seq
-}
-
 // coverKeysInRange returns the cover keys of one column row range.
 //
 // coverKeysInRange 返回一列行范围内的条目封面键。
@@ -425,16 +371,15 @@ func coverKeysInRange(col mediaLevel, from, to int) []string {
 }
 
 // renderSearchCardColumns draws the online search screen: the scope column in
-// text rows on the left, the result columns in three-row cover cards and the
-// cover preview of the cursor row on the right. Ancestor result columns dim,
-// the current one stays active and the preview children dim like the tree
-// preview. Every result row draws its card whatever the song name display
-// mode is, so the name display key never turns the cards off.
+// text rows on the left and the result columns in three-row cover cards. The
+// preview column keeps the plain text children rows of the tree preview. An
+// ancestor result column dims and the current one stays active. Every result
+// row draws its card whatever the song name display mode is, so the name
+// display key never turns the cards off.
 //
 // renderSearchCardColumns 绘制在线搜索屏：左侧范围列保持文本行，结果列
-// 绘制三行封面卡片，右侧是光标行的封面预览。祖先结果列暗化，当前列正常，
-// 预览子行与树预览一样暗化。每个结果行都绘制卡片，与歌曲名显示模式无关，
-// 名称显示键不会关掉卡片。
+// 绘制三行封面卡片。预览列保持树预览的文本子行。祖先结果列暗化，当前列
+// 正常。每个结果行都绘制卡片，与歌曲名显示模式无关，名称显示键不会关掉卡片。
 func (o *Media) renderSearchCardColumns(w, listTop, listHeight int, set map[string]bool) string {
 	geoms, preview := o.planColumns(w)
 	if len(geoms) == 0 {
@@ -497,12 +442,14 @@ func (o *Media) renderSearchCardColumns(w, listTop, listHeight int, set map[stri
 		}
 		o.drawSearchCardColumn(&buf, geom, i != last, topPad, cellW, cellH, listTop, listHeight, set)
 	}
-	o.drawSearchPreview(&buf, preview, cellW, cellH, listTop, listHeight, set)
+	if preview != nil {
+		previewSpill := max(w-1-preview.x-preview.width, 0)
+		for row := range listHeight {
+			buf.WriteString(o.drawMediaRow(*preview, row, listTop, true, false, set, listHeight, previewSpill))
+		}
+	}
 	cur := geoms[last].col
 	keys := coverKeysInRange(cur, max(cur.offset-cardItems, 0), cur.offset+cardItems*2)
-	if preview != nil {
-		keys = append(keys, coverKeysInRange(preview.col, max(preview.col.offset, 0), preview.col.offset+cardItems)...)
-	}
 	if len(keys) > 0 {
 		o.app.prefetchCoverCardsByKey(keys, cellW, cellH, true)
 	}
@@ -524,54 +471,5 @@ func (o *Media) drawSearchCardColumn(buf *strings.Builder, geom mediaGeometry, d
 			break
 		}
 		o.drawCoverCardEntry(buf, geom, row, 0, topPad, idx, listTop, dim, set, cellW, cellH)
-	}
-}
-
-// drawSearchPreview draws the cover preview of the cursor row in the preview
-// column. A song row takes the whole column as one big cover scaled to fit
-// the cell grid and centered. A playlist, album or artist row takes a cover
-// block at the top whose height is the near-square size of the column width
-// capped at half the listing area, and its child rows list below the block. A
-// row without a cover lists its children only. An uncached cover leaves the
-// block blank and the layout never moves.
-//
-// drawSearchPreview 在预览列绘制光标行的封面预览。歌曲行整列画一张大封面，
-// 按格子比例缩放并居中。歌单、专辑与歌手行在顶部画封面块，块高度取列宽内
-// 接近方形的尺寸并封顶为列表区的一半，子行列在块下方。没有封面的行只列
-// 子行。封面未缓存时区块留白，布局不动。
-func (o *Media) drawSearchPreview(buf *strings.Builder, preview *mediaGeometry, cellW, cellH, listTop, listHeight int, set map[string]bool) {
-	if preview == nil {
-		return
-	}
-	entry, ok := o.cursorEntry()
-	blockH := 0
-	if ok && entry.coverKey != "" {
-		switch entry.kind {
-		case mediaEntrySong:
-			seq := o.searchCoverSeq(entry.coverKey, cellW, cellH, preview.width, listHeight)
-			if seq != "" {
-				fmt.Fprintf(buf, "\x1b[%d;%dH%s", listTop, preview.x, seq)
-			}
-			return
-		case mediaEntryPlaylist, mediaEntryAlbum, mediaEntryArtist:
-			blockH = min(max(preview.width*cellW/cellH, 1), listHeight/2)
-			seq := o.searchCoverSeq(entry.coverKey, cellW, cellH, preview.width, blockH)
-			if seq != "" {
-				fmt.Fprintf(buf, "\x1b[%d;%dH%s", listTop, preview.x, seq)
-			}
-		}
-	}
-	col := preview.col
-	pad := (listHeight - blockH) % 3 / 2
-	for idx := col.offset; idx < len(col.entries); idx++ {
-		if col.entries[idx].kind == mediaEntrySeparator {
-			continue
-		}
-		row := idx - col.offset
-		y := listTop + blockH + pad + row*3
-		if y+2 > listTop+listHeight {
-			break
-		}
-		o.drawCoverCardEntry(buf, *preview, row, blockH, pad, idx, listTop, true, set, cellW, cellH)
 	}
 }

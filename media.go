@@ -464,14 +464,6 @@ type Media struct {
 	// 它，一连串重绘因此每次扫描读一次盘，而不是每次重绘读一次。
 	previewListings map[string][]mediaEntry
 
-	// coverBlocks caches the preview cover block renders of the search screen,
-	// keyed by the cover key, the block size and the cell size. One render
-	// serves many redraws and re-renders when the cached cover file changes.
-	//
-	// coverBlocks 缓存搜索屏预览封面区块的渲染，键为封面键、区块尺寸与
-	// 单元格尺寸。一次渲染服务多次重绘，缓存封面文件变化时重新渲染。
-	coverBlocks map[string]coverBlockSeq
-
 	editMode bool
 	editSel  map[string]bool
 	editClip editClipboard

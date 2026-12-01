@@ -471,10 +471,6 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 		if preview := o.previewColumn(); preview != nil {
 			pcol = preview
 			ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
-		} else if o.searchCards() {
-			if entry, ok := o.cursorEntry(); ok && entry.coverKey != "" {
-				pcol = &mediaLevel{title: entry.name, cursor: -1}
-			}
 		}
 	}
 
