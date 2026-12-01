@@ -257,25 +257,28 @@ max_search_dirs = 15
 # 取值 3 至 500。
 min_column_width = 15
 
-# Width of the tree root column - the first column of the Media tree keeps this width everywhere.
+# Minimum width of the tree root column - the first column of the Media tree grows with its names and never
+# narrows below this width.
 #
-# 媒体库树根列宽度 - 媒体库树第一列在任何场景下都保持该宽度。
+# 媒体库树根列的最小宽度 - 媒体库树第一列随名字增长，不会窄于该值。
 # 取值 3 至 500。
 root_column_width = 20
 
-# Width of the other navigation columns - every category column and every song list under a playlist
-# shares this one width, so nothing resizes while switching.
+# Minimum width of the other navigation columns - every category column and every song list under a playlist
+# grows with its content and never narrows below this width. On a wide terminal a column may grow up to one
+# fifth of the screen, so the current column never takes the whole row.
 #
-# 其余导航列宽度 - 每个分类列与每个歌单下的歌曲列共用该宽度，切换时不会变形。
+# 其余导航列的最小宽度 - 每个分类列与每个歌单下的歌曲列随内容增长，不会窄于该值。
+# 终端宽时一列最多长到屏幕的五分之一，当前列不会吃掉整行。
 # 取值 3 至 500。
 nav_column_width = 36
 
-# Fixed width of the two text lines in a cover card - the title line and the artist line share this width.
-# Every card row takes the same width, so column positions never move while song metadata loads.
-# Text wider than this is cut with an ellipsis.
+# Minimum text width of a cover card - the card takes the wider of its two text lines and never narrows
+# below this width. The column grows with the names up to the navigation cap and wider text is cut with
+# an ellipsis.
 #
-# 封面卡片两行文本的固定宽度 - 歌名行与歌手行共用该宽度。
-# 每个卡片行同宽，歌曲元数据加载时列位置不动。超宽文本按省略号截断。
+# 封面卡片两行文本的最小宽度 - 卡片取两行文本中较宽的一行，宽度不小于该值。
+# 列随名字长到导航上限，超宽文本按省略号截断。
 # 取值 3 至 500。
 card_text_width = 24
 

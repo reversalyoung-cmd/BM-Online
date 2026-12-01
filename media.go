@@ -494,7 +494,18 @@ type Media struct {
 	pickMode       bool
 	pickEntry      mediaEntry
 	pickBaseLevels int
-	download       *mediaDownloader
+
+	// pickWidths holds the column widths the picker froze when it opened, keyed
+	// by column index, and pickWidthScreen is the window width they were
+	// measured for. One added song therefore never moves a column, and only a
+	// window resize measures them again.
+	//
+	// pickWidths 保存选择器打开时冻结的列宽，按列下标存放；pickWidthScreen 是
+	// 测量这些宽度时的窗口宽度。加一首歌因此不会移动列，只有窗口尺寸变化才
+	// 重新测量。
+	pickWidths      map[int]int
+	pickWidthScreen int
+	download        *mediaDownloader
 
 	sortMode         int
 	nameDisplayMode  int

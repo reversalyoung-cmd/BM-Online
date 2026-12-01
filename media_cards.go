@@ -44,32 +44,61 @@ func (o *Media) coverCardText(entry mediaEntry) (string, string) {
 	return name + "/", ""
 }
 
-// coverCardItemWidth returns the fixed display width one cover card entry
-// takes: the cover, the text gutter and the configured card text width. The
-// width never depends on the metadata text, so column positions stay put
-// while the background metadata reads land.
+// coverCardItemWidth returns the display width one cover card entry takes: the
+// cover, the text gutter and the wider of its two text lines, never below the
+// configured card text width. A long name keeps its room and a short one never
+// narrows the card below the setting.
 //
-// coverCardItemWidth 返回一个封面卡片条目固定的显示宽度：封面加文本间隙加
-// 配置的卡片文本宽度。宽度不随元数据文本变化，后台元数据落地时列位置不动。
-func (o *Media) coverCardItemWidth(cellW, cellH int) int {
+// coverCardItemWidth 返回一个封面卡片条目占用的显示宽度：封面加文本间隙加
+// 两行文本中较宽的一行，不小于配置的卡片文本宽度。长名字保留它的位置，
+// 短名字不会把卡片压到配置值以下。
+func (o *Media) coverCardItemWidth(entry mediaEntry, cellW, cellH int) int {
 	coverW := coverCardCellWidth(cellW, cellH)
-	return coverW + 4 + GlobalConfig.App.CardTextWidth
+	textW := o.coverCardTextWidth(entry)
+	textW = max(textW, GlobalConfig.App.CardTextWidth)
+	return coverW + 4 + textW
+}
+
+// coverCardTextWidth measures the two text lines of one card without asking for
+// a tag read: an online row carries its own title, artists and album, a local
+// row measures by its file name, and every other row has its text at hand. One
+// frame therefore never bursts a tag read per row, and a landed tag read only
+// refines the width by a few cells.
+//
+// coverCardTextWidth 测量一个卡片的两行文本，不触发标签读取：在线行自带歌名、
+// 歌手与专辑，本地行按文件名测量，其余行的文本本来就在手边。
+// 一帧因此不会为每行触发一次标签读取，标签落地后宽度只变化几个字符。
+func (o *Media) coverCardTextWidth(entry mediaEntry) int {
+	switch entry.kind {
+	case mediaEntrySong:
+		sub := entry.track.artists
+		if entry.track.album != "" {
+			if sub != "" {
+				sub += " - "
+			}
+			sub += entry.track.album
+		}
+		return max(cellWidth(entry.track.title), cellWidth(sub))
+	case mediaEntryLocalFile:
+		return cellWidth(entry.name)
+	}
+	line1, line2 := o.coverCardText(entry)
+	return max(cellWidth(line1), cellWidth(line2))
 }
 
 // coverCardColumnWidth returns the display width one column needs for its
-// cover card rows. Every card row takes the same width, so the column width
-// is constant whatever rows the level holds.
+// cover card rows: the widest card of the column.
 //
-// coverCardColumnWidth 返回一列封面卡片行所需的显示宽度。
-// 每个卡片行同宽，列宽与层内的行无关，恒定不变。
+// coverCardColumnWidth 返回一列封面卡片行所需的显示宽度：该列最宽的卡片。
 func (o *Media) coverCardColumnWidth(col mediaLevel, cellW, cellH int) int {
+	width := 1
 	for _, entry := range col.entries {
 		if entry.kind == mediaEntrySeparator {
 			continue
 		}
-		return o.coverCardItemWidth(cellW, cellH)
+		width = max(width, o.coverCardItemWidth(entry, cellW, cellH))
 	}
-	return 1
+	return width
 }
 
 // drawCoverCardEntry draws one column entry as a three-row cover card inside

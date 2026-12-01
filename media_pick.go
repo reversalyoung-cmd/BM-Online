@@ -49,6 +49,8 @@ func (o *Media) enterPickMode() {
 	}
 	o.editSel[editMarkKey(*level, entry)] = true
 	o.editClip = editClipboard{entries: []mediaEntry{entry}, cut: false, sourceID: 0, levelKey: editLevelKey(*level)}
+	o.pickWidths = nil
+	o.pickWidthScreen = 0
 	o.levels = append(o.levels, o.buildPickRootLevel())
 	o.rebuildLevelEntries(o.currentLevel(), false)
 	o.setStatus("")
@@ -88,6 +90,8 @@ func (o *Media) exitPickMode() {
 	o.pickBaseLevels = 0
 	o.editSel = nil
 	o.editClip = editClipboard{}
+	o.pickWidths = nil
+	o.pickWidthScreen = 0
 	o.cancelCreate()
 	o.searchMode = searchNone
 	o.searchQuery = ""
@@ -138,6 +142,30 @@ func (o *Media) handlePickKey(key rune) {
 		o.pickCommit()
 	}
 	o.redraw()
+}
+
+// pickColumnWidth returns the frozen width of one picker column. The width is
+// measured when the column first shows, widened by the window size, and kept
+// until the window resizes, so adding a song or a playlist row never moves the
+// columns. A width never falls below the configured navigation width and never
+// passes a third of the window.
+//
+// pickColumnWidth 返回选择器一列的冻结宽度。列首次出现时测量，按窗口尺寸
+// 放宽，保留到窗口尺寸变化为止，加歌或加歌单行都不会移动列。
+// 宽度不低于配置的导航宽度，也不超过窗口的三分之一。
+func (o *Media) pickColumnWidth(index, measured, w int) int {
+	if o.pickWidths == nil || o.pickWidthScreen != w {
+		o.pickWidths = make(map[int]int)
+		o.pickWidthScreen = w
+	}
+	if width, ok := o.pickWidths[index]; ok {
+		return width
+	}
+	_, navW, _ := columnWidths()
+	width := max(measured, navW, w/6)
+	width = min(width, max(w/3, navW))
+	o.pickWidths[index] = width
+	return width
 }
 
 // pickPaste handles the paste key of the picker. A song result pastes from the

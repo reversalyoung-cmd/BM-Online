@@ -78,7 +78,7 @@ func (o *Media) searchFolderWidth(col mediaLevel, widths nameWidths) int {
 			if entry.kind == mediaEntrySeparator {
 				break
 			}
-			width = max(width, o.coverCardItemWidth(cellW, cellH))
+			width = max(width, o.coverCardItemWidth(entry, cellW, cellH))
 		}
 		return width
 	}
@@ -430,26 +430,33 @@ func columnWidths() (root, nav, previewMin int) {
 }
 
 // planColumns computes the geometry of the visible tree columns and of the
-// preview column. The tree root column keeps its narrow configured width and
-// every other navigation column keeps the one shared configured width, so no
-// column resizes while the cursor moves or while the user switches between
-// categories and playlists. The preview column takes the rest of the row up
-// to one blank column before the scrollbar and exists only when the folder
-// under the cursor previews something into at least min_column_width columns. The leftmost columns give up their slot
-// first when the fixed widths do not all fit. On the search screen the scope
-// column keeps its padded content width on the left edge, the result columns
-// beside it take the cover card row width while the screen draws cards and
-// the shared fixed width otherwise, and a cursor row with a cover keeps a
-// preview column even without children; while the query is being typed the
-// screen shows the scope column alone.
+// preview column. Every navigation column takes the width its content needs,
+// never below the configured width and never above the navigation cap, so a
+// long name keeps its room and a short one never narrows the column below the
+// setting. The root column never narrows below root_column_width. The columns
+// grow from the left edge and stop once the current column reaches the middle
+// of the screen; a deeper level then folds the leftmost column and slides the
+// group back towards the middle instead of pushing the current column further
+// right. The preview column takes the next slot with the width its content
+// needs, capped by the room before the scrollbar, and it shows only when that
+// share reaches min_column_width. On the search screen the scope column keeps
+// its padded content width on the left edge and the result columns take their
+// content width; while the query is being typed the screen shows the scope
+// column alone. The scope column keeps the columns of the search screen on
+// its right edge, so a folded result column never leaves a divider floating in
+// the gap. The tree picker keeps the widths it measured when it opened
+// until the window resizes, so adding a song never moves the target column.
 //
-// planColumns 计算可见树列与预览列的几何位置。树根列保持配置的窄宽度，
-// 其余导航列共用同一个配置宽度，因此光标移动或在分类与歌单间切换时
-// 任何列都不变形。预览列占剩余空间，右缘在滚动条前留一列空白，且只有
-// 光标处文件夹有预览内容、分到的宽度不小于 min_column_width 时才存在。固定宽度放不下时
-// 最左的列先让出位置。搜索屏的范围列保持加宽后的内容宽度固定在左边缘，
-// 绘制卡片时旁边的结果列取封面卡片行宽，否则取同样的固定宽度，
-// 带封面的光标行没有子行也保留预览列；输入查询期间该列单独显示。
+// planColumns 计算可见树列与预览列的几何位置。每个导航列取内容所需宽度，
+// 不小于配置宽度，也不超过导航上限，长名字保留它的位置，
+// 短名字不会把列压到配置值以下。根列不小于 root_column_width。
+// 列从左边向右生长，当前列抵达屏幕中部就停；再深一层折叠最左列，
+// 并把整组列滑回中部，而不是把当前列继续右推。预览列占据下一个列位，
+// 宽度取内容所需宽度，上限为滚动条前的剩余空间，分到的宽度达到
+// min_column_width 时才显示。搜索屏范围列保持加宽后的内容宽度固定在左边缘，
+// 结果列取内容宽度，折叠时不右滑，分隔线不会浮在空档里；
+// 输入查询期间只显示范围列。树选择器保留打开时测得的列宽，
+// 窗口尺寸变化才重算，加歌时目标列不移动。
 func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	cols := o.levels
 	if o.editMode {
@@ -471,82 +478,66 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	}
 	var pcol *mediaLevel
 	var ppad nameWidths
+	pfull := 0
 	if len(o.levels) > 0 {
 		if preview := o.previewColumn(); preview != nil {
 			pcol = preview
 			ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
+			pfull = o.columnContentWidth(*pcol, ppad)
 		}
 	}
 
 	avail := w - 1
 	last := len(cols) - 1
 	searchScope := searchScreen && cols[0].isSearch
-
-	// The scope column keeps its padded content width on the left edge; the
-	// tree columns take their fixed widths and the preview column takes the
-	// rest of the row.
-	//
-	// 范围列保持加宽后的内容宽度固定在左边缘，树列取固定宽度，
-	// 预览列占剩余空间。
 	catWidth := 0
 	if searchScope {
 		catWidth = min(max(o.columnContentWidth(cols[0], pads[0])+leftColumnExtraWidth, searchScopeMinWidth), avail)
 	}
 	firstNav := 0
+	baseX := 1
 	if searchScope {
 		firstNav = 1
+		baseX = 1 + catWidth + 1
 	}
-	room := avail
-	if searchScope {
-		room = avail - catWidth - 1
-	}
-	if room < 1 {
-		room = 1
-	}
-
+	room := max(avail-(baseX-1), 1)
 	rootIdx := 0
 	if searchScope && o.pickMode {
 		rootIdx = o.pickBaseLevels
 	}
+
+	// The scope column keeps its own width on the left edge and every
+	// navigation column takes its content width within the navigation limits.
+	//
+	// 范围列在左边缘保持自己的宽度，每个导航列在导航上限内取内容宽度。
+	navCap := autoNavWidth(w)
 	widths := make([]int, len(cols))
-	for i := range cols {
-		widths[i] = navW
-	}
-	if rootIdx >= 0 && rootIdx < len(widths) {
-		widths[rootIdx] = rootW
-	}
-	if o.showCards() {
-		cellW, cellH := terminalCellSize()
-		cardW := o.coverCardItemWidth(cellW, cellH)
-		for i := firstNav; i < len(widths); i++ {
-			if !cols[i].isSearch && i != rootIdx {
-				widths[i] = cardW
-			}
+	for i := firstNav; i <= last; i++ {
+		width := max(o.columnContentWidth(cols[i], pads[i]), navW)
+		limit := navCap
+		if i == rootIdx {
+			width = max(o.columnContentWidth(cols[i], pads[i]), rootW)
+			limit = max(navCap, rootW)
 		}
+		widths[i] = min(width, limit)
+	}
+	if searchScope {
+		widths[0] = catWidth
 	}
 
-	// The picker row prefers the searched rows and the tree content: the pick
-	// root gives way before the columns to its left and the search scope goes
-	// with it, so the flow of adding one song to one playlist keeps the song
-	// list and the target column on screen. Every other row drops the leftmost
-	// navigation columns first. The current column never gives up its slot.
-	//
-	// 选择器优先保住搜出的行与树内容：选择器根列先于它左侧的列让位，
-	// 搜索范围列也一并让出，把某首歌加进某个歌单时歌单列与目标列留在屏上。
-	// 其余场合最左的导航列先让位。当前列永不相让。
-	yield := make([]int, 0, len(cols))
-	for i := firstNav; i < last; i++ {
-		yield = append(yield, i)
-	}
-	kept, _ := fitNavColumns(widths, firstNav, last, room, yield)
+	kept := make([]bool, len(cols))
 	colWidths := widths
+	x := baseX
 	scopeShown := searchScope
 	if o.pickMode {
+		for i := firstNav; i <= last; i++ {
+			widths[i] = o.pickColumnWidth(i, widths[i], w)
+		}
 		groupIdx := -1
 		if o.pickBaseLevels >= 2 && o.pickBaseLevels-1 <= last {
 			groupIdx = o.pickBaseLevels - 1
 		}
-		kept, colWidths = pickKeptColumns(widths, firstNav, last, avail, rootIdx, groupIdx, catWidth)
+		kept, colWidths = pickKeptColumns(widths, firstNav, last, room, rootIdx, groupIdx, catWidth)
 		span := 0
 		seen := false
 		for i := firstNav; i <= last; i++ {
@@ -560,13 +551,18 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 			seen = true
 		}
 		scopeShown = searchScope && span+catWidth+1 <= avail
+	} else {
+		kept, colWidths, x = planAutoGroup(widths, firstNav, last, baseX, avail, w/2, previewMin)
+		if searchScope {
+			x = baseX
+		}
 	}
 
 	geoms := make([]mediaGeometry, 0, last-firstNav+2)
-	x := 1
 	if scopeShown {
 		geoms = append(geoms, mediaGeometry{x: 1, width: catWidth, col: cols[0], nameWidths: pads[0]})
-		x = 1 + catWidth + 1
+	} else {
+		x = 1
 	}
 	for i := firstNav; i <= last; i++ {
 		if !kept[i] {
@@ -577,13 +573,82 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	}
 	var preview *mediaGeometry
 	if pcol != nil {
-		previewWidth := avail - x
+		previewWidth := min(pfull, max(avail-x, 0))
 		if previewWidth >= previewMin {
 			preview = &mediaGeometry{x: x, width: previewWidth, col: *pcol, nameWidths: ppad}
 		}
 	}
 	clampGeometryWidth(geoms, preview, w)
 	return geoms, preview
+}
+
+// autoNavWidth returns the widest a navigation column may grow: the configured
+// navigation width or one fifth of the screen when the screen is wider. The
+// window-based widening keeps long names readable on a large terminal without
+// letting one column take the row.
+//
+// autoNavWidth 返回导航列允许长到的最大宽度：配置的导航宽度，屏幕更宽时取
+// 屏幕的五分之一。按窗口放宽让长名字在大终端上可读，又不让一列吃掉整行。
+func autoNavWidth(w int) int {
+	_, navW, _ := columnWidths()
+	return max(navW, w/5)
+}
+
+// planAutoGroup places the navigation columns of the auto layout. The current
+// column takes its content width, its parent keeps one slot beside it, and the
+// ancestor columns join from the right only while the group still ends before
+// the middle of the screen. A current column that cannot keep its parent shows
+// alone with all the room. When any column gives way the group slides right so
+// the current column ends near the middle; the group never starts left of
+// baseX.
+//
+// planAutoGroup 排布 auto 布局的导航列。当前列取内容宽度，父列保留旁边一个
+// 列位，祖先列从右往左加入，直到整组列越过屏幕中部为止。当前列放不下父列时
+// 单独占满可用宽度。任何列让位时整组向右滑动，使当前列落在中部附近；
+// 组的左缘不早于 baseX。
+func planAutoGroup(full []int, first, last, baseX, avail, mid, minWidth int) ([]bool, []int, int) {
+	widths := make([]int, len(full))
+	kept := make([]bool, len(full))
+	room := max(avail-(baseX-1), 1)
+	parentBudget := 0
+	if last > first {
+		parentBudget = full[last-1] + 1
+	}
+	curWidth := min(full[last], max(room-parentBudget, 1))
+	floor := min(full[last], minWidth)
+	onlyCurrent := false
+	if curWidth < floor {
+		onlyCurrent = true
+		curWidth = min(full[last], room)
+	}
+	widths[last] = max(curWidth, 1)
+	kept[last] = true
+	group := widths[last]
+	if !onlyCurrent && last > first {
+		widths[last-1] = max(full[last-1], 1)
+		kept[last-1] = true
+		group += widths[last-1] + 1
+	}
+	midRoom := max(mid-baseX+1, 1)
+	for i := last - 2; i >= first && !onlyCurrent; i-- {
+		if full[i] > midRoom-group {
+			break
+		}
+		widths[i] = max(full[i], 1)
+		kept[i] = true
+		group += widths[i] + 1
+	}
+	start := baseX
+	shown := 0
+	for i := first; i <= last; i++ {
+		if kept[i] {
+			shown++
+		}
+	}
+	if shown < last-first+1 {
+		start = max(mid-group+1, baseX)
+	}
+	return kept, widths, start
 }
 
 // clampGeometryWidth caps every column at the screen width, so a configured
@@ -645,53 +710,16 @@ func (o *Media) planColumnsOffline(w int) ([]mediaGeometry, *mediaGeometry) {
 	}
 
 	avail := w - 1
-	mid := w / 2
 	last := len(cols) - 1
-	parentBudget := 0
-	if last > 0 {
-		parentBudget = full[last-1] + 1
-	}
-	curWidth := min(full[last], avail-parentBudget)
-	floor := min(full[last], minWidth)
-	onlyCurrent := false
-	if curWidth < floor {
-		onlyCurrent = true
-		curWidth = min(full[last], avail)
-	}
-	curWidth = max(curWidth, 1)
+	kept, widths, x := planAutoGroup(full, 0, last, 1, avail, w/2, minWidth)
 
-	widths := make([]int, len(cols))
-	placed := make([]int, 0, len(cols))
-	widths[last] = curWidth
-	placed = append(placed, last)
-	midRemain := mid - curWidth
-	if !onlyCurrent && last > 0 {
-		widths[last-1] = max(full[last-1], 1)
-		placed = append(placed, last-1)
-		midRemain -= widths[last-1] + 1
-	}
-	for i := last - 2; i >= 0 && !onlyCurrent; i-- {
-		if full[i] > midRemain {
-			break
+	geoms := make([]mediaGeometry, 0, len(cols))
+	for i := range cols {
+		if !kept[i] {
+			continue
 		}
-		widths[i] = max(full[i], 1)
-		placed = append(placed, i)
-		midRemain -= widths[i] + 1
-	}
-
-	total := 0
-	for _, i := range placed {
-		total += widths[i] + 1
-	}
-	total--
-	x := 1
-	if len(placed) < len(cols) {
-		x = max(mid-total+1, 1)
-	}
-	geoms := make([]mediaGeometry, 0, len(placed))
-	for _, idx := range slices.Backward(placed) {
-		geoms = append(geoms, mediaGeometry{x: x, width: widths[idx], col: cols[idx], nameWidths: pads[idx]})
-		x += widths[idx] + 1
+		geoms = append(geoms, mediaGeometry{x: x, width: widths[i], col: cols[i], nameWidths: pads[i]})
+		x += widths[i] + 1
 	}
 
 	var preview *mediaGeometry
@@ -773,50 +801,6 @@ func pickKeptColumns(widths []int, firstNav, last, room, rootIdx, groupIdx, grou
 		out[last] = min(out[last], room)
 	}
 	return kept, out
-}
-
-// fitNavColumns decides which navigation columns stay visible. Columns
-// leave in the given yield order and the ones left keep their widths; the
-// current column never leaves. It reports the kept columns and the width they
-// span with the gaps between them. When even the current column alone is too
-// wide it narrows to the room.
-//
-// fitNavColumns 决定哪些导航列留在屏上。列按给定的让位顺序离开，留下的保持
-// 各自宽度，当前列永不离开。返回保留列与它们连同间隔的总宽。
-// 当前列单独也放不下时收窄到剩余空间。
-func fitNavColumns(widths []int, firstNav, last, room int, yield []int) ([]bool, int) {
-	kept := make([]bool, last+1)
-	for i := firstNav; i <= last; i++ {
-		kept[i] = true
-	}
-	span := func() int {
-		total := 0
-		seen := false
-		for i := firstNav; i <= last; i++ {
-			if !kept[i] {
-				continue
-			}
-			if seen {
-				total++
-			}
-			total += widths[i]
-			seen = true
-		}
-		return total
-	}
-	for _, drop := range yield {
-		if span() <= room {
-			break
-		}
-		if drop != last {
-			kept[drop] = false
-		}
-	}
-	if span() > room {
-		kept = make([]bool, last+1)
-		kept[last] = true
-	}
-	return kept, min(span(), room)
 }
 
 // renderColumns draws the tree columns: the current column at the right end,
