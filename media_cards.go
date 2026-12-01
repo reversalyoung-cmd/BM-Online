@@ -370,16 +370,16 @@ func coverKeysInRange(col mediaLevel, from, to int) []string {
 	return keys
 }
 
-// renderSearchCardColumns draws the online search screen: the scope column in
-// text rows on the left and the result columns in three-row cover cards. The
-// preview column keeps the plain text children rows of the tree preview. An
-// ancestor result column dims and the current one stays active. Every result
-// row draws its card whatever the song name display mode is, so the name
-// display key never turns the cards off.
+// renderSearchCardColumns draws the online search screen in the cover card
+// mode: the scope column keeps text rows on the left, the result columns
+// draw three-row cover cards and the preview column shows the children of
+// the cursor row as dimmed cards. An ancestor result column dims and the
+// current one stays active. The name display key switches between these
+// cards and the plain text rows.
 //
-// renderSearchCardColumns 绘制在线搜索屏：左侧范围列保持文本行，结果列
-// 绘制三行封面卡片。预览列保持树预览的文本子行。祖先结果列暗化，当前列
-// 正常。每个结果行都绘制卡片，与歌曲名显示模式无关，名称显示键不会关掉卡片。
+// renderSearchCardColumns 以封面卡片模式绘制在线搜索屏：左侧范围列保持
+// 文本行，结果列绘制三行封面卡片，预览列把光标行的子行画成暗化卡片。
+// 祖先结果列暗化，当前列正常。名称显示键在卡片与文本行之间切换。
 func (o *Media) renderSearchCardColumns(w, listTop, listHeight int, set map[string]bool) string {
 	geoms, preview := o.planColumns(w)
 	if len(geoms) == 0 {
@@ -443,25 +443,25 @@ func (o *Media) renderSearchCardColumns(w, listTop, listHeight int, set map[stri
 		o.drawSearchCardColumn(&buf, geom, i != last, topPad, cellW, cellH, listTop, listHeight, set)
 	}
 	if preview != nil {
-		previewSpill := max(w-1-preview.x-preview.width, 0)
-		for row := range listHeight {
-			buf.WriteString(o.drawMediaRow(*preview, row, listTop, true, false, set, listHeight, previewSpill))
-		}
+		o.drawSearchCardColumn(&buf, *preview, true, topPad, cellW, cellH, listTop, listHeight, set)
 	}
 	cur := geoms[last].col
 	keys := coverKeysInRange(cur, max(cur.offset-cardItems, 0), cur.offset+cardItems*2)
+	if preview != nil {
+		keys = append(keys, coverKeysInRange(preview.col, max(preview.col.offset, 0), preview.col.offset+cardItems)...)
+	}
 	if len(keys) > 0 {
 		o.app.prefetchCoverCardsByKey(keys, cellW, cellH, true)
 	}
 	return buf.String()
 }
 
-// drawSearchCardColumn draws one result column of the search screen as
-// three-row cover cards: every entry takes one card row from the top of the
-// listing area down.
+// drawSearchCardColumn draws one column of the search screen as three-row
+// cover cards: every entry takes one card row from the top of the listing
+// area down. The preview column draws its children dimmed through it.
 //
-// drawSearchCardColumn 把搜索屏的一个结果列绘制为三行封面卡片：
-// 每个条目从列表区顶部起占一个卡片行。
+// drawSearchCardColumn 把搜索屏的一个列绘制为三行封面卡片：每个条目从
+// 列表区顶部起占一个卡片行。预览列的子行经它画成暗化卡片。
 func (o *Media) drawSearchCardColumn(buf *strings.Builder, geom mediaGeometry, dim bool, topPad, cellW, cellH, listTop, listHeight int, set map[string]bool) {
 	col := geom.col
 	for idx := col.offset; idx < len(col.entries); idx++ {

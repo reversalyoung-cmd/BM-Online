@@ -1194,15 +1194,16 @@ func (o *Media) coverCards() bool {
 	return o.offlineLibrary() && !o.app.forcedTextMode
 }
 
-// searchCards reports whether the online search screen draws cover cards in
-// its current context: outside terminal multiplexers and with the tree picker
-// closed. The cards show whatever song name display mode is set, so the name
-// display key never turns them off.
+// searchCards reports whether the online search screen draws cover cards:
+// the cover card name display mode outside terminal multiplexers with the
+// tree picker closed. The name display key switches between these cards and
+// the plain text rows.
 //
-// searchCards 报告在线搜索屏当前上下文是否绘制封面卡片：终端复用器之外、
-// 树选择器关闭时。卡片与歌曲名显示模式无关，名称显示键不会关掉它们。
+// searchCards 报告在线搜索屏是否绘制封面卡片：封面卡片显示模式、
+// 终端复用器之外、树选择器关闭时。名称显示键在卡片与文本行之间切换。
 func (o *Media) searchCards() bool {
-	return o.app != nil && o.view == onlineViewSearch && !o.app.forcedTextMode && !o.pickMode
+	return o.app != nil && o.view == onlineViewSearch && !o.app.forcedTextMode && !o.pickMode &&
+		nameDisplayEffective(o.nameDisplayMode, true) == nameDisplayCoverCard
 }
 
 // applyOfflineSwitch resets the page state after the session mode changed. The
@@ -2612,7 +2613,8 @@ func (o *Media) cycleSortMode() {
 // cycleNameDisplayMode 切换到下一个歌曲名显示模式，为记忆模式保存该选择，
 // 并在页脚显示新模式。同步选项开启时播放列表跟随同一模式。
 func (o *Media) cycleNameDisplayMode() {
-	o.app.applyNameDisplayMode(true, nextNameDisplayMode(o.nameDisplayMode, o.coverCards()))
+	cardOK := o.coverCards() || (o.view == onlineViewSearch && !o.app.forcedTextMode && !o.pickMode)
+	o.app.applyNameDisplayMode(true, nextNameDisplayMode(o.nameDisplayMode, cardOK))
 	o.nameDisplayTimer = nameDisplayTicks
 	o.sortDisplayTimer = 0
 }
