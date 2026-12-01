@@ -60,14 +60,17 @@ func (t idxTrack) songItem() ncm.SongItem {
 }
 
 // idxPlaylist is one playlist folder of the tree. owned marks a playlist of
-// the logged in account that can be modified.
+// the logged in account that can be modified. cover carries its cover art
+// address, empty when the account list has not landed yet.
 //
 // idxPlaylist 是树中的一个歌单文件夹。owned 标记登录账号可修改的歌单。
+// cover 保存封面地址，账号列表未落地时为空。
 type idxPlaylist struct {
 	id     int64
 	name   string
 	count  int
 	owned  bool
+	cover  string
 	tracks []idxTrack
 	loaded bool
 	stale  bool
@@ -210,8 +213,12 @@ func (ix *onlineIndex) loadAll() {
 				if len(fields) > 3 {
 					owned, _ = strconv.ParseBool(fields[3])
 				}
+				cover := ""
+				if len(fields) > 4 {
+					cover = fields[4]
+				}
 				ix.byID[id] = len(ix.playlists)
-				ix.playlists = append(ix.playlists, idxPlaylist{id: id, name: fields[1], count: int(count), owned: owned})
+				ix.playlists = append(ix.playlists, idxPlaylist{id: id, name: fields[1], count: int(count), owned: owned, cover: cover})
 			}
 		}
 	}
@@ -284,6 +291,9 @@ func (ix *onlineIndex) parseTracksFile(fileName string, id int64) *idxPlaylist {
 		parsed, _ := strconv.ParseInt(head[1], 10, 64)
 		pl.count = int(parsed)
 	}
+	if len(head) >= 3 {
+		pl.cover = head[2]
+	}
 	for _, line := range lines[1:] {
 		fields := splitLine(line)
 		if len(fields) < 3 {
@@ -324,7 +334,7 @@ func (ix *onlineIndex) saveUser() {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\t%d\n", sanitizeField(ix.userName), ix.userID)
 	for _, pl := range ix.playlists {
-		fmt.Fprintf(&b, "%d\t%s\t%d\t%t\n", pl.id, sanitizeField(pl.name), pl.count, pl.owned)
+		fmt.Fprintf(&b, "%d\t%s\t%d\t%t\t%s\n", pl.id, sanitizeField(pl.name), pl.count, pl.owned, sanitizeField(pl.cover))
 	}
 	os.WriteFile(filepath.Join(ix.dir, indexUserFile), []byte(b.String()), 0644)
 }
@@ -334,7 +344,7 @@ func (ix *onlineIndex) saveUser() {
 // saveTracks 写入一个歌单文件。
 func (ix *onlineIndex) saveTracks(fileName string, pl *idxPlaylist) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\t%d\n", sanitizeField(pl.name), pl.count)
+	fmt.Fprintf(&b, "%s\t%d\t%s\n", sanitizeField(pl.name), pl.count, sanitizeField(pl.cover))
 	for _, track := range pl.tracks {
 		fmt.Fprintf(&b, "%d\t%s\t%s\t%s\t%s\n", track.id,
 			sanitizeField(track.artists), sanitizeField(track.title),
@@ -668,11 +678,14 @@ func (ix *onlineIndex) RefreshUser(client *ncm.Client) error {
 	ix.playlists = nil
 	ix.byID = make(map[int64]int)
 	for _, item := range items {
-		entry := idxPlaylist{id: item.ID, name: item.Name, count: item.TrackCount, owned: item.Owned}
+		entry := idxPlaylist{id: item.ID, name: item.Name, count: item.TrackCount, owned: item.Owned, cover: item.CoverURL}
 		if old, ok := loaded[item.ID]; ok {
 			entry.tracks = old.tracks
 			entry.loaded = old.loaded
 			entry.stale = old.stale
+			if entry.cover == "" {
+				entry.cover = old.cover
+			}
 			if entry.count == 0 {
 				entry.count = old.count
 			}
@@ -714,9 +727,9 @@ func (ix *onlineIndex) fetchTracks(client *ncm.Client, id int64) (idxPlaylist, e
 		if err != nil {
 			return idxPlaylist{}, err
 		}
-		return ix.storeTracks(id, "每日推荐", songs), nil
+		return ix.storeTracks(id, "每日推荐", "", songs), nil
 	}
-	_, ids, err := client.PlaylistDetail(id)
+	item, ids, err := client.PlaylistDetail(id)
 	if err != nil {
 		return idxPlaylist{}, err
 	}
@@ -728,14 +741,14 @@ func (ix *onlineIndex) fetchTracks(client *ncm.Client, id int64) (idxPlaylist, e
 	if pl := ix.Playlist(id); pl != nil {
 		name = pl.name
 	}
-	return ix.storeTracks(id, name, songs), nil
+	return ix.storeTracks(id, name, item.CoverURL, songs), nil
 }
 
 // storeTracks converts API songs into index tracks and writes the file.
 //
 // storeTracks 把接口歌曲转成索引曲目并写入文件。
-func (ix *onlineIndex) storeTracks(id int64, name string, songs []ncm.SongItem) idxPlaylist {
-	pl := idxPlaylist{id: id, name: name, count: len(songs), loaded: true}
+func (ix *onlineIndex) storeTracks(id int64, name, cover string, songs []ncm.SongItem) idxPlaylist {
+	pl := idxPlaylist{id: id, name: name, count: len(songs), loaded: true, cover: cover}
 	pl.tracks = make([]idxTrack, 0, len(songs))
 	ix.mu.Lock()
 	for _, song := range songs {
@@ -757,6 +770,11 @@ func (ix *onlineIndex) storeTracks(id int64, name string, songs []ncm.SongItem) 
 	case ix.byID[id] >= 0 && ix.byID[id] < len(ix.playlists) && ix.playlists[ix.byID[id]].id == id:
 		pos := ix.byID[id]
 		pl.name = ix.playlists[pos].name
+		if pl.cover == "" {
+			pl.cover = ix.playlists[pos].cover
+		} else {
+			ix.playlists[pos].cover = pl.cover
+		}
 		if pl.count == 0 {
 			pl.count = ix.playlists[pos].count
 		}

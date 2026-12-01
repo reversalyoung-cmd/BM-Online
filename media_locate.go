@@ -21,7 +21,11 @@ func (o *Media) accountPlaylistEntries() []mediaEntry {
 		if pl.id == likedID {
 			continue
 		}
-		entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned})
+		key := playlistCoverKey(pl.id)
+		if pl.cover != "" {
+			rememberCoverKeyURL(key, pl.cover)
+		}
+		entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned, coverKey: key, coverURL: pl.cover, count: pl.count})
 	}
 	return entries
 }

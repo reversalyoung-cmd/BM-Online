@@ -283,7 +283,11 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 			if pl.id == likedID {
 				continue
 			}
-			entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned, coverKey: playlistCoverKey(pl.id), count: pl.count})
+			key := playlistCoverKey(pl.id)
+			if pl.cover != "" {
+				rememberCoverKeyURL(key, pl.cover)
+			}
+			entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned, coverKey: key, coverURL: pl.cover, count: pl.count})
 		}
 		return entries, true
 	case mediaEntryPlaylist:
@@ -511,11 +515,11 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	if rootIdx >= 0 && rootIdx < len(widths) {
 		widths[rootIdx] = rootW
 	}
-	if o.searchCards() {
+	if o.showCards() {
 		cellW, cellH := terminalCellSize()
 		cardW := o.coverCardItemWidth(cellW, cellH)
 		for i := firstNav; i < len(widths); i++ {
-			if !cols[i].isSearch {
+			if !cols[i].isSearch && i != rootIdx {
 				widths[i] = cardW
 			}
 		}

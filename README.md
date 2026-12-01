@@ -24,6 +24,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 - One tree holds the online catalog and the local music browsing, with a preview column
 - Rows start with a type icon: `●` liked songs, `●` daily recommendations, `●` personal radar, `●` my music, folders and artists, `☰` playlist, `●` a playlist the account cannot modify, `☰` album, `●` local music, `♪` song, `●` search category, `●` QR code login, `✕` log out. Every glyph has display width one and the same visual weight. Folder rows in Local Music carry no icon and no leading spaces: the name starts at the row edge, like the folders of the original BM
 - Every list row keeps two blank cells past the name and the cursor highlight covers them too, so the highlight looks the same on every row. Long names cut early and a name that fits a narrow column is never dropped
+- `.` cycles to the cover card mode and the tree columns draw three-row cover cards: a playlist row uses the playlist cover, a song row the song cover and a local row the embedded or the folder cover. The root column keeps text rows and the preview children draw dimmed cards
 - In the offline mode the media library page matches the media library page of the original BM:
   - The title is Library. The footer shows `Path: <library name>/<relative path>`, and `Sort: …` or `Name: …` right after a switch.
   - Row prefixes: `▸ name/` for a directory, two spaces for a file, `✓ name` for a selected row and for a directory holding a selected song. No type icons and no column dividers.
@@ -98,7 +99,7 @@ The PlayList draws the same cover cards as the offline media library. Online son
 - Multi-column directory navigation with the full path in the status bar
 - 3 sort modes: name order, modified time newest first, selected first
 - Local levels cycle the sort mode and remember it across runs. Online levels switch between their own track order and name order with the sort key and fall back to the track order on the next entry. Only the current level re-sorts
-- 6 song name display styles, set separately for Media and PlayList. The cover card mode draws cover art rows in the offline media library and the PlayList
+- 6 song name display styles, set separately for Media and PlayList. The cover card mode draws cover art rows on the Media page and the PlayList
 - Fuzzy search in Chinese and English
 - Dynamic playlist
 - A playlist edit mode: a yazi style three column screen that cuts, copies, pastes and deletes playlists and songs
@@ -314,6 +315,7 @@ Notes:
 - Inside the new row input the direct page keys type digits and `tab` switches pages. `esc` only leaves the edit mode.
 - The playlists of the root level cannot be deleted.
 - Every delete asks for confirmation first.
+- In the cover card mode the edit columns draw cards too and the marks sit on the card.
 - Every key is configurable in `[keymap.media]` and `[keymap.media.EditMode]`.
 
 ### Player page

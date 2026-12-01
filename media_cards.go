@@ -148,12 +148,13 @@ func (o *Media) drawCoverCardEntry(buf *strings.Builder, geom mediaGeometry, ite
 		fmt.Fprintf(buf, "\x1b[%d;%dH%s", canvasY+row, textX, fill)
 	}
 	var card coverCard
-	if entry.coverKey != "" {
+	switch {
+	case entry.coverKey != "":
 		card = o.app.coverCardByKeyAsync(entry.coverKey, cellW, cellH, dim, true, false)
-		if card.seq == "" && entry.kind == mediaEntrySong && entry.coverURL != "" {
+		if card.seq == "" && entry.coverURL != "" {
 			o.app.requestCoverByKey(entry.coverKey, entry.coverURL, coverPriUpcoming)
 		}
-	} else {
+	case entry.path != "":
 		card = o.app.coverCardAsync(entry.path, cellW, cellH, dim, true, o.sortMode)
 	}
 	if card.seq != "" {
@@ -370,17 +371,17 @@ func coverKeysInRange(col mediaLevel, from, to int) []string {
 	return keys
 }
 
-// renderSearchCardColumns draws the online search screen in the cover card
-// mode: the scope column keeps text rows on the left, the result columns
-// draw three-row cover cards and the preview column shows the children of
-// the cursor row as dimmed cards. An ancestor result column dims and the
-// current one stays active. The name display key switches between these
-// cards and the plain text rows.
+// renderCardColumns draws the media page in the cover card mode: the search
+// scope column and the tree root column keep text rows, every other column
+// draws three-row cover cards and the preview column shows the children of
+// the cursor row as dimmed cards. An ancestor column dims and the current one
+// stays active. The name display key switches between these cards and the
+// plain text rows.
 //
-// renderSearchCardColumns 以封面卡片模式绘制在线搜索屏：左侧范围列保持
-// 文本行，结果列绘制三行封面卡片，预览列把光标行的子行画成暗化卡片。
-// 祖先结果列暗化，当前列正常。名称显示键在卡片与文本行之间切换。
-func (o *Media) renderSearchCardColumns(w, listTop, listHeight int, set map[string]bool) string {
+// renderCardColumns 以封面卡片模式绘制媒体库页面：搜索范围列与树根列
+// 保持文本行，其余列绘制三行封面卡片，预览列把光标行的子行画成暗化卡片。
+// 祖先列暗化，当前列正常。名称显示键在卡片与文本行之间切换。
+func (o *Media) renderCardColumns(w, listTop, listHeight int, set map[string]bool) string {
 	geoms, preview := o.planColumns(w)
 	if len(geoms) == 0 {
 		return ""
@@ -392,7 +393,7 @@ func (o *Media) renderSearchCardColumns(w, listTop, listHeight int, set map[stri
 			continue
 		}
 		col := &geoms[i].col
-		if col.isSearch {
+		if col.isSearch || geoms[i].root {
 			col.offset = ancestorMediaOffset(*col, listHeight)
 			continue
 		}
@@ -434,16 +435,16 @@ func (o *Media) renderSearchCardColumns(w, listTop, listHeight int, set map[stri
 		spills[last] = max(w-1-geoms[last].x-geoms[last].width, 0)
 	}
 	for i, geom := range geoms {
-		if geom.col.isSearch {
+		if geom.col.isSearch || geom.root {
 			for row := range listHeight {
 				buf.WriteString(o.drawMediaRow(geom, row, listTop, i != last, true, set, listHeight, spills[i]))
 			}
 			continue
 		}
-		o.drawSearchCardColumn(&buf, geom, i != last, topPad, cellW, cellH, listTop, listHeight, set)
+		o.drawCardColumn(&buf, geom, i != last, topPad, cellW, cellH, listTop, listHeight, set)
 	}
 	if preview != nil {
-		o.drawSearchCardColumn(&buf, *preview, true, topPad, cellW, cellH, listTop, listHeight, set)
+		o.drawCardColumn(&buf, *preview, true, topPad, cellW, cellH, listTop, listHeight, set)
 	}
 	cur := geoms[last].col
 	keys := coverKeysInRange(cur, max(cur.offset-cardItems, 0), cur.offset+cardItems*2)
@@ -456,13 +457,13 @@ func (o *Media) renderSearchCardColumns(w, listTop, listHeight int, set map[stri
 	return buf.String()
 }
 
-// drawSearchCardColumn draws one column of the search screen as three-row
+// drawCardColumn draws one column of the media page as three-row
 // cover cards: every entry takes one card row from the top of the listing
 // area down. The preview column draws its children dimmed through it.
 //
-// drawSearchCardColumn 把搜索屏的一个列绘制为三行封面卡片：每个条目从
+// drawCardColumn 把媒体库页面的一个列绘制为三行封面卡片：每个条目从
 // 列表区顶部起占一个卡片行。预览列的子行经它画成暗化卡片。
-func (o *Media) drawSearchCardColumn(buf *strings.Builder, geom mediaGeometry, dim bool, topPad, cellW, cellH, listTop, listHeight int, set map[string]bool) {
+func (o *Media) drawCardColumn(buf *strings.Builder, geom mediaGeometry, dim bool, topPad, cellW, cellH, listTop, listHeight int, set map[string]bool) {
 	col := geom.col
 	for idx := col.offset; idx < len(col.entries); idx++ {
 		row := idx - col.offset

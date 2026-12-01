@@ -52,14 +52,14 @@ default_sort = 3
 # Default song name display mode of the Library lists - how song file names are shown in the browsing lists and the search results.
 # 0 = default (file name as is), 1 = hide the file extension, 2 = force align, 3 = hide the extension with the title before the artist, 4 = hide the extension with the title before the artist and force align, 5 = cover card (cover on the left, title over the artist and album on the right), 6 = memory (use saved mode from last session).
 # Force align draws the separator at one fixed column so it lines up in every listing.
-# The cover card mode draws cover art rows in the offline media library and the PlayList. The online tree falls back to the default display, and inside terminal multiplexers every page does.
+# The cover card mode draws cover art rows on the Media page and the PlayList. Inside terminal multiplexers every page falls back to the text rows.
 # Names without a " - " separator are always shown unchanged. The mode can be changed at runtime and the memory mode keeps that choice.
 # sync_name_display decides whether the Media page and the PlayList share one mode; their search results follow their page.
 #
 # 媒体库列表的默认歌曲名显示模式 - 浏览列表和搜索结果中歌曲名的显示方式。
 # 0 = 默认（原名）, 1 = 隐藏文件后缀, 2 = 强制对齐, 3 = 隐藏后缀且歌名在前歌手在后, 4 = 隐藏后缀且歌名在前歌手在后并强制对齐, 5 = 封面卡片（左侧封面，右侧上行歌名下行歌手与专辑）, 6 = 记忆（使用上次保存的模式）。
 # 强制对齐把分隔符画在固定的一列，在每个列表内都对齐。
-# 封面卡片模式在离线媒体库与播放列表画带封面的行，在线树回退为默认显示，终端复用器内各页均回退。
+# 封面卡片模式在媒体库页面与播放列表画带封面的行，终端复用器内各页回退为文本行。
 # 不含 " - " 分隔符的名称始终原样显示。模式可在运行时切换，记忆模式会沿用该选择。
 # sync_name_display 决定媒体库与播放列表是否共用一个模式，搜索结果跟随所在页面。
 default_name_display_media = 6
@@ -506,13 +506,13 @@ radar_playlist_id = 3136952023
     Sort = [","]
 
     # Toggle the song name display mode - cycles default, hide extension, force align, title first, title first with align and cover card.
-    # The cover card mode joins the cycle in the offline media library and the
-    # PlayList. The online tree falls back to the default display.
+    # The cover card mode joins the cycle on the Media page and the PlayList.
+    # Inside terminal multiplexers the mode stays out of the cycle.
     # Names without a " - " separator are always shown unchanged.
     #
     # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐、封面卡片之间循环。
-    # 封面卡片模式在离线媒体库与播放列表进入循环。
-    # 在线树把 5 解析为默认显示。
+    # 封面卡片模式在媒体库页面与播放列表进入循环。
+    # 终端复用器内该模式不进循环。
     # 不含 " - " 分隔符的名称始终原样显示。
     NameDisplay = ["."]
 
@@ -625,13 +625,13 @@ radar_playlist_id = 3136952023
     PlaySong = ["enter"]
 
     # Toggle the song name display mode - cycles default, hide extension, force align, title first, title first with align and cover card.
-    # The cover card mode joins the cycle in the offline media library and the
-    # PlayList. The online tree falls back to the default display.
+    # The cover card mode joins the cycle on the Media page and the PlayList.
+    # Inside terminal multiplexers the mode stays out of the cycle.
     # Names without a " - " separator are always shown unchanged.
     #
     # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐、封面卡片之间循环。
-    # 封面卡片模式在离线媒体库与播放列表进入循环。
-    # 在线树把 5 解析为默认显示。
+    # 封面卡片模式在媒体库页面与播放列表进入循环。
+    # 终端复用器内该模式不进循环。
     # 不含 " - " 分隔符的名称始终原样显示。
     NameDisplay = ["."]
 

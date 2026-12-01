@@ -134,7 +134,7 @@ func (o *Media) scrollRows(listHeight int) int {
 	rows := 1
 	if o.cardMode() {
 		rows = 3
-	} else if o.searchCards() && len(o.levels) > 0 && !o.currentLevel().isSearch {
+	} else if o.showCards() && len(o.levels) > 0 && !o.currentColumnIsText() {
 		rows = 3
 	}
 	return max(listHeight/rows, 1)
@@ -215,8 +215,8 @@ func (o *Media) View() {
 	switch {
 	case o.cardMode():
 		buf.WriteString(o.renderCoverCardColumns(w, listTop, listHeight, set))
-	case o.searchCards():
-		buf.WriteString(o.renderSearchCardColumns(w, listTop, listHeight, set))
+	case o.showCards():
+		buf.WriteString(o.renderCardColumns(w, listTop, listHeight, set))
 	default:
 		buf.WriteString(o.renderColumns(w, listTop, listHeight, set))
 	}
