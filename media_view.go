@@ -119,7 +119,7 @@ func (o *Media) footerText(set map[string]bool) string {
 		parts = append(parts, uiText("Sort: ", "排序: ")+sortModeName(o.sortMode))
 	}
 	if o.nameDisplayTimer > 0 {
-		parts = append(parts, uiText("Name: ", "名称: ")+nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards())))
+		parts = append(parts, uiText("Name: ", "名称: ")+nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards() || o.showCards())))
 	}
 	return strings.Join(parts, " | ")
 }
@@ -247,7 +247,7 @@ func (o *Media) View() {
 	searchPrefix := uiText("Search: ", "搜索: ")
 	nameHint := ""
 	if o.nameDisplayTimer > 0 {
-		nameHint = uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards()))
+		nameHint = uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards() || o.showCards()))
 	}
 	if o.offlineLibrary() {
 		footer = truncateToWidth(o.libraryFooterText(), footerWidth)

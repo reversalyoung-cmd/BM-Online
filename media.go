@@ -1515,7 +1515,7 @@ func (o *Media) libraryFooterText() string {
 		return o.status
 	}
 	if o.nameDisplayTimer > 0 {
-		return uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards()))
+		return uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards() || o.showCards()))
 	}
 	if o.sortDisplayTimer > 0 {
 		return uiText("Sort: ", "排序: ") + sortModeName(o.sortMode)
