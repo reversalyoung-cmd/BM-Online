@@ -656,20 +656,21 @@ func entryAtCursor(level *mediaLevel) (mediaEntry, bool) {
 }
 
 // Init rebuilds the root when the page has no state and refreshes the account
-// playlist list the first time it is missing. It closes the search input and
-// keeps the search screen, so a page switch never loses the results and the
-// user goes on finding songs there. Without network the root is the music
-// directory and no account refresh runs.
+// playlist list the first time it is missing or when any playlist lacks its
+// cover address. It closes the search input and keeps the search screen, so a
+// page switch never loses the results and the user goes on finding songs
+// there. Without network the root is the music directory and no account
+// refresh runs.
 //
-// Init 在页面没有状态时重建根层，账号歌单列表首次缺失时刷新。
-// 它关闭搜索输入并保留搜索屏，切页不丢搜索结果，用户可继续在结果里找歌。
+// Init 在页面没有状态时重建根层，账号歌单列表首次缺失或有歌单缺封面地址时
+// 刷新。它关闭搜索输入并保留搜索屏，切页不丢搜索结果，用户可继续在结果里找歌。
 // 无网络时根层是音乐目录，且不刷新账号。
 func (o *Media) Init() {
 	o.searchMode = searchNone
 	if len(o.levels) == 0 && o.view == onlineViewTree {
 		o.levels = []mediaLevel{o.buildRootLevel()}
 	}
-	if (o.app == nil || !o.app.offlineMode) && o.client.LoggedIn() && o.index.User() == "" {
+	if (o.app == nil || !o.app.offlineMode) && o.client.LoggedIn() && (o.index.User() == "" || o.index.missingPlaylistCovers()) {
 		o.refreshUser()
 	}
 }

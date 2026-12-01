@@ -654,6 +654,23 @@ func (ix *onlineIndex) PlaylistList() []idxPlaylist {
 	return out
 }
 
+// missingPlaylistCovers reports whether any account playlist lacks its cover
+// address. A list stored before the cover field existed shows blank cards
+// until one account refresh fills the missing addresses.
+//
+// missingPlaylistCovers 报告是否有账号歌单缺封面地址。封面字段出现之前
+// 存下的列表卡片留白，一次账号刷新补上缺失的地址。
+func (ix *onlineIndex) missingPlaylistCovers() bool {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	for _, pl := range ix.playlists {
+		if pl.cover == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // RefreshUser fetches the account playlist list from the server and keeps the
 // track lists it already holds: the stored files stay on disk and the loaded
 // songs stay in memory, so a refresh never turns a browsable playlist back
