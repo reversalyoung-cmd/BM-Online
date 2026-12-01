@@ -319,9 +319,9 @@ func (o *Media) handleCreateKey(key rune) {
 }
 
 // createFinish makes the new folder or playlist under the current level and
-// refreshes the level so the new row appears at once.
+// refreshes the level so the new row appears.
 //
-// createFinish 在当前层下建新文件夹或歌单，并刷新该层让新行立刻出现。
+// createFinish 在当前层下建新文件夹或歌单，并刷新该层让新行出现。
 func (o *Media) createFinish(name string) {
 	level := o.currentLevel()
 	if o.createFolder {
@@ -334,8 +334,9 @@ func (o *Media) createFinish(name string) {
 			o.app.sendErrorNotification(uiText("Failed to create: ", "新建失败：") + err.Error())
 			return
 		}
-		o.refreshLocalLevels()
-		o.setStatus(fmt.Sprintf(uiText("Created folder %s", "已新建文件夹 %s"), name))
+		o.refreshLocalLevelsAsync(func() {
+			o.setStatus(fmt.Sprintf(uiText("Created folder %s", "已新建文件夹 %s"), name))
+		})
 		return
 	}
 	o.app.goSafe("create playlist", func() {
@@ -838,6 +839,7 @@ func (o *Media) editPasteLocalRows(rows []mediaEntry) {
 	clip := o.editClip
 	dstDir := level.dirPath
 	moving := clip.cut
+	slots := o.localLevelSlots()
 	o.setStatus(uiText("Pasting…", "粘贴中…"))
 	o.app.goSafe("paste local rows", func() {
 		doneRows := make([]mediaEntry, 0, len(rows))
@@ -867,8 +869,9 @@ func (o *Media) editPasteLocalRows(rows []mediaEntry) {
 			}
 			doneRows = append(doneRows, row)
 		}
+		scanLocalLevels(slots)
 		o.app.enqueueAction(func() {
-			o.refreshLocalLevels()
+			o.applyLocalLevelScans(slots)
 			if moving {
 				o.editClip = editClipboard{}
 				o.editDropMarks(clip.levelKey, doneRows)
@@ -1020,23 +1023,27 @@ func (o *Media) editDeleteRun(sourceID int64, levelKey string, songRows, playlis
 				o.rebuildRoot()
 				o.editDropMarksEverywhere(deletedRows)
 			}
+			report := func() {
+				switch {
+				case songErr != nil:
+					o.app.sendErrorNotification(uiText("Failed to delete: ", "删除失败：") + songErr.Error())
+				case playlistErr != nil:
+					o.app.sendErrorNotification(uiText("Part of the playlists was not deleted: ", "部分歌单未删除：") + playlistErr.Error())
+					o.setStatus(uiText("Deleted part of the selection", "已删除其中一部分"))
+				case localErr != nil:
+					o.app.sendErrorNotification(uiText("Part of the local items was not deleted: ", "部分本地条目未删除：") + localErr.Error())
+					o.setStatus(uiText("Deleted part of the selection", "已删除其中一部分"))
+				default:
+					o.setStatus(uiText("Deleted", "已删除"))
+				}
+				o.redraw()
+			}
 			if len(deletedLocal) > 0 {
 				o.editDropMarks(levelKey, deletedLocal)
-				o.refreshLocalLevels()
+				o.refreshLocalLevelsAsync(report)
+				return
 			}
-			switch {
-			case songErr != nil:
-				o.app.sendErrorNotification(uiText("Failed to delete: ", "删除失败：") + songErr.Error())
-			case playlistErr != nil:
-				o.app.sendErrorNotification(uiText("Part of the playlists was not deleted: ", "部分歌单未删除：") + playlistErr.Error())
-				o.setStatus(uiText("Deleted part of the selection", "已删除其中一部分"))
-			case localErr != nil:
-				o.app.sendErrorNotification(uiText("Part of the local items was not deleted: ", "部分本地条目未删除：") + localErr.Error())
-				o.setStatus(uiText("Deleted part of the selection", "已删除其中一部分"))
-			default:
-				o.setStatus(uiText("Deleted", "已删除"))
-			}
-			o.redraw()
+			report()
 		})
 	})
 }

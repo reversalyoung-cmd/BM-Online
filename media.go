@@ -476,9 +476,10 @@ func NewMedia(app *App) *Media {
 	}
 	media.download.onDone = func(done, failed, nocover int) {
 		app.enqueueAction(func() {
-			media.refreshLocalLevels()
-			media.setStatus(downloadSummaryText(done, failed, nocover))
-			media.redraw()
+			media.refreshLocalLevelsAsync(func() {
+				media.setStatus(downloadSummaryText(done, failed, nocover))
+				media.redraw()
+			})
 		})
 	}
 	installCoverCache(app.onlineIndex)
@@ -2356,6 +2357,48 @@ func (o *Media) openArtistAlbums(id int64, label string) {
 	})
 }
 
+// levelSortState is the sort state of one level: the sort mode plus the
+// membership answers the selected mode asks. The main thread builds it before
+// a worker starts, so the worker reads no interface state.
+//
+// levelSortState 是一层的排序状态：排序方式，加上按选中方式要问的归属答案。
+// 主线程在 worker 启动前构建它，worker 因此不读界面状态。
+type levelSortState struct {
+	sortMode int
+	selected func(mediaEntry) bool
+}
+
+// sortLevelWith orders entries the way the local levels show them: directories
+// stay above files, then the sort mode picks the key. The membership answers
+// come from the state, so a worker orders rows without touching interface
+// state.
+//
+// sortLevelWith 按本地层的显示顺序排列条目：目录始终在文件上方，
+// 其余按排序方式选键。归属答案取自状态，worker 因此排表时不碰界面状态。
+func sortLevelWith(entries []mediaEntry, state levelSortState) []mediaEntry {
+	sort.SliceStable(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		aDir, bDir := isDirEntry(a.kind), isDirEntry(b.kind)
+		if aDir != bDir {
+			return aDir
+		}
+		if state.sortMode == 1 {
+			if !a.mtime.Equal(b.mtime) {
+				return a.mtime.After(b.mtime)
+			}
+		}
+		if state.sortMode == 2 {
+			selA := state.selected(a)
+			selB := state.selected(b)
+			if selA != selB {
+				return selA
+			}
+		}
+		return strings.ToLower(a.name) < strings.ToLower(b.name)
+	})
+	return entries
+}
+
 // sortLevel orders one level of entries by the active sort mode and returns
 // the slice. Directories stay above files; local files order by modified time
 // in the time and the selected modes, everything else orders by name.
@@ -2364,27 +2407,31 @@ func (o *Media) openArtistAlbums(id int64, label string) {
 // 本地文件在按时间和按选中模式下按修改时间排序，其余按名称排序。
 func (o *Media) sortLevel(entries []mediaEntry) []mediaEntry {
 	set := o.playlistSet()
-	sort.SliceStable(entries, func(i, j int) bool {
-		a, b := entries[i], entries[j]
-		aDir, bDir := isDirEntry(a.kind), isDirEntry(b.kind)
-		if aDir != bDir {
-			return aDir
+	return sortLevelWith(entries, levelSortState{sortMode: o.sortMode, selected: func(entry mediaEntry) bool {
+		return o.entrySelected(entry, set)
+	}})
+}
+
+// walkSortState snapshots the sort state of one tree walk on the main thread:
+// the sort mode and the membership answers of the moment. The answers cover
+// the local rows a walk sorts. The walk reads only the snapshot, so it runs on
+// a worker without touching interface state.
+//
+// walkSortState 在主线程快照一次树遍历的排序状态：排序方式，以及那一刻的
+// 归属答案。答案覆盖遍历要排的本地行。遍历只读快照，在 worker 上跑时不碰
+// 界面状态。
+func (o *Media) walkSortState() levelSortState {
+	set := o.playlistSet()
+	dirs := o.selectionCache()
+	return levelSortState{sortMode: o.sortMode, selected: func(entry mediaEntry) bool {
+		switch entry.kind {
+		case mediaEntryLocalRoot, mediaEntryLocalDir:
+			return dirs[entry.path]
+		case mediaEntryLocalFile:
+			return set[entry.path]
 		}
-		if o.sortMode == 1 {
-			if !a.mtime.Equal(b.mtime) {
-				return a.mtime.After(b.mtime)
-			}
-		}
-		if o.sortMode == 2 {
-			selA := o.entrySelected(a, set)
-			selB := o.entrySelected(b, set)
-			if selA != selB {
-				return selA
-			}
-		}
-		return strings.ToLower(a.name) < strings.ToLower(b.name)
-	})
-	return entries
+		return false
+	}}
 }
 
 // sortOnlineLevel orders entries by directories first and then by name. It
@@ -3028,21 +3075,27 @@ func (o *Media) pushLocalLevel(entry mediaEntry) {
 	})
 }
 
-// refreshLocalLevels re-reads the visible local directory levels on the
-// calling thread, keeps the cursors on the same entries and drops levels whose
-// directory vanished. A level with an active filter keeps it. It reports
-// whether anything visible changed. The periodic scan runs off the main
-// thread through scanLocalLevels instead; this form serves the one-shot
-// callers such as the edit mode and the download queue.
+
+
+// refreshLocalLevelsAsync snapshots the visible local directory levels on the
+// calling thread, re-reads them away from the main thread and folds the result
+// back on the main thread, then runs after on the main thread. The main thread
+// never waits for the disk. Call it on the main thread.
 //
-// refreshLocalLevels 在调用线程上重读可见的本地目录层，光标保持在原条目上，
-// 目录消失的层会被丢弃。过滤生效中的层保留过滤。返回可见内容是否有变化。
-// 周期性扫描改走 scanLocalLevels，在主线程之外跑；本形式服务歌单编辑与下载队列
-// 这类一次性调用方。
-func (o *Media) refreshLocalLevels() bool {
+// refreshLocalLevelsAsync 在调用线程快照可见的本地目录层，在主线程之外重读，
+// 回到主线程折回结果，随后在主线程上执行 after。主线程不等磁盘。
+// 必须在主线程调用。
+func (o *Media) refreshLocalLevelsAsync(after func()) {
 	slots := o.localLevelSlots()
-	scanLocalLevels(slots)
-	return o.applyLocalLevelScans(slots)
+	o.app.goSafe("refresh local levels", func() {
+		scanLocalLevels(slots)
+		o.app.enqueueAction(func() {
+			o.applyLocalLevelScans(slots)
+			if after != nil {
+				after()
+			}
+		})
+	})
 }
 
 // mediaEntrySetEqual reports whether two listings hold the same rows in any
@@ -3175,10 +3228,13 @@ func (o *Media) selectAdvance() {
 
 // toggleCursor adds or removes the songs of the entry under the cursor. On a
 // playlist folder it toggles every song of that folder, on a local directory
-// every song under it.
+// every song under it. The walk of a local directory runs in the background
+// and lands the flip on the main thread, so the key press never waits for the
+// disk.
 //
 // toggleCursor 加入或移出光标处条目的歌曲。光标在歌单文件夹上时切换该文件夹的
-// 全部歌曲，在本地目录上时切换其下全部歌曲。
+// 全部歌曲，在本地目录上时切换其下全部歌曲。本地目录的遍历在后台跑，
+// 切换结果落回主线程，按键因此不等磁盘。
 func (o *Media) toggleCursor() {
 	entry, ok := o.cursorEntry()
 	if !ok {
@@ -3198,35 +3254,80 @@ func (o *Media) toggleCursor() {
 		}
 		o.toggleTracks(pl.tracks, songSource{PlaylistID: entry.trackID})
 	case mediaEntryLocalRoot, mediaEntryLocalDir:
-		o.togglePaths(o.collectSongsSorted(entry.path), songSource{DirPath: entry.path})
+		o.toggleCollectedSongs([]toggleTarget{{path: entry.path, dir: true}}, songSource{DirPath: entry.path})
 	}
 }
 
-// toggleLevel adds or removes every song of the current level.
+// toggleLevel adds or removes every song of the current level. The rows flip
+// at the press unless the level holds directories to walk. The walk then runs
+// in the background and lands the flip on the main thread.
 //
-// toggleLevel 加入或移出当前层的全部歌曲。
+// toggleLevel 加入或移出当前层的全部歌曲。各行在按键时切换；层内有要遍历的
+// 目录时除外。此时遍历在后台跑，切换结果落回主线程。
 func (o *Media) toggleLevel() {
 	level := o.currentLevel()
 	tracks := make([]idxTrack, 0, len(level.entries))
-	paths := make([]string, 0, len(level.entries))
+	targets := make([]toggleTarget, 0, len(level.entries))
+	walk := false
 	for _, entry := range level.entries {
 		switch entry.kind {
 		case mediaEntrySong:
 			tracks = append(tracks, entry.track)
 		case mediaEntryLocalFile:
-			paths = append(paths, entry.path)
+			targets = append(targets, toggleTarget{path: entry.path})
 		case mediaEntryLocalDir:
 			if o.offlineLibrary() {
-				paths = append(paths, o.collectSongsSorted(entry.path)...)
+				targets = append(targets, toggleTarget{path: entry.path, dir: true})
+				walk = true
 			}
 		}
 	}
+	source := levelSongSource(*level)
 	if len(tracks) > 0 {
-		o.toggleTracks(tracks, levelSongSource(*level))
+		o.toggleTracks(tracks, source)
+	}
+	if walk {
+		o.toggleCollectedSongs(targets, source)
+		return
+	}
+	paths := make([]string, 0, len(targets))
+	for _, target := range targets {
+		paths = append(paths, target.path)
 	}
 	if len(paths) > 0 {
-		o.togglePaths(paths, levelSongSource(*level))
+		o.togglePaths(paths, source)
 	}
+}
+
+// toggleTarget is one row of the songs a background toggle collects: one audio
+// file, or a directory whose songs the walk collects.
+//
+// toggleTarget 是后台切换要收集的一行：一个音频文件，
+// 或一个由遍历收集其歌曲的目录。
+type toggleTarget struct {
+	path string
+	dir  bool
+}
+
+// toggleCollectedSongs collects the songs of the targets in the background and
+// flips their playlist membership when the collection lands on the main
+// thread. The flip is computed against the playlist of that moment, so a key
+// pressed while a walk is still running flips again instead of losing the
+// press. The status line clears at the press, the way the synchronous flip
+// clears it.
+//
+// toggleCollectedSongs 在后台收集目标的歌曲，收集落到主线程后切换它们在播放
+// 列表中的状态。是否切换按那一刻的播放列表计算，遍历还在跑时再次按键仍然
+// 再次切换，不丢按键。状态行在按键时清空，与同步切换一致。
+func (o *Media) toggleCollectedSongs(targets []toggleTarget, source songSource) {
+	o.status = ""
+	state := o.walkSortState()
+	o.app.goSafe("collect songs to toggle", func() {
+		paths := collectTargetSongs(targets, state)
+		o.app.enqueueAction(func() {
+			o.togglePaths(paths, source)
+		})
+	})
 }
 
 // toggleTracks flips the playlist membership of a batch of tracks.

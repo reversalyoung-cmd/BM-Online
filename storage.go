@@ -253,13 +253,21 @@ func queueStorageWrite(job func() error) {
 
 // flushStorageWrites waits until every queued storage write finished. The
 // startup reads and the exit path use it so no change is lost or read back
-// stale.
+// stale. Once the writer stopped it returns at once: queued writes are dropped
+// at that point anyway, so the early return loses nothing.
 //
 // flushStorageWrites 等待全部排入的存储写入完成。启动读取与退出路径使用它，
-// 避免丢变更或读回旧值。
+// 避免丢变更或读回旧值。写入协程已停时直接返回：此时排队的写入本来就会被
+// 丢弃，早退不丢任何变更。
 func flushStorageWrites() {
 	done := make(chan struct{})
+	storageWriteMu.Lock()
+	if storageWriterStopped {
+		storageWriteMu.Unlock()
+		return
+	}
 	storageWriteQueue <- func() { close(done) }
+	storageWriteMu.Unlock()
 	<-done
 }
 

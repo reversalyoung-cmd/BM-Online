@@ -77,15 +77,36 @@ func realDirPath(path string) string {
 	return filepath.Clean(path)
 }
 
+// collectTargetSongs collects every audio file the targets cover in the order
+// the library shows them: one file target contributes its own path, one
+// directory target contributes the walk of its tree.
+//
+// collectTargetSongs 按媒体库显示的顺序收集目标覆盖的全部音频文件：
+// 文件目标贡献自身路径，目录目标贡献其树的遍历结果。
+func collectTargetSongs(targets []toggleTarget, state levelSortState) []string {
+	songs := make([]string, 0, len(targets))
+	for _, target := range targets {
+		if target.dir {
+			songs = append(songs, collectSongsSorted(target.path, state)...)
+			continue
+		}
+		songs = append(songs, target.path)
+	}
+	return songs
+}
+
 // collectSongsSorted collects every audio file under one directory in the
-// order the library shows them: each level follows the active sort mode and
+// order the library shows them: each level follows the sort state and
 // directories stay above files. A directory already on the walk path is
-// skipped, so a symlink cycle never recurses forever.
+// skipped, so a symlink cycle never recurses forever. The sort state arrives
+// as a snapshot, so the walk reads no interface state and runs safely on a
+// worker.
 //
 // collectSongsSorted 按媒体库显示的顺序收集目录下的全部音频文件：每层目录都
-// 遵循当前排序方式，目录在文件上方。已在遍历路径上的目录会被跳过，
-// 符号链接成环时不会无限递归。
-func (o *Media) collectSongsSorted(dir string) []string {
+// 遵循排序状态，目录在文件上方。已在遍历路径上的目录会被跳过，
+// 符号链接成环时不会无限递归。排序状态以快照传入，遍历因此不读界面状态，
+// 在 worker 上运行也安全。
+func collectSongsSorted(dir string, state levelSortState) []string {
 	songs := make([]string, 0)
 	onPath := make(map[string]bool)
 	var walk func(string)
@@ -96,7 +117,7 @@ func (o *Media) collectSongsSorted(dir string) []string {
 		}
 		onPath[real] = true
 		defer delete(onPath, real)
-		for _, entry := range o.sortLevel(localEntries(dirPath, o.sortMode != 0)) {
+		for _, entry := range sortLevelWith(localEntries(dirPath, state.sortMode != 0), state) {
 			entryPath := filepath.Join(dirPath, entry.name)
 			if entry.kind == mediaEntryLocalDir {
 				walk(entryPath)

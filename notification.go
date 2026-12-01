@@ -66,7 +66,7 @@ func (a *App) notifySongChange(songPath string) {
 // 或失败的下载挡住重试时提前放弃，并且总在超时处停下，
 // 通知不会为不可能到达的封面一直等待。
 func (a *App) waitForOnlineCover(songPath string, timeout time.Duration) {
-	if a.offlineMode || a.covers == nil || a.onlineIndex == nil {
+	if a.offlineModeBg.Load() || a.covers == nil || a.onlineIndex == nil {
 		return
 	}
 	song, ok := a.onlineSongFor(songPath)

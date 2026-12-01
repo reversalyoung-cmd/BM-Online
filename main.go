@@ -174,10 +174,19 @@ type App struct {
 	confirmText   string
 	confirmAction func()
 	// offlineMode marks that the connectivity probe found the NetEase service
-	// unreachable, so the session runs as the offline-only player.
+	// unreachable, so the session runs as the offline-only player. The main
+	// thread owns it; background goroutines read offlineModeBg instead.
 	//
 	// offlineMode 表示连通性探测发现网易云服务不可达，会话按纯离线播放器运行。
+	// 它由主线程持有并读写；后台协程只读镜像 offlineModeBg，不碰本字段。
 	offlineMode bool
+	// offlineModeBg is the atomic mirror of offlineMode for background
+	// goroutines. The main thread writes both together on every change;
+	// goroutines only read this copy.
+	//
+	// offlineModeBg 是 offlineMode 的原子镜像，供后台协程读取。主线程每次变更
+	// 成对写入两个字段；协程只读这个副本。
+	offlineModeBg atomic.Bool
 	// offlineArchive, offlineArchiveSong and offlineArchiveOn hold the session
 	// that went offline: the playlist, the song playing at that moment and
 	// whether the archive is still valid. Any playlist change during the
@@ -1967,6 +1976,7 @@ func runApplication(dirPath string, songPath string) error {
 	app.notificationsEnabled.Store(GlobalConfig.App.EnableNotifications)
 	app.setPlaylist(playlist)
 	app.offlineMode = <-offlineCh
+	app.offlineModeBg.Store(app.offlineMode)
 	if app.offlineMode {
 		l.Warn("NetEase unreachable at startup, running as the offline-only player\n\n启动时网易云不可达，按纯离线播放器运行")
 		app.beginOfflineAtStartup()

@@ -58,6 +58,16 @@ type gaplessQueue struct {
 
 	exhausted atomic.Bool // current drained with nothing queued. / 当前流耗尽且没有排入下一首。
 
+	// dryPending marks one dry exhaust event awaiting the main thread's log;
+	// dryPath carries the drained path for that log. Stream only sets them, so
+	// the audio thread never touches the log file. dryPath is guarded by mu.
+	//
+	// dryPending 标记一次待主线程记录的耗尽静音事件；dryPath 保存该事件的
+	// 耗尽路径供日志使用。Stream 只置状态，音频线程不接触日志文件。
+	// dryPath 由 mu 保护。
+	dryPending atomic.Bool
+	dryPath    string
+
 	// onExhausted is invoked from the audio thread once when the queue exhausts;
 	// it must not block. It lets the fallback advance start immediately instead
 	// of waiting up to one UI tick.
@@ -110,10 +120,12 @@ func (q *gaplessQueue) Stream(samples [][2]float64) (int, bool) {
 				q.next = nil
 			}
 			first := !q.exhausted.Swap(true)
-			dryPath := q.currentPath
+			if first {
+				q.dryPath = q.currentPath
+				q.dryPending.Store(true)
+			}
 			q.mu.Unlock()
 			if first {
-				l.Warnf("队列耗尽静音：next 为空，当前 %q", dryPath)
 				q.fireExhausted()
 			}
 			clear(samples[n:])
@@ -252,6 +264,22 @@ func (q *gaplessQueue) takeErrored() (string, error) {
 	return p, e
 }
 
+// takeDryPath returns and clears the path of the pending dry exhaust event.
+// The main thread logs it there instead of the audio thread, and Stream flags
+// the event only on the exhaust transition, so at most one log line appears
+// per arm cycle.
+//
+// takeDryPath 返回并清除待记录的耗尽静音事件路径。日志由主线程写，不在
+// 音频线程写。Stream 只在耗尽翻转时置事件，每个武装周期最多记一行日志。
+func (q *gaplessQueue) takeDryPath() string {
+	if !q.dryPending.Swap(false) {
+		return ""
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.dryPath
+}
+
 // tickPlayback advances the gapless machinery once per UI tick regardless of
 // the visible page: applies state after a seamless queue handoff, arms the
 // background predecode, and drives the fallback advance at true EOF.
@@ -265,6 +293,9 @@ func (a *App) tickPlayback() {
 	}
 
 	if a.player.queue != nil {
+		if dp := a.player.queue.takeDryPath(); dp != "" {
+			l.Warnf("队列耗尽静音：next 为空，当前 %q", dp)
+		}
 		if hp := a.player.queue.path(); hp != a.currentSongPath {
 			a.finishAutoSongSwitch(hp)
 		}

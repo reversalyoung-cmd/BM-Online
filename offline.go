@@ -247,7 +247,7 @@ func (a *App) watchLinkTriggers() {
 // 会话。传输层失败的请求立即触发探测，探测确认不可达就转离线。
 // 离线会话每分钟复探一次，回到联网模式前先问用户。会话结束前一直在跑。
 func (a *App) watchConnectivity() {
-	online := !a.offlineMode
+	online := !a.offlineModeBg.Load()
 	recoveryAsked := false
 	for {
 		if online {
@@ -357,10 +357,12 @@ func (a *App) applyOfflineMode(offline bool) {
 		}
 		if offline {
 			a.offlineMode = true
+			a.offlineModeBg.Store(true)
 			l.Warn("Network unreachable, running as the offline-only player\n\n网络不可达，转纯离线播放器运行")
 			a.enterOfflineSession()
 		} else {
 			a.offlineMode = false
+			a.offlineModeBg.Store(false)
 			l.Warn("Network restored, leaving the offline-only player\n\n网络恢复，退出纯离线模式")
 			a.leaveOfflineSession()
 		}

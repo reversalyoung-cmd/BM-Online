@@ -1483,7 +1483,7 @@ func parseMetadataFromFilename(filePath string) (title, artist, album string) {
 		if len(title) > 3 && title[2] == '.' && title[3] == ' ' {
 			title = title[4:]
 		}
-		if len(title) > 3 && title[2] == ' ' && title[3] == '-' && title[4] == ' ' {
+		if len(title) > 4 && title[2] == ' ' && title[3] == '-' && title[4] == ' ' {
 			title = title[5:]
 		}
 

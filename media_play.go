@@ -371,7 +371,7 @@ func (a *App) markOnlineFailure(path string) {
 // refreshDailyFeeds 在启动时重新取每日推荐与私人雷达，使内容与网易云当天一致。
 // 在主线程之外运行，未登录时不做任何事。无网络时不做任何事。
 func (a *App) refreshDailyFeeds() {
-	if a.offlineMode || !a.ncmClient.LoggedIn() || a.onlineIndex == nil {
+	if a.offlineModeBg.Load() || !a.ncmClient.LoggedIn() || a.onlineIndex == nil {
 		return
 	}
 	ids := []int64{dailyPlaylistID}

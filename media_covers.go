@@ -129,7 +129,7 @@ func (a *App) dailyCoversComplete() bool {
 // cacheDailyCovers 把每日推荐的全部封面存进索引封面目录。它在开机后第一次
 // 启动程序时运行，直到全部封面落盘前，下次启动会重试。无网络时不做任何事。
 func (a *App) cacheDailyCovers() {
-	if a.offlineMode {
+	if a.offlineModeBg.Load() {
 		return
 	}
 	ix := a.onlineIndex
