@@ -180,6 +180,30 @@ func (a *App) coverImageFor(songPath string, sortMode int) image.Image {
 	return nil
 }
 
+// coverKeyImage returns the cover image behind one cover key from the online
+// cover cache. With wantDefault it falls back to the default cover the way
+// coverImageFor does when no cover is cached.
+//
+// coverKeyImage 从在线封面缓存返回封面键背后的封面图片。wantDefault 为真时
+// 按 coverImageFor 的方式回退默认封面。
+func coverKeyImage(key string, wantDefault bool) image.Image {
+	if file := cachedCoverFile(key); file != "" {
+		if img, err := loadImageFile(file); err == nil {
+			return img
+		}
+		dropBrokenCover(file)
+	}
+	if !wantDefault {
+		return nil
+	}
+	if path := getDefaultCoverPath(); path != "" {
+		if img, err := loadImageFile(path); err == nil {
+			return img
+		}
+	}
+	return nil
+}
+
 // onlineCoverExpected reports whether the real cover of one path comes from
 // the online cover download: the path hides an online song record with a cover
 // address, so a fallback picture is only a stand-in until the download lands.
@@ -213,6 +237,49 @@ func coverCardTopPad(listHeight int) int {
 	return (listHeight % 3) / 2
 }
 
+// renderCoverCardImage renders one cover image as a cover card of the given
+// cell size: the square center crop fills the pixel cover and the canvas
+// holds both the plain and the darkened sequence, so the dimmed preview and
+// the active column share one render.
+//
+// renderCoverCardImage 把封面图片渲染成指定单元格尺寸的封面卡片：居中方形
+// 裁剪填满像素封面，画布同时保留普通与暗化序列，暗化预览与当前列共用一次
+// 渲染。
+func renderCoverCardImage(img image.Image, cellW, cellH int, uniform bool) coverCard {
+	pixelCover := cellH * 8 / 3
+	top := cellH * 2 / 3
+	card := coverCard{cellW: cellW, cellH: cellH}
+	b := img.Bounds()
+	side := min(b.Dx(), b.Dy())
+	square := image.NewRGBA(image.Rect(0, 0, side, side))
+	draw.Draw(square, square.Bounds(), img, image.Point{X: b.Min.X + (b.Dx()-side)/2, Y: b.Min.Y + (b.Dy()-side)/2}, draw.Src)
+	scaled := resize.Thumbnail(uint(pixelCover), uint(pixelCover), square, resize.Bilinear)
+	cropped := image.NewRGBA(image.Rect(0, 0, pixelCover, pixelCover))
+	draw.Draw(cropped, cropped.Bounds(), scaled, scaled.Bounds().Min, draw.Src)
+	sw := pixelCover
+	sh := pixelCover
+	canvasW := (sw + cellW - 1) / cellW * cellW
+	canvasH := top + sh
+	canvas := image.NewRGBA(image.Rect(0, 0, canvasW, canvasH))
+	draw.Draw(canvas, image.Rect(0, top, sw, top+sh), cropped, cropped.Bounds().Min, draw.Over)
+	var seq strings.Builder
+	if err := renderImageTo(&seq, canvas, 0, 0, uniform); err == nil {
+		card.seq = seq.String()
+		card.width = canvasW / cellW
+		var dimSeq strings.Builder
+		dimmed := image.NewRGBA(canvas.Bounds())
+		draw.Draw(dimmed, dimmed.Bounds(), canvas, canvas.Bounds().Min, draw.Src)
+		darkenImage(dimmed)
+		if err := renderImageTo(&dimSeq, dimmed, 0, 0, uniform); err == nil {
+			card.dimSeq = dimSeq.String()
+		}
+	}
+	if card.width <= 0 {
+		card.width = coverCardCellWidth(cellW, cellH)
+	}
+	return card
+}
+
 // coverCardFor returns the cached cover render of one song at the card size,
 // rendering and caching it on a miss. The cache keeps both the plain and the
 // darkened sequence so the dimmed preview and the active column share one
@@ -230,38 +297,12 @@ func (a *App) coverCardFor(songPath string, cellW, cellH int, uniform bool, sort
 	a.coverMu.Unlock()
 
 	gen := a.coverGen.Load()
-	pixelCover := cellH * 8 / 3
-	top := cellH * 2 / 3
 	card := coverCard{cellW: cellW, cellH: cellH}
 	if img := a.coverImageFor(songPath, sortMode); img != nil {
-		b := img.Bounds()
-		side := min(b.Dx(), b.Dy())
-		square := image.NewRGBA(image.Rect(0, 0, side, side))
-		draw.Draw(square, square.Bounds(), img, image.Point{X: b.Min.X + (b.Dx()-side)/2, Y: b.Min.Y + (b.Dy()-side)/2}, draw.Src)
-		scaled := resize.Thumbnail(uint(pixelCover), uint(pixelCover), square, resize.Bilinear)
-		cropped := image.NewRGBA(image.Rect(0, 0, pixelCover, pixelCover))
-		draw.Draw(cropped, cropped.Bounds(), scaled, scaled.Bounds().Min, draw.Src)
-		sw := pixelCover
-		sh := pixelCover
-		canvasW := (sw + cellW - 1) / cellW * cellW
-		canvasH := top + sh
-		canvas := image.NewRGBA(image.Rect(0, 0, canvasW, canvasH))
-		draw.Draw(canvas, image.Rect(0, top, sw, top+sh), cropped, cropped.Bounds().Min, draw.Over)
-		var seq strings.Builder
-		if err := renderImageTo(&seq, canvas, 0, 0, uniform); err == nil {
-			card.seq = seq.String()
-			card.width = canvasW / cellW
-			var dimSeq strings.Builder
-			dimmed := image.NewRGBA(canvas.Bounds())
-			draw.Draw(dimmed, dimmed.Bounds(), canvas, canvas.Bounds().Min, draw.Src)
-			darkenImage(dimmed)
-			if err := renderImageTo(&dimSeq, dimmed, 0, 0, uniform); err == nil {
-				card.dimSeq = dimSeq.String()
-			}
-		}
+		card = renderCoverCardImage(img, cellW, cellH, uniform)
 	}
 	if card.width <= 0 {
-		card.width = (pixelCover + cellW - 1) / cellW
+		card.width = coverCardCellWidth(cellW, cellH)
 	}
 	a.coverMu.Lock()
 	if a.coverGen.Load() == gen {
@@ -300,6 +341,80 @@ func (a *App) coverCardAsync(songPath string, cellW, cellH int, dim, uniform boo
 		a.coverCardFor(songPath, cellW, cellH, uniform, sortMode)
 		a.coverMu.Lock()
 		delete(a.coverPending, key)
+		a.coverMu.Unlock()
+		a.requestRedraw()
+	})
+	return coverCard{width: coverCardCellWidth(cellW, cellH), cellW: cellW, cellH: cellH}
+}
+
+// coverCardByKey returns the card render of one cover key; dim produces the
+// darkened variant. A missing cover yields a fixed width blank slot.
+// wantDefault false means no default cover fallback: the slot stays blank
+// until the cover lands.
+//
+// coverCardByKey 返回一个封面键的卡片渲染，dim 产出暗化序列。未就绪时返回
+// 固定宽度的空占位。wantDefault 为 false 时不回退默认封面，占位留白等封面落地。
+func (a *App) coverCardByKey(key string, cellW, cellH int, dim, uniform, wantDefault bool) coverCard {
+	cacheKey := coverCardKey{path: key, uniform: uniform}
+	a.coverMu.Lock()
+	card, ok := a.coverCards[cacheKey]
+	if ok && card.cellW == cellW && card.cellH == cellH {
+		a.coverMu.Unlock()
+		if dim {
+			card.seq = card.dimSeq
+		}
+		return card
+	}
+	a.coverMu.Unlock()
+
+	gen := a.coverGen.Load()
+	card = coverCard{cellW: cellW, cellH: cellH}
+	if img := coverKeyImage(key, wantDefault); img != nil {
+		card = renderCoverCardImage(img, cellW, cellH, uniform)
+	}
+	if card.width <= 0 {
+		card.width = coverCardCellWidth(cellW, cellH)
+	}
+	a.coverMu.Lock()
+	if a.coverGen.Load() == gen {
+		a.coverCards[cacheKey] = card
+	}
+	a.coverMu.Unlock()
+	if dim {
+		card.seq = card.dimSeq
+	}
+	return card
+}
+
+// coverCardByKeyAsync works like coverCardByKey and schedules the render in
+// the background on a miss with one collapsed repaint. It returns the
+// placeholder at once.
+//
+// coverCardByKeyAsync 同 coverCardByKey。未命中时安排后台渲染并合并重绘一次，
+// 立即返回占位。
+func (a *App) coverCardByKeyAsync(key string, cellW, cellH int, dim, uniform, wantDefault bool) coverCard {
+	cacheKey := coverCardKey{path: key, uniform: uniform}
+	a.coverMu.Lock()
+	card, ok := a.coverCards[cacheKey]
+	if ok && card.cellW == cellW && card.cellH == cellH {
+		a.coverMu.Unlock()
+		if dim {
+			card.seq = card.dimSeq
+		}
+		return card
+	}
+	if a.coverPending[cacheKey] {
+		a.coverMu.Unlock()
+		return coverCard{width: coverCardCellWidth(cellW, cellH), cellW: cellW, cellH: cellH}
+	}
+	a.coverPending[cacheKey] = true
+	a.coverMu.Unlock()
+	a.goSafe("cover key render", func() {
+		a.coverSem <- struct{}{}
+		defer func() { <-a.coverSem }()
+		a.coverCardByKey(key, cellW, cellH, false, uniform, wantDefault)
+		a.coverMu.Lock()
+		delete(a.coverPending, cacheKey)
 		a.coverMu.Unlock()
 		a.requestRedraw()
 	})
@@ -400,5 +515,57 @@ func (a *App) prefetchCoverCards(paths []string, cellW, cellH int, uniform bool,
 			}()
 		}
 		wg.Wait()
+	})
+}
+
+// prefetchCoverCardsByKey renders the cards of one batch of keys in the
+// background and requests the missing covers at playlist priority.
+//
+// prefetchCoverCardsByKey 后台预渲染一批键的卡片，缺封面的键按播放列表档请求下载。
+func (a *App) prefetchCoverCardsByKey(keys []string, cellW, cellH int, uniform bool) {
+	key := coverCardKey{uniform: uniform}
+	missing := make([]string, 0, len(keys))
+	a.coverMu.Lock()
+	for _, coverKey := range keys {
+		key.path = coverKey
+		if _, ok := a.coverCards[key]; !ok && !a.coverPending[key] {
+			missing = append(missing, coverKey)
+		}
+	}
+	a.coverMu.Unlock()
+	if len(missing) > 0 {
+		a.goSafe("cover key prefetch", func() {
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 4)
+			for _, coverKey := range missing {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					a.coverCardByKey(coverKey, cellW, cellH, false, uniform, false)
+				}()
+			}
+			wg.Wait()
+		})
+	}
+	wanted := make([]string, 0, len(keys))
+	for _, coverKey := range keys {
+		if cachedCoverFile(coverKey) == "" {
+			wanted = append(wanted, coverKey)
+		}
+	}
+	if len(wanted) == 0 {
+		return
+	}
+	a.enqueueAction(func() {
+		for _, coverKey := range wanted {
+			if cachedCoverFile(coverKey) != "" {
+				continue
+			}
+			if url := a.resolveCoverKeyURL(coverKey); url != "" {
+				requestCoverByKey(coverKey, url, coverPriPlaylist)
+			}
+		}
 	})
 }

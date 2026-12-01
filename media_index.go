@@ -95,6 +95,7 @@ type onlineIndex struct {
 	standalone map[int64]*idxPlaylist
 
 	pathSongs map[string]idxTrack
+	idSongs   map[int64]idxTrack
 	fetching  map[int64][]func(idxPlaylist, error)
 	failed    map[int64]time.Time
 }
@@ -111,10 +112,11 @@ func onlineCacheDir() string {
 // newOnlineIndex 打开索引目录并加载全部已存文件。
 func newOnlineIndex() *onlineIndex {
 	ix := &onlineIndex{
-		dir:        filepath.Join(userCacheDir(), "BM-online", "index"),
+		dir:        onlineIndexDir(),
 		byID:       make(map[int64]int),
 		standalone: make(map[int64]*idxPlaylist),
 		pathSongs:  make(map[string]idxTrack),
+		idSongs:    make(map[int64]idxTrack),
 		fetching:   make(map[int64][]func(idxPlaylist, error)),
 		failed:     make(map[int64]time.Time),
 	}
@@ -303,6 +305,7 @@ func (ix *onlineIndex) parseTracksFile(fileName string, id int64) *idxPlaylist {
 	dedupeTrackPaths(pl.tracks)
 	for _, track := range pl.tracks {
 		ix.pathSongs[track.path] = track
+		ix.idSongs[track.id] = track
 	}
 	if pl.name == "" {
 		if id == dailyPlaylistID {
@@ -458,6 +461,7 @@ func (ix *onlineIndex) Register(track idxTrack) idxTrack {
 		track.path = strings.TrimSuffix(track.path, ext) + " [" + strconv.FormatInt(track.id, 10) + "]" + ext
 	}
 	ix.pathSongs[track.path] = track
+	ix.idSongs[track.id] = track
 	return track
 }
 
@@ -518,13 +522,39 @@ func (ix *onlineIndex) Playlist(id int64) *idxPlaylist {
 //
 // CoverPath 返回歌曲已缓存的封面图片路径。
 func (ix *onlineIndex) CoverPath(id int64) (string, bool) {
+	path := cachedCoverFile(strconv.FormatInt(id, 10))
+	return path, path != ""
+}
+
+// CoverURLByID returns the cover address stored for one song id, or an empty
+// string when the index does not know the song.
+//
+// CoverURLByID 返回一个歌曲 id 存储的封面地址。索引不认识该歌时返回空串。
+func (ix *onlineIndex) CoverURLByID(id int64) string {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	return ix.idSongs[id].cover
+}
+
+// onlineIndexDir returns the directory that holds the index text files.
+//
+// onlineIndexDir 返回存放索引文本文件的目录。
+func onlineIndexDir() string {
+	return filepath.Join(userCacheDir(), "BM-online", "index")
+}
+
+// cachedCoverFile returns the cached cover file of one cover key. It returns
+// an empty string when the cover is not cached yet.
+//
+// cachedCoverFile 返回一个封面键的缓存封面文件。未缓存返回空串。
+func cachedCoverFile(key string) string {
 	for _, ext := range []string{".jpg", ".png"} {
-		path := filepath.Join(ix.dir, indexCoverDir, strconv.FormatInt(id, 10)+ext)
+		path := filepath.Join(onlineIndexDir(), indexCoverDir, key+ext)
 		if fileExists(path) {
-			return path, true
+			return path
 		}
 	}
-	return "", false
+	return ""
 }
 
 // fetchRetryAfter is the cooldown before a failed fetch runs again: the
@@ -716,6 +746,7 @@ func (ix *onlineIndex) storeTracks(id int64, name string, songs []ncm.SongItem) 
 	dedupeTrackPaths(pl.tracks)
 	for _, track := range pl.tracks {
 		ix.pathSongs[track.path] = track
+		ix.idSongs[track.id] = track
 	}
 	if name != "" {
 		pl.name = name

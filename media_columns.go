@@ -23,7 +23,7 @@ type mediaGeometry struct {
 func songEntries(pl idxPlaylist) []mediaEntry {
 	entries := make([]mediaEntry, 0, len(pl.tracks))
 	for _, track := range pl.tracks {
-		entries = append(entries, mediaEntry{name: track.display(), kind: mediaEntrySong, trackID: track.id, track: track})
+		entries = append(entries, mediaEntry{name: track.display(), kind: mediaEntrySong, trackID: track.id, track: track, coverKey: songCoverKey(track.id), coverURL: track.cover})
 	}
 	return entries
 }
@@ -283,7 +283,7 @@ func (o *Media) previewChildren(entry mediaEntry) ([]mediaEntry, bool) {
 			if pl.id == likedID {
 				continue
 			}
-			entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned})
+			entries = append(entries, mediaEntry{name: pl.name, kind: mediaEntryPlaylist, trackID: pl.id, readonly: !pl.owned, coverKey: playlistCoverKey(pl.id), count: pl.count})
 		}
 		return entries, true
 	case mediaEntryPlaylist:
@@ -433,8 +433,10 @@ func columnWidths() (root, nav, previewMin int) {
 // to one blank column before the scrollbar and exists only when the folder
 // under the cursor previews something into at least min_column_width columns. The leftmost columns give up their slot
 // first when the fixed widths do not all fit. On the search screen the scope
-// column keeps its padded content width on the left edge and the tree columns
-// beside it take the same fixed widths; while the query is being typed the
+// column keeps its padded content width on the left edge, the result columns
+// beside it take the cover card row width while the screen draws cards and
+// the shared fixed width otherwise, and a cursor row with a cover keeps a
+// preview column even without children; while the query is being typed the
 // screen shows the scope column alone.
 //
 // planColumns 计算可见树列与预览列的几何位置。树根列保持配置的窄宽度，
@@ -442,7 +444,8 @@ func columnWidths() (root, nav, previewMin int) {
 // 任何列都不变形。预览列占剩余空间，右缘在滚动条前留一列空白，且只有
 // 光标处文件夹有预览内容、分到的宽度不小于 min_column_width 时才存在。固定宽度放不下时
 // 最左的列先让出位置。搜索屏的范围列保持加宽后的内容宽度固定在左边缘，
-// 旁边树列取同样的固定宽度；输入查询期间该列单独显示。
+// 绘制卡片时旁边的结果列取封面卡片行宽，否则取同样的固定宽度，
+// 带封面的光标行没有子行也保留预览列；输入查询期间该列单独显示。
 func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	cols := o.levels
 	if o.editMode {
@@ -468,6 +471,10 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 		if preview := o.previewColumn(); preview != nil {
 			pcol = preview
 			ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
+		} else if o.searchCards() {
+			if entry, ok := o.cursorEntry(); ok && entry.coverKey != "" {
+				pcol = &mediaLevel{title: entry.name, cursor: -1}
+			}
 		}
 	}
 
@@ -507,6 +514,15 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	}
 	if rootIdx >= 0 && rootIdx < len(widths) {
 		widths[rootIdx] = rootW
+	}
+	if o.searchCards() {
+		cellW, cellH := terminalCellSize()
+		cardW := o.coverCardItemWidth(cellW, cellH)
+		for i := firstNav; i < len(widths); i++ {
+			if !cols[i].isSearch {
+				widths[i] = cardW
+			}
+		}
 	}
 
 	// The picker row prefers the searched rows and the tree content: the pick

@@ -194,12 +194,14 @@ const (
 	coverPrefetchScanLimit = 200
 )
 
-// coverJob is one queued cover download. A job without a path is a daily
-// cover and is never dropped.
+// coverJob is one queued cover download. A job without a path is a daily or
+// browse cover and is never dropped.
 //
-// coverJob 是一个排队的封面下载。没有路径的任务是每日封面，永不丢弃。
+// coverJob 是一个排队的封面下载。没有路径的任务是每日封面或浏览封面，
+// 永不丢弃。
 type coverJob struct {
-	song ncm.SongItem
+	key  string
+	url  string
 	path string
 	pri  int
 	seq  uint64
@@ -227,8 +229,8 @@ type coverScheduler struct {
 	mu       sync.Mutex
 	cond     *sync.Cond
 	jobs     []coverJob
-	inflight map[int64]bool
-	failed   map[int64]time.Time
+	inflight map[string]bool
+	failed   map[string]time.Time
 	seq      uint64
 	busy     int
 	stopped  bool
@@ -240,10 +242,11 @@ type coverScheduler struct {
 func newCoverScheduler(a *App) *coverScheduler {
 	s := &coverScheduler{
 		app:      a,
-		inflight: make(map[int64]bool),
-		failed:   make(map[int64]time.Time),
+		inflight: make(map[string]bool),
+		failed:   make(map[string]time.Time),
 	}
 	s.cond = sync.NewCond(&s.mu)
+	coverKeyScheduler = s
 	for range 2 {
 		goSafe("cover worker", s.loop)
 	}
@@ -254,28 +257,28 @@ func newCoverScheduler(a *App) *coverScheduler {
 // already expired, so the map stays bounded.
 //
 // markFailed 记录一次失败的下载，同时丢弃冷却已到期的记录，映射不会无限增长。
-func (s *coverScheduler) markFailed(id int64) {
+func (s *coverScheduler) markFailed(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failed == nil {
-		s.failed = make(map[int64]time.Time)
+		s.failed = make(map[string]time.Time)
 	}
 	now := time.Now()
-	for failedID, at := range s.failed {
+	for failedKey, at := range s.failed {
 		if now.Sub(at) >= coverFailureCooldown {
-			delete(s.failed, failedID)
+			delete(s.failed, failedKey)
 		}
 	}
-	s.failed[id] = now
+	s.failed[key] = now
 }
 
 // coolingDown reports whether a failed download still blocks new requests for
-// the song. The caller holds the scheduler lock.
+// one cover key. The caller holds the scheduler lock.
 //
-// coolingDown 报告一次失败的下载是否仍在阻止同一首歌的新请求。
+// coolingDown 报告一次失败的下载是否仍在阻止同一封面键的新请求。
 // 调用方持有调度器锁。
-func (s *coverScheduler) coolingDown(id int64) bool {
-	at, ok := s.failed[id]
+func (s *coverScheduler) coolingDown(key string) bool {
+	at, ok := s.failed[key]
 	return ok && time.Since(at) < coverFailureCooldown
 }
 
@@ -288,7 +291,7 @@ func (s *coverScheduler) coolingDown(id int64) bool {
 func (s *coverScheduler) blocked(id int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.coolingDown(id)
+	return s.coolingDown(strconv.FormatInt(id, 10))
 }
 
 // request queues one cover download unless the file is already cached or a
@@ -303,21 +306,33 @@ func (s *coverScheduler) request(song ncm.SongItem, path string, pri int) {
 	if song.CoverURL == "" || s.app.onlineIndex == nil {
 		return
 	}
-	if _, ok := s.app.onlineIndex.CoverPath(song.ID); ok {
+	s.enqueueCover(coverJob{key: strconv.FormatInt(song.ID, 10), url: song.CoverURL, path: path, pri: pri})
+}
+
+// enqueueCover queues one cover job unless the file is already cached or a
+// download of the key is in flight. A repeat request keeps the stronger
+// priority. A new playing request demotes the stale playing entries to the
+// playlist tier, so the queue always puts the current key first.
+//
+// enqueueCover 排队一个封面任务。文件已缓存，或该键正在下载时跳过。
+// 重复请求保留更高优先级。新的正在播请求把过期的正在播条目降到播放列表档，
+// 队列始终把当前键排在最前。
+func (s *coverScheduler) enqueueCover(job coverJob) {
+	if job.url == "" || cachedCoverFile(job.key) != "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.inflight[song.ID] {
+	if s.inflight[job.key] {
 		return
 	}
-	if s.coolingDown(song.ID) {
+	if s.coolingDown(job.key) {
 		return
 	}
-	if pri == coverPriPlaying {
+	if job.pri == coverPriPlaying {
 		demoted := false
 		for i := range s.jobs {
-			if s.jobs[i].pri == coverPriPlaying && s.jobs[i].song.ID != song.ID {
+			if s.jobs[i].pri == coverPriPlaying && s.jobs[i].key != job.key {
 				s.jobs[i].pri = coverPriPlaylist
 				demoted = true
 			}
@@ -327,19 +342,179 @@ func (s *coverScheduler) request(song ncm.SongItem, path string, pri int) {
 		}
 	}
 	for i := range s.jobs {
-		if s.jobs[i].song.ID == song.ID {
-			if pri < s.jobs[i].pri {
-				s.jobs[i].pri = pri
-				s.jobs[i].path = path
+		if s.jobs[i].key == job.key {
+			if job.pri < s.jobs[i].pri {
+				s.jobs[i].pri = job.pri
+				s.jobs[i].path = job.path
 				s.sortLocked()
 			}
 			return
 		}
 	}
 	s.seq++
-	s.jobs = append(s.jobs, coverJob{song: song, path: path, pri: pri, seq: s.seq})
+	job.seq = s.seq
+	s.jobs = append(s.jobs, job)
 	s.sortLocked()
 	s.cond.Broadcast()
+}
+
+// coverKeyScheduler holds the cover download workers for the free function
+// that queues browse covers without an App receiver. newCoverScheduler binds
+// it at startup.
+//
+// coverKeyScheduler 保存封面下载工作协程，供无 App 接收者的自由函数排队浏览
+// 封面。newCoverScheduler 在启动时绑定它。
+var coverKeyScheduler *coverScheduler
+
+// coverKeyURLs remembers the cover address of every cover key a caller
+// offered, so a later prefetch may request a cover whose address it never
+// saw. Its size is bounded by the keys one session browses.
+//
+// coverKeyURLs 记住调用方给过的每个封面键的封面地址，预取因此能为没见过地址
+// 的封面发请求。其大小以一次会话浏览过的键数为界。
+var coverKeyURLs = struct {
+	mu   sync.Mutex
+	urls map[string]string
+}{urls: make(map[string]string)}
+
+// rememberCoverKeyURL stores the cover address of one cover key.
+//
+// rememberCoverKeyURL 存下封面键的封面地址。
+func rememberCoverKeyURL(key, url string) {
+	coverKeyURLs.mu.Lock()
+	defer coverKeyURLs.mu.Unlock()
+	coverKeyURLs.urls[key] = url
+}
+
+// coverKeyRememberedURL returns the remembered cover address of one cover
+// key, or an empty string when no caller ever offered one.
+//
+// coverKeyRememberedURL 返回记住的封面键封面地址。没人给过地址时返回空串。
+func coverKeyRememberedURL(key string) string {
+	coverKeyURLs.mu.Lock()
+	defer coverKeyURLs.mu.Unlock()
+	return coverKeyURLs.urls[key]
+}
+
+// requestCoverByKey queues a cover download for one cover key. It does
+// nothing when coverURL is empty. A finished download drops the cached card
+// renders of the key and asks for a repaint.
+//
+// requestCoverByKey 排队下载一个封面键的封面。coverURL 为空时不做任何事。
+// 下载完成后丢弃该键的卡片渲染缓存并请求重绘。
+func requestCoverByKey(key, coverURL string, pri int) {
+	if key == "" || coverURL == "" {
+		return
+	}
+	rememberCoverKeyURL(key, coverURL)
+	s := coverKeyScheduler
+	if s == nil {
+		return
+	}
+	s.enqueueCover(coverJob{key: key, url: coverURL, pri: pri})
+}
+
+// requestCoverByKey forwards one cover request to the free function of the
+// same name, so callers holding an App may invoke it as a method.
+//
+// requestCoverByKey 把一次封面请求转给同名自由函数，持 App 的调用方
+// 可按方法调用。
+func (a *App) requestCoverByKey(key, coverURL string, pri int) {
+	requestCoverByKey(key, coverURL, pri)
+}
+
+// splitCoverKey splits one cover key into its kind prefix and its entity id:
+// an empty prefix for a song, al for an album, ar for an artist and pl for a
+// playlist.
+//
+// splitCoverKey 把封面键切成类型前缀与实体 id：歌曲为空，专辑 al、
+// 歌手 ar、歌单 pl。
+func splitCoverKey(key string) (string, int64, bool) {
+	prefix := ""
+	idPart := key
+	if before, after, ok := strings.Cut(key, "_"); ok {
+		prefix = before
+		idPart = after
+	}
+	id, err := strconv.ParseInt(idPart, 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return prefix, id, true
+}
+
+// resolveCoverKeyURL resolves the cover address of one cover key from the
+// remembered requests, the song index and the last search results, in that
+// order. It returns an empty string when no source knows the key.
+//
+// resolveCoverKeyURL 按记住的请求、歌曲索引、最近搜索结果的顺序解析封面键的
+// 封面地址。没有来源认识该键时返回空串。
+func (a *App) resolveCoverKeyURL(key string) string {
+	if url := coverKeyRememberedURL(key); url != "" {
+		return url
+	}
+	prefix, id, ok := splitCoverKey(key)
+	if !ok {
+		return ""
+	}
+	if prefix == "" && a.onlineIndex != nil {
+		if url := a.onlineIndex.CoverURLByID(id); url != "" {
+			return url
+		}
+	}
+	if a.mediaPage != nil {
+		return a.mediaPage.coverKeySearchURL(key)
+	}
+	return ""
+}
+
+// coverKeySearchURL finds the cover address of one cover key among the result
+// groups of the last online search. The main thread owns the search data, so
+// only the main thread may call it.
+//
+// coverKeySearchURL 在最近一次在线搜索的结果分组里找封面键的封面地址。
+// 搜索数据由主线程持有，只可从主线程调用。
+func (o *Media) coverKeySearchURL(key string) string {
+	prefix, id, ok := splitCoverKey(key)
+	if !ok {
+		return ""
+	}
+	data := o.searchData
+	if data == nil {
+		return ""
+	}
+	switch prefix {
+	case "al":
+		for _, album := range data.albums {
+			if album.ID == id {
+				return album.CoverURL
+			}
+		}
+	case "ar":
+		for _, artist := range data.artists {
+			if artist.ID == id {
+				return artist.CoverURL
+			}
+		}
+	case "pl":
+		for _, playlist := range data.playlists {
+			if playlist.ID == id {
+				return playlist.CoverURL
+			}
+		}
+	default:
+		for _, song := range data.songs {
+			if song.ID == id {
+				return song.CoverURL
+			}
+		}
+		for _, song := range data.lyrics {
+			if song.ID == id {
+				return song.CoverURL
+			}
+		}
+	}
+	return ""
 }
 
 // sortLocked keeps the queue ordered by priority then request order.
@@ -355,10 +530,11 @@ func (s *coverScheduler) sortLocked() {
 }
 
 // popLocked takes the next runnable job. A daily job waits until nothing else
-// is pending or in flight. Jobs whose song stopped playing are dropped.
+// is pending or in flight. Jobs whose song stopped playing are dropped; daily
+// and browse jobs carry no path and are kept.
 //
 // popLocked 取出下一个可运行的任务。每日任务等到没有其他任务排队或在途时
-// 才运行。歌曲不再播放的任务被丢弃。
+// 才运行。歌曲不再播放的任务被丢弃；每日与浏览任务没有路径，保留。
 func (s *coverScheduler) popLocked() (coverJob, bool) {
 	for len(s.jobs) > 0 {
 		job := s.jobs[0]
@@ -373,7 +549,7 @@ func (s *coverScheduler) popLocked() (coverJob, bool) {
 			}
 		}
 		s.jobs = s.jobs[1:]
-		if job.pri == coverPriDaily || s.app.coverWanted(job.path) {
+		if job.pri == coverPriDaily || job.path == "" || s.app.coverWanted(job.path) {
 			return job, true
 		}
 	}
@@ -400,14 +576,14 @@ func (s *coverScheduler) loop() {
 			return
 		}
 		if s.inflight == nil {
-			s.inflight = make(map[int64]bool)
+			s.inflight = make(map[string]bool)
 		}
-		s.inflight[job.song.ID] = true
+		s.inflight[job.key] = true
 		s.busy++
 		s.mu.Unlock()
 		s.download(job)
 		s.mu.Lock()
-		delete(s.inflight, job.song.ID)
+		delete(s.inflight, job.key)
 		s.busy--
 		s.mu.Unlock()
 		s.cond.Broadcast()
@@ -426,31 +602,32 @@ func (s *coverScheduler) stop() {
 }
 
 // download fetches one cover into the index cover directory and repaints the
-// player when the song is the one playing. A file that already sits in the
-// cache ends the job without a request, so a job queued before another worker
-// finished never fetches or overwrites it. The bytes are decoded before they
-// are published and the write lands through a temporary file, so a truncated
-// download never reaches the final path.
+// player when the song is the one playing. A browse cover drops the cached
+// card renders of its key and asks for a repaint when it lands. A file that
+// already sits in the cache ends the job without a request, so a job queued
+// before another worker finished never fetches or overwrites it. The bytes
+// are decoded before they are published and the write lands through a
+// temporary file, so a truncated download never reaches the final path.
 //
 // download 把一张封面取进索引封面目录，歌曲正在播放时重绘播放器。
-// 缓存里已有该文件时直接结束任务，不发请求，排在别的工作协程之后的任务
-// 不会重复取图或覆盖它。字节先解码再发布，写入经临时文件完成，
-// 截断的下载不会到达最终路径。
+// 浏览封面落地时丢弃该键的卡片渲染缓存并请求重绘。缓存里已有该文件时直接
+// 结束任务，不发请求，排在别的工作协程之后的任务不会重复取图或覆盖它。
+// 字节先解码再发布，写入经临时文件完成，截断的下载不会到达最终路径。
 func (s *coverScheduler) download(job coverJob) {
-	if _, ok := s.app.onlineIndex.CoverPath(job.song.ID); ok {
+	if cachedCoverFile(job.key) != "" {
 		return
 	}
-	data := ncm.FetchBytes(coverRequestURL(job.song.CoverURL))
+	data := ncm.FetchBytes(coverRequestURL(job.url))
 	ext := coverExt(data)
 	if ext == "" || !validCoverImage(data) {
-		s.markFailed(job.song.ID)
+		s.markFailed(job.key)
 		return
 	}
-	coverDir := filepath.Join(s.app.onlineIndex.dir, indexCoverDir)
+	coverDir := filepath.Join(onlineIndexDir(), indexCoverDir)
 	if err := os.MkdirAll(coverDir, 0755); err != nil {
 		return
 	}
-	final := filepath.Join(coverDir, strconv.FormatInt(job.song.ID, 10)+ext)
+	final := filepath.Join(coverDir, job.key+ext)
 	tmp := final + ".tmp"
 	if err := os.WriteFile(tmp, data, 0644); err != nil {
 		os.Remove(tmp)
@@ -465,7 +642,10 @@ func (s *coverScheduler) download(job coverJob) {
 		s.app.enqueueAction(func() {
 			s.app.updateCover(job.path)
 		})
+		return
 	}
+	s.app.dropCoverCardCache(job.key)
+	s.app.requestRedraw()
 }
 
 // coverState is the playback snapshot that cover workers read when they

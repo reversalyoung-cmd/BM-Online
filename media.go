@@ -274,9 +274,11 @@ func accountDisplayName(user string) string {
 const qrPollIntervalMs = 1500
 
 // mediaEntry is one row of a tree level. readonly marks a playlist row the
-// account cannot modify.
+// account cannot modify. coverKey and coverURL carry the cover of one online
+// row and sub and count feed its cover card lines.
 //
 // mediaEntry 是树中一层的一行。readonly 标记账号无法修改的歌单行。
+// coverKey 与 coverURL 携带在线行的封面，sub 与 count 供封面卡片行使用。
 type mediaEntry struct {
 	name       string
 	kind       int
@@ -287,6 +289,10 @@ type mediaEntry struct {
 	searchType int
 	readonly   bool
 	isLink     bool
+	coverKey   string
+	coverURL   string
+	sub        string
+	count      int
 }
 
 // isDirEntry reports whether the entry opens another level instead of
@@ -295,6 +301,34 @@ type mediaEntry struct {
 // isDirEntry 报告条目是进入下一层还是播放歌曲。
 func isDirEntry(kind int) bool {
 	return kind != mediaEntrySong && kind != mediaEntryLocalFile && kind != mediaEntryAccount
+}
+
+// songCoverKey returns the cover key of one song row: the decimal song id.
+//
+// songCoverKey 返回一个歌曲行的封面键：十进制歌曲 id。
+func songCoverKey(id int64) string {
+	return strconv.FormatInt(id, 10)
+}
+
+// albumCoverKey returns the cover key of one album row.
+//
+// albumCoverKey 返回一个专辑行的封面键。
+func albumCoverKey(id int64) string {
+	return "al_" + strconv.FormatInt(id, 10)
+}
+
+// artistCoverKey returns the cover key of one artist row.
+//
+// artistCoverKey 返回一个歌手行的封面键。
+func artistCoverKey(id int64) string {
+	return "ar_" + strconv.FormatInt(id, 10)
+}
+
+// playlistCoverKey returns the cover key of one playlist row.
+//
+// playlistCoverKey 返回一个歌单行的封面键。
+func playlistCoverKey(id int64) string {
+	return "pl_" + strconv.FormatInt(id, 10)
 }
 
 // mediaLevel is one level of the tree browser: a column of entries with its
@@ -429,6 +463,14 @@ type Media struct {
 	// previewListings 缓存预览列为本地目录显示的文件列表。每次媒体库扫描都丢弃
 	// 它，一连串重绘因此每次扫描读一次盘，而不是每次重绘读一次。
 	previewListings map[string][]mediaEntry
+
+	// coverBlocks caches the preview cover block renders of the search screen,
+	// keyed by the cover key, the block size and the cell size. One render
+	// serves many redraws and re-renders when the cached cover file changes.
+	//
+	// coverBlocks 缓存搜索屏预览封面区块的渲染，键为封面键、区块尺寸与
+	// 单元格尺寸。一次渲染服务多次重绘，缓存封面文件变化时重新渲染。
+	coverBlocks map[string]coverBlockSeq
 
 	editMode bool
 	editSel  map[string]bool
@@ -1158,6 +1200,17 @@ func (o *Media) offlineLibrary() bool {
 // 媒体库。其余上下文把封面卡片模式解析为默认显示。
 func (o *Media) coverCards() bool {
 	return o.offlineLibrary() && !o.app.forcedTextMode
+}
+
+// searchCards reports whether the online search screen draws cover cards in
+// its current context: outside terminal multiplexers and with the tree picker
+// closed. The cards show whatever song name display mode is set, so the name
+// display key never turns them off.
+//
+// searchCards 报告在线搜索屏当前上下文是否绘制封面卡片：终端复用器之外、
+// 树选择器关闭时。卡片与歌曲名显示模式无关，名称显示键不会关掉它们。
+func (o *Media) searchCards() bool {
+	return o.app != nil && o.view == onlineViewSearch && !o.app.forcedTextMode && !o.pickMode
 }
 
 // applyOfflineSwitch resets the page state after the session mode changed. The
@@ -2131,19 +2184,19 @@ func (o *Media) searchCategoryEntries(searchType int) (string, []mediaEntry) {
 	case searchCatArtists:
 		entries := make([]mediaEntry, 0, len(data.artists))
 		for _, artist := range data.artists {
-			entries = append(entries, mediaEntry{name: artist.Name, kind: mediaEntryArtist, trackID: artist.ID})
+			entries = append(entries, mediaEntry{name: artist.Name, kind: mediaEntryArtist, trackID: artist.ID, coverKey: artistCoverKey(artist.ID), coverURL: artist.CoverURL})
 		}
 		return uiText("Artists", "歌手"), entries
 	case searchCatAlbums:
 		entries := make([]mediaEntry, 0, len(data.albums))
 		for _, album := range data.albums {
-			entries = append(entries, mediaEntry{name: album.Name, kind: mediaEntryAlbum, trackID: album.ID})
+			entries = append(entries, mediaEntry{name: album.Name, kind: mediaEntryAlbum, trackID: album.ID, coverKey: albumCoverKey(album.ID), coverURL: album.CoverURL, sub: album.Artist})
 		}
 		return uiText("Albums", "专辑"), entries
 	case searchCatPlaylists:
 		entries := make([]mediaEntry, 0, len(data.playlists))
 		for _, playlist := range data.playlists {
-			entries = append(entries, mediaEntry{name: playlist.Name, kind: mediaEntryPlaylist, trackID: playlist.ID, readonly: !playlist.Owned})
+			entries = append(entries, mediaEntry{name: playlist.Name, kind: mediaEntryPlaylist, trackID: playlist.ID, readonly: !playlist.Owned, coverKey: playlistCoverKey(playlist.ID), coverURL: playlist.CoverURL, count: playlist.TrackCount})
 		}
 		return uiText("Playlists", "歌单"), entries
 	case searchCatLyrics:
@@ -2185,7 +2238,7 @@ func (o *Media) searchSongEntries(songs []ncm.SongItem) []mediaEntry {
 			album:   song.Album,
 			cover:   song.CoverURL,
 		})
-		entries = append(entries, mediaEntry{name: track.display(), kind: mediaEntrySong, trackID: track.id, track: track})
+		entries = append(entries, mediaEntry{name: track.display(), kind: mediaEntrySong, trackID: track.id, track: track, coverKey: songCoverKey(track.id), coverURL: song.CoverURL})
 	}
 	return entries
 }
@@ -2347,7 +2400,7 @@ func (o *Media) openArtistAlbums(id int64, label string) {
 				if album.Artist != "" {
 					name = album.Artist
 				}
-				entries = append(entries, mediaEntry{name: album.Name, kind: mediaEntryAlbum, trackID: album.ID})
+				entries = append(entries, mediaEntry{name: album.Name, kind: mediaEntryAlbum, trackID: album.ID, coverKey: albumCoverKey(album.ID), coverURL: album.CoverURL, sub: album.Artist})
 			}
 			load.name = name
 			load.rows = entries
@@ -2640,15 +2693,17 @@ func (o *Media) previewListing(path string) ([]mediaEntry, bool) {
 // warmCursorEntry prewarms the stream of the entry under the cursor so the
 // next play starts at once: a song row warms itself, a loaded playlist warms
 // the song that would start it. Shuffle mode picks at play time and is not
-// warmed.
+// warmed. On the search screen it also requests the cover of the hovered row.
 //
 // warmCursorEntry 预热光标处条目的流，让下一次播放立即开始：歌曲行预热自身，
 // 已加载的歌单预热将会起播的那首。随机模式在播放时才抽取，不预热。
+// 搜索屏上它还请求光标行的封面下载。
 func (o *Media) warmCursorEntry() {
 	entry, ok := o.cursorEntry()
 	if !ok {
 		return
 	}
+	o.warmEntryCover(entry)
 	switch entry.kind {
 	case mediaEntrySong:
 		o.app.warmStream(entry.track.path)
@@ -2660,6 +2715,21 @@ func (o *Media) warmCursorEntry() {
 			o.app.warmStream(pl.tracks[0].path)
 		}
 	}
+}
+
+// warmEntryCover requests the cover download of one entry on the search
+// screen. The cursor hovers its row and the preview column shows its cover, so
+// the download runs at the upcoming priority. An entry without a cover URL
+// stays blank until another flow caches its cover.
+//
+// warmEntryCover 在搜索屏上请求一个条目的封面下载。光标停在它的行上，
+// 预览列显示它的封面，因此下载按即将播优先级运行。没有封面地址的条目
+// 保持留白，等其他途径把封面缓存下来。
+func (o *Media) warmEntryCover(entry mediaEntry) {
+	if !o.searchCards() || entry.coverKey == "" || entry.coverURL == "" {
+		return
+	}
+	o.app.requestCoverByKey(entry.coverKey, entry.coverURL, coverPriUpcoming)
 }
 
 // prefetchPreview starts loading the tracks of the playlist folder under the

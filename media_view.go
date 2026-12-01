@@ -124,6 +124,22 @@ func (o *Media) footerText(set map[string]bool) string {
 	return strings.Join(parts, " | ")
 }
 
+// scrollRows returns how many entries one screen of the listing area holds:
+// the cover card levels take one entry per three rows and the text levels one
+// entry per row.
+//
+// scrollRows 返回列表区一屏容纳的条目数：封面卡片层每 3 行一个条目，
+// 文本层每行一个条目。
+func (o *Media) scrollRows(listHeight int) int {
+	rows := 1
+	if o.cardMode() {
+		rows = 3
+	} else if o.searchCards() && len(o.levels) > 0 && !o.currentLevel().isSearch {
+		rows = 3
+	}
+	return max(listHeight/rows, 1)
+}
+
 // View paints the tree, the columns and the status line.
 //
 // View 绘制树、各列与状态行。
@@ -183,10 +199,7 @@ func (o *Media) View() {
 	}
 	if len(o.levels) > 0 {
 		level := o.currentLevel()
-		visibleItems := listHeight
-		if o.cardMode() {
-			visibleItems = listHeight / 3
-		}
+		visibleItems := o.scrollRows(listHeight)
 		if level.cursor < level.offset {
 			level.offset = level.cursor
 		}
@@ -199,17 +212,17 @@ func (o *Media) View() {
 	}
 
 	set := o.playlistSet()
-	if o.cardMode() {
+	switch {
+	case o.cardMode():
 		buf.WriteString(o.renderCoverCardColumns(w, listTop, listHeight, set))
-	} else {
+	case o.searchCards():
+		buf.WriteString(o.renderSearchCardColumns(w, listTop, listHeight, set))
+	default:
 		buf.WriteString(o.renderColumns(w, listTop, listHeight, set))
 	}
 
 	total, offset := 0, 0
-	visibleItems := listHeight
-	if o.cardMode() {
-		visibleItems = listHeight / 3
-	}
+	visibleItems := o.scrollRows(listHeight)
 	if len(o.levels) > 0 {
 		level := o.currentLevel()
 		total = len(level.entries)
