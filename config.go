@@ -131,6 +131,7 @@ type AppConfig struct {
 	MinColumnWidth             int    `toml:"min_column_width"`
 	RootColumnWidth            int    `toml:"root_column_width"`
 	NavColumnWidth             int    `toml:"nav_column_width"`
+	CardTextWidth              int    `toml:"card_text_width"`
 	ProgressBarWidth           int    `toml:"progress_bar_width"`
 	LibraryRefreshMs           int    `toml:"library_refresh_ms"`
 	LibraryRefreshBgMs         int    `toml:"library_refresh_bg_ms"`
@@ -369,6 +370,9 @@ func LoadConfig() error {
 	}
 	if GlobalConfig.App.NavColumnWidth < 3 {
 		GlobalConfig.App.NavColumnWidth = 36
+	}
+	if GlobalConfig.App.CardTextWidth < 3 {
+		GlobalConfig.App.CardTextWidth = 24
 	}
 	if GlobalConfig.App.ProgressBarWidth < 20 || GlobalConfig.App.ProgressBarWidth > 300 {
 		GlobalConfig.App.ProgressBarWidth = 70
@@ -1057,6 +1061,7 @@ func updateConfigFile(configPath string) error {
 		{"[app]", "shuffle_history_window", "shuffle_history_window = -1", "# Shuffle history window - when in random play mode, exclude the last N unique songs from play history\n# from the random selection to avoid frequent repeats.\n# 0 = disabled (pure random).\n# -1 or value >= playlist length = never repeat until all songs in the playlist have been played.\n# Positive value = exclude the last N unique songs from history.\n#\n# 随机播放历史窗口 - 在随机播放模式下，从播放历史的最近 N 首不重复歌曲中排除，\n# 避免频繁重复。设为 0 禁用此功能（纯随机）。负值或大于等于歌单长度的值表示歌单内\n# 所有歌曲都听过一遍之前不重复。"},
 		{"[app]", "max_search_dirs", "max_search_dirs = 15", "# Maximum number of directory results to show in search - limits the visible directory entries\n# in search results on the Media page. The rest of the directories are still accessible via scrolling.\n# Files below the separator are not limited.\n#\n# 搜索结果中最多显示的目录数量 - 限制媒体库搜索结果中可见的目录条目。\n# 其余目录仍可通过滚动访问。分割线下的文件不受此限制。"},
 		{"[app]", "min_column_width", "min_column_width = 15", "# Minimum width of the preview column - the preview only shows when its share of the row reaches this width.\n#\n# 预览列的最小宽度 - 预览列分到的宽度达到该值才显示。"},
+		{"[app]", "card_text_width", "card_text_width = 24", "# Fixed width of the two text lines in a cover card - the title line and the artist line share this width. Every card row takes the same width, so column positions never move while song metadata loads. Text wider than this is cut with an ellipsis.\n#\n# 封面卡片两行文本的固定宽度 - 歌名行与歌手行共用该宽度。每个卡片行同宽，歌曲元数据加载时列位置不动。超宽文本按省略号截断。"},
 		{"[app]", "root_column_width", "root_column_width = 20", "# Width of the tree root column - the first column of the Media tree keeps this width everywhere.\n#\n# 媒体库树根列宽度 - 媒体库树第一列在任何场景下都保持该宽度。"},
 		{"[app]", "nav_column_width", "nav_column_width = 36", "# Width of the other navigation columns - every category column and every song list under a playlist\n# shares this one width, so nothing resizes while switching.\n#\n# 其余导航列宽度 - 每个分类列与每个歌单下的歌曲列共用该宽度，切换时不会变形。"},
 		{"[app]", "layout_debounce_ms", "layout_debounce_ms = 200", "# Layout switching debounce time (milliseconds) - prevents rapid layout switching.\n#\n# 布局切换防抖时间（毫秒）- 防止快速连续切换布局。"},

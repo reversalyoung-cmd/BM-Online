@@ -30,31 +30,32 @@ func (o *Media) coverCardText(entry mediaEntry) (string, string) {
 	return o.app.coverCardSongText(entry.name, entry.path)
 }
 
-// coverCardItemWidth measures the display width one cover card entry needs.
+// coverCardItemWidth returns the fixed display width one cover card entry
+// takes: the cover, the text gutter and the configured card text width. The
+// width never depends on the metadata text, so column positions stay put
+// while the background metadata reads land.
 //
-// coverCardItemWidth 测量一个封面卡片条目所需的显示宽度。
-func (o *Media) coverCardItemWidth(entry mediaEntry, cellW, cellH int) int {
+// coverCardItemWidth 返回一个封面卡片条目固定的显示宽度：封面加文本间隙加
+// 配置的卡片文本宽度。宽度不随元数据文本变化，后台元数据落地时列位置不动。
+func (o *Media) coverCardItemWidth(cellW, cellH int) int {
 	coverW := coverCardCellWidth(cellW, cellH)
-	line1, line2 := o.coverCardText(entry)
-	return coverW + 4 + max(cellWidth(line1), cellWidth(line2))
+	return coverW + 4 + GlobalConfig.App.CardTextWidth
 }
 
-// coverCardColumnWidth measures the display width one column needs for its
-// cover card rows from the actual display lines. Metadata is read
-// asynchronously so measuring never stalls and the width refines as the
-// background reads land.
+// coverCardColumnWidth returns the display width one column needs for its
+// cover card rows. Every card row takes the same width, so the column width
+// is constant whatever rows the level holds.
 //
-// coverCardColumnWidth 按实际显示文本测量一列封面卡片行所需的宽度。
-// 元数据异步读取，测量不阻塞，宽度随后台读取完成而精确。
+// coverCardColumnWidth 返回一列封面卡片行所需的显示宽度。
+// 每个卡片行同宽，列宽与层内的行无关，恒定不变。
 func (o *Media) coverCardColumnWidth(col mediaLevel, cellW, cellH int) int {
-	width := 1
 	for _, entry := range col.entries {
 		if entry.kind == mediaEntrySeparator {
 			continue
 		}
-		width = max(width, o.coverCardItemWidth(entry, cellW, cellH))
+		return o.coverCardItemWidth(cellW, cellH)
 	}
-	return width
+	return 1
 }
 
 // drawCoverCardEntry draws one column entry as a three-row cover card inside
