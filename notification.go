@@ -215,49 +215,118 @@ func (a *App) flushErrorNotification() {
 	})
 }
 
-// networkWaitDebounce is the quiet window a repeated network wait collapses
-// into, so one shaky stretch of the link reports once instead of once per
-// stall.
+// notifyEnabled mirrors the song change notifications toggle for the notice
+// senders that run without the app at hand.
 //
-// networkWaitDebounce 是重复的网络等待合并进的静默窗口，
-// 一段不稳的链路只报告一次，而不是每次停顿都报告。
-const networkWaitDebounce = 5 * time.Minute
+// notifyEnabled 为拿不到 app 的通知发送方镜像歌曲变更通知开关。
+var notifyEnabled atomic.Bool
 
-// networkWaitLast records the nano time of the last network wait
-// notification, so the debounce window can compare against it.
+// setNotifyEnabled stores the current state of the notifications toggle.
 //
-// networkWaitLast 记录上一次网络等待通知的纳秒时刻，供合并窗口比对。
-var networkWaitLast atomic.Int64
-
-// networkWaitDue reports whether a network wait report may go out now: the
-// first one and every one outside the quiet window wins the token, the rest
-// stay silent.
-//
-// networkWaitDue 报告一次网络等待通知现在是否可以发出：窗口外的报告
-// 拿到令牌，其余保持静默。
-func networkWaitDue(now int64) bool {
-	last := networkWaitLast.Load()
-	if now-last < int64(networkWaitDebounce) {
-		return false
-	}
-	return networkWaitLast.CompareAndSwap(last, now)
+// setNotifyEnabled 保存通知开关的当前状态。
+func setNotifyEnabled(on bool) {
+	notifyEnabled.Store(on)
 }
 
-// notifyNetworkWait tells the desktop once that playback is waiting for the
-// network, so a silent player never looks like a hang. Waits that follow
-// inside the debounce window stay silent. The notice ignores the notifications
-// toggle on purpose, the way error notifications do, so the answer to the one
-// case that looks like a hang always gets through; the toggle is documented as
-// the song change notice.
+// The network wait bookkeeping: silenceDepth counts the sources that
+// currently emit stall silence, silenceLastEnd marks when playback last
+// heard sound again and networkWaitLatched keeps one outage quiet after its
+// first notice. A notice fires only after the audible silence runs past the
+// configured threshold, and the latch lifts only after playback stays
+// healthy for the recovery window, so one shaky stretch of the link reports
+// once.
 //
-// notifyNetworkWait 向桌面报告一次播放正在等待网络，让无声的播放器不像卡死。
-// 合并窗口内的后续等待不再发声。这条通知有意不受通知开关控制，与错误通知
-// 一致，保证看起来卡死的那种情况总能告知；该开关的定义是歌曲变更通知。
-func notifyNetworkWait() {
-	if !notifySendAvailable {
+// 网络等待记账：silenceDepth 统计当前输出停顿静音的源数量，
+// silenceLastEnd 记录声音上次恢复的时刻，networkWaitLatched 让一次断网在
+// 首个提示后保持安静。可听静音超过配置阈值才发提示，播放连续健康超过
+// 恢复窗口才解除闩锁，一段不稳的链路因此只报告一次。
+var (
+	silenceDepth       atomic.Int32
+	silenceLastEnd     atomic.Int64
+	networkWaitLatched atomic.Bool
+)
+
+// networkNoticeDelay returns how long the audible silence may last before
+// the network notice goes out. Zero disables the notice.
+//
+// networkNoticeDelay 返回可听静音多久后发出网络提示。0 禁用该提示。
+func networkNoticeDelay() time.Duration {
+	ms := 3000
+	if GlobalConfig != nil {
+		ms = GlobalConfig.App.NetworkNoticeSilenceMs
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// networkNoticeRecovery returns how long playback must stay healthy before
+// the network notice may go out again.
+//
+// networkNoticeRecovery 返回播放需要连续健康多久才允许再次发出网络提示。
+func networkNoticeRecovery() time.Duration {
+	ms := 120000
+	if GlobalConfig != nil {
+		ms = GlobalConfig.App.NetworkNoticeRecoveryMs
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// noteSilenceStart records one source that went silent. The first source of
+// one silent stretch schedules the notice check.
+//
+// noteSilenceStart 记录一个源进入静音。一段静音的第一个源安排提示检查。
+func noteSilenceStart() {
+	if silenceDepth.Add(1) != 1 {
 		return
 	}
-	if !networkWaitDue(time.Now().UnixNano()) {
+	delay := networkNoticeDelay()
+	if delay <= 0 {
+		return
+	}
+	time.AfterFunc(delay, func() {
+		safeRun("network notice", func() {
+			if silenceDepth.Load() > 0 {
+				notifyNetworkWait()
+			}
+		})
+	})
+}
+
+// noteSilenceEnd records one source that heard sound again. After one fully
+// healthy stretch the latch lifts and the next outage may report again.
+//
+// noteSilenceEnd 记录一个源恢复出声。完整健康一段时间后闩锁解除，
+// 下一次断网可以再次报告。
+func noteSilenceEnd() {
+	if silenceDepth.Add(-1) > 0 {
+		return
+	}
+	silenceDepth.Store(0)
+	silenceLastEnd.Store(time.Now().UnixNano())
+	recovery := networkNoticeRecovery()
+	if recovery <= 0 {
+		networkWaitLatched.Store(false)
+		return
+	}
+	time.AfterFunc(recovery, func() {
+		safeRun("network notice", func() {
+			if silenceDepth.Load() == 0 && time.Since(time.Unix(0, silenceLastEnd.Load())) >= recovery {
+				networkWaitLatched.Store(false)
+			}
+		})
+	})
+}
+
+// notifyNetworkWait tells the desktop once per outage that playback is
+// waiting for the network, so a silent player never looks like a hang. The
+// notice follows the notifications toggle like the song change notice.
+//
+// notifyNetworkWait 每次断网向桌面报告一次播放正在等待网络，
+// 让无声的播放器不像卡死。这条通知与歌曲变更通知一样受通知开关管理。
+func notifyNetworkWait() {
+	if !notifySendAvailable || !notifyEnabled.Load() {
+		return
+	}
+	if !networkWaitLatched.CompareAndSwap(false, true) {
 		return
 	}
 	goSafe("network notice", func() {

@@ -1974,6 +1974,7 @@ func runApplication(dirPath string, songPath string) error {
 		netGoOnline:         make(chan struct{}, 1),
 	}
 	app.notificationsEnabled.Store(GlobalConfig.App.EnableNotifications)
+	setNotifyEnabled(GlobalConfig.App.EnableNotifications)
 	app.setPlaylist(playlist)
 	app.offlineMode = <-offlineCh
 	app.offlineModeBg.Store(app.offlineMode)

@@ -355,6 +355,7 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 		}
 	} else if IsKey(key, GlobalConfig.Keymap.Player.ToggleNotifications) {
 		p.app.notificationsEnabled.Store(!p.app.notificationsEnabled.Load())
+		setNotifyEnabled(p.app.notificationsEnabled.Load())
 		p.notifDisplayTimer = 10
 	} else if IsKey(key, GlobalConfig.Keymap.Player.LocateSong) {
 		if !p.app.offlineMode {

@@ -119,6 +119,8 @@ type AppConfig struct {
 	DefaultColorB              int    `toml:"default_color_b"`
 	ImageProtocol              string `toml:"image_protocol"`
 	EnableNotifications        bool   `toml:"enable_notifications"`
+	NetworkNoticeSilenceMs     int    `toml:"network_notice_silence_ms"`
+	NetworkNoticeRecoveryMs    int    `toml:"network_notice_recovery_ms"`
 	LibraryPath                string `toml:"library_path"`
 	Storage                    string `toml:"storage"`
 	DefaultCoverPath           string `toml:"default_cover_path"`
@@ -358,6 +360,12 @@ func LoadConfig() error {
 	}
 	if GlobalConfig.App.SessionMemory < 0 || GlobalConfig.App.SessionMemory > 3 {
 		GlobalConfig.App.SessionMemory = 3
+	}
+	if GlobalConfig.App.NetworkNoticeSilenceMs < 0 {
+		GlobalConfig.App.NetworkNoticeSilenceMs = 3000
+	}
+	if GlobalConfig.App.NetworkNoticeRecoveryMs < 0 {
+		GlobalConfig.App.NetworkNoticeRecoveryMs = 120000
 	}
 	if GlobalConfig.App.DefaultLayout < 0 || GlobalConfig.App.DefaultLayout > 4 {
 		GlobalConfig.App.DefaultLayout = 4
@@ -1003,7 +1011,7 @@ func updateConfigFile(configPath string) error {
 		{"[keymap.media]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first, title first with align and cover card.\n    # The cover card mode joins the cycle on the Media page and the PlayList.\n    # Inside terminal multiplexers the mode stays out of the cycle.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐、封面卡片之间循环。\n    # 封面卡片模式在媒体库页面与播放列表进入循环。\n    # 终端复用器内该模式不进循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
 		{"[keymap.media]", "PlaylistEdit", "    PlaylistEdit = [\"ctrl+e\", \"shift+e\", \"alt+x\", \"ctrl+y\"]", "    # Open the playlist edit mode - the yazi style editor for the account playlists.\n    #\n    # 打开歌单编辑模式 - 管理账号歌单的 yazi 风格编辑器。"},
 		{"[keymap.playlist]", "NameDisplay", "    NameDisplay = [\".\"]", "    # Toggle the song name display mode - cycles default, hide extension, force align, title first, title first with align and cover card.\n    # The cover card mode joins the cycle on the Media page and the PlayList.\n    # Inside terminal multiplexers the mode stays out of the cycle.\n    # Names without a \" - \" separator are always shown unchanged.\n    #\n    # 切换歌曲名显示模式 - 在默认、隐藏后缀、强制对齐、歌名在前、歌名在前且对齐、封面卡片之间循环。\n    # 封面卡片模式在媒体库页面与播放列表进入循环。\n    # 终端复用器内该模式不进循环。\n    # 不含 \" - \" 分隔符的名称始终原样显示。"},
-		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
+		{"[keymap.player]", "ToggleNotifications", "    ToggleNotifications = [\"n\"]", "    # Toggle desktop notifications for song changes and network waits (runtime only, the\n    # startup state comes from enable_notifications).\n    #\n    # 切换歌曲变更与网络提示的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。"},
 		{"[keymap.player]", "ToggleLyrics", "    ToggleLyrics = [\"y\"]", "    # Toggle the lyric panel on the player page.\n    #\n    # 切换播放页的歌词面板。"},
 		{"[keymap.player]", "ToggleTranslation", "    ToggleTranslation = [\"t\"]", "    # Toggle the translation under each lyric line. Only works while the\n    # lyric panel is open.\n    #\n    # 切换歌词下方的翻译。仅在歌词面板打开时有效。"},
 		{"[keymap.player]", "LocateSong", "    LocateSong = [\"alt+h\", \"alt+x\"]", "    # Jump to the Media page on one temporary root row for the playing song\n    # and open the playlist edit mode. The row lands in the clipboard and the\n    # cursor parks on My Liked Music, so one paste key saves it and leaves\n    # the edit mode.\n    #\n    # 跳到媒体库，把正在播放的歌落到根层临时行上，打开歌单编辑模式。\n    # 该行进剪贴板，光标停在「我喜欢的音乐」上，按一次粘贴键即可收藏并退出编辑模式。"},
@@ -1052,6 +1060,8 @@ func updateConfigFile(configPath string) error {
 		{"[app]", "default_color_b", "default_color_b = 237", ""},
 		{"[app]", "image_protocol", "image_protocol = \"auto\"", "# Image rendering protocol - determines which terminal protocol to use for displaying album art.\n# Available options: \"auto\", \"kitty\", \"sixel\", \"iterm2\"\n# \"auto\" will automatically detect the best available protocol.\n#\n# 图像渲染协议 - 决定使用哪种终端协议来显示专辑封面。\n# 可用选项: \"auto\", \"kitty\", \"sixel\", \"iterm2\"\n# \"auto\" 会自动检测最佳可用协议。"},
 		{"[app]", "enable_notifications", "enable_notifications = true", "# Enable desktop notifications - whether to show desktop notifications when songs change.\n# If true, the program will send desktop notifications using the freedesktop.org standard.\n#\n# 启用桌面通知 - 是否在歌曲切换时显示桌面通知。\n# 如果为true，程序将使用freedesktop.org标准发送桌面通知。"},
+		{"[app]", "network_notice_silence_ms", "network_notice_silence_ms = 3000", "# Audible silence before the network notice pops (milliseconds) - only when the buffer runs dry and the listener really hears silence this long. 0 disables the notice.\n#\n# 网络提示弹出前的可听静音时长（毫秒）- 只有缓冲耗尽、听者真的静音这么久才弹提示。0 禁用该提示。"},
+		{"[app]", "network_notice_recovery_ms", "network_notice_recovery_ms = 120000", "# Healthy playback before the network notice may pop again (milliseconds) - one shaky stretch of the link reports once and stays quiet until playback is healthy this long.\n#\n# 网络提示再次弹出前的健康播放时长（毫秒）- 一段不稳的链路只报告一次，播放连续健康这么久后才允许下一次。"},
 		{"[app]", "storage", "storage = \"~/.config/BM-online/storage.json\"", "# Storage file path - used to save full path information entered by the user.\n#\n# 存储文件路径 - 用于保存用户输入的完整路径信息。"},
 		{"[app]", "default_cover_path", "default_cover_path = \"~/.config/BM-online/default.jpg\"", "# Default cover art path - the image file to use when a song has no embedded cover art.\n# Supports JPG and PNG formats. If empty or the file doesn't exist, no cover will be shown.\n#\n# 默认封面图片路径 - 当歌曲没有内嵌封面时使用的图片文件。\n# 支持 JPG 和 PNG 格式。如果为空或文件不存在，则不显示封面。"},
 		{"[app]", "enable_folder_covers", "enable_folder_covers = true", "# Enable folder cover art - when a song has no embedded cover art, search for image files\n# (jpg, jpeg, png) in the same folder and use one as the cover.\n# If multiple images are found, one is randomly selected.\n# Priority is given to files with names containing cover-related keywords (cover, folder, album, etc.)\n#\n# 启用文件夹封面功能 - 当歌曲没有内嵌封面时，在相同文件夹中搜索图片文件\n# (jpg, jpeg, png) 并使用其中一张作为封面。\n# 如果找到多个图片，随机选择一张。\n# 优先选择文件名包含封面相关关键词的图片（cover、folder、album等）"},

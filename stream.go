@@ -193,7 +193,6 @@ type httpRangeStream struct {
 	closed       bool
 	cancels      map[int]context.CancelFunc
 	thinReported bool
-	stallSince   atomic.Int64
 	waitSince    atomic.Int64
 	onCached     func()
 }
@@ -248,14 +247,12 @@ func (s *httpRangeStream) Read(p []byte) (int, error) {
 		if ok && int64(len(chunk)) > off {
 			n := copy(p, chunk[off:])
 			s.pos += int64(n)
-			s.stallSince.Store(0)
 			s.evictLocked()
 			s.refreshPriorityLocked()
 			s.cond.Broadcast()
 			return n, nil
 		}
 		s.cond.Broadcast()
-		s.noteStall()
 		s.cond.Wait()
 	}
 }
@@ -303,7 +300,6 @@ func (s *httpRangeStream) Close() error {
 	defer s.mu.Unlock()
 	s.closed = true
 	s.chunks = nil
-	s.stallSince.Store(0)
 	s.cancelFetchersLocked()
 	if s.thinReported {
 		s.thinReported = false
@@ -661,45 +657,6 @@ func (s *httpRangeStream) streamRange(ctx context.Context, from, to int64, epoch
 		}
 		backoff = min(backoff*2, streamRetryBackoffCap)
 	}
-}
-
-// stallGrace is how long the playing stream may miss its chunk before the
-// desktop hears about it. A gap shorter than this never pings: the listener
-// waits a beat and goes on.
-//
-// stallGrace 是播放串流读空到桌面获知之间的宽限期。短于它的缺口不弹：
-// 听者稍等一下就继续。
-const stallGrace = 600 * time.Millisecond
-
-// noteStall records that the playing stream ran dry and starts the grace
-// period: the desktop hears about the wait only when it lasts past
-// stallGrace, so a momentary gap never pings. The episode ends when the next
-// byte reaches the listener and a later miss starts a new one.
-//
-// noteStall 记录播放中的串流已干并启动宽限期：等待超过 stallGrace 桌面才知道，
-// 瞬时缺口不弹。下一个字节抵达听者时回合结束，之后的读空另起一回。
-func (s *httpRangeStream) noteStall() bool {
-	if !s.stallSince.CompareAndSwap(0, time.Now().UnixNano()) {
-		return false
-	}
-	time.AfterFunc(stallGrace, func() {
-		safeRun("stream stall notice", func() { s.notifyStallIfStillWaiting() })
-	})
-	return true
-}
-
-// notifyStallIfStillWaiting reports the wait to the desktop when the episode
-// is still open at the end of the grace period, and reports nothing when a
-// byte already ended it.
-//
-// notifyStallIfStillWaiting 在宽限期结束时回合仍开着才向桌面报告，
-// 已有字节结束回合则什么都不发。
-func (s *httpRangeStream) notifyStallIfStillWaiting() bool {
-	if s.stallSince.Load() == 0 {
-		return false
-	}
-	notifyNetworkWait()
-	return true
 }
 
 // noteWait records that the fetcher began waiting for the network or the
@@ -1067,7 +1024,10 @@ func (s *bufferedStream) Stream(samples [][2]float64) (int, bool) {
 				s.cur = chunk
 				s.curOff = 0
 			default:
-				s.buffering = true
+				if !s.buffering {
+					s.buffering = true
+					noteSilenceStart()
+				}
 				for i := n; i < len(samples); i++ {
 					samples[i] = [2]float64{}
 				}
@@ -1083,6 +1043,7 @@ func (s *bufferedStream) Stream(samples [][2]float64) (int, bool) {
 				return len(samples), true
 			}
 			s.buffering = false
+			noteSilenceEnd()
 		}
 		take := copy(samples[n:], s.cur[s.curOff:])
 		s.curOff += take
@@ -1176,7 +1137,10 @@ func (s *bufferedStream) Seek(p int) error {
 	s.ch = nil
 	s.cur = nil
 	s.curOff = 0
-	s.buffering = false
+	if s.buffering {
+		s.buffering = false
+		noteSilenceEnd()
+	}
 	s.passed = p
 	s.wantPos = p
 	start := !s.seeking

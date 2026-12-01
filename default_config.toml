@@ -162,6 +162,22 @@ image_protocol = "auto"
 # 如果为true，程序将使用freedesktop.org标准发送桌面通知。
 enable_notifications = true
 
+# Audible silence before the network notice pops (milliseconds) - only when the
+# buffer runs dry and the listener really hears silence this long. 0 disables
+# the notice.
+#
+# 网络提示弹出前的可听静音时长（毫秒）- 只有缓冲耗尽、听者真的静音这么久才弹提示。
+# 0 禁用该提示。
+network_notice_silence_ms = 3000
+
+# Healthy playback before the network notice may pop again (milliseconds) -
+# one shaky stretch of the link reports once and stays quiet until playback
+# is healthy this long.
+#
+# 网络提示再次弹出前的健康播放时长（毫秒）- 一段不稳的链路只报告一次，
+# 播放连续健康这么久后才允许下一次。
+network_notice_recovery_ms = 120000
+
 # Storage file path - used to save full path information entered by the user.
 #
 # 存储文件路径 - 用于保存用户输入的完整路径信息。
@@ -411,10 +427,10 @@ radar_playlist_id = 3136952023
     # 切换布局模式（仅在宽/窄模式下有效）。
     ToggleLayout = ["o"]
 
-    # Toggle desktop notifications for song changes (runtime only, the
+    # Toggle desktop notifications for song changes and network waits (runtime only, the
     # startup state comes from enable_notifications).
     #
-    # 切换歌曲变更的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。
+    # 切换歌曲变更与网络提示的桌面通知（仅运行时生效，启动状态来自 enable_notifications）。
     ToggleNotifications = ["n"]
 
     # Toggle the lyric panel on the player page.

@@ -202,6 +202,8 @@ Note: the preview column on the right shows the folder under the cursor. Playlis
 
 Note: the playlist stores placeholder paths for online songs. Playback resolves the song URL on demand and streams it. When the network stalls, the sound pauses.
 
+Note: the network notice follows the audible silence, so a blip the buffer absorbs never pops. One outage pops once and the next notice waits for a healthy stretch of playback. `network_notice_silence_ms` and `network_notice_recovery_ms` tune the threshold and the recovery time.
+
 ## Configuration
 
 The configuration file lives at `~/.config/BM-online/config.toml` and gets created on first run.
@@ -338,7 +340,7 @@ Notes:
 | `R` | Cycle play mode |
 | `C` | Cycle text color |
 | `O` | Cycle layout mode |
-| `N` | Toggle desktop notifications |
+| `N` | Toggle desktop notifications, network notices included |
 | `Backspace` | Reset volume and speed |
 | `Y` | Toggle the lyric panel |
 | `T` | Toggle the lyric translation. Only while the panel is open and the interface is Chinese |

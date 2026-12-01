@@ -126,6 +126,7 @@ func (q *gaplessQueue) Stream(samples [][2]float64) (int, bool) {
 			}
 			q.mu.Unlock()
 			if first {
+				noteSilenceStart()
 				q.fireExhausted()
 			}
 			clear(samples[n:])
@@ -178,6 +179,17 @@ func (q *gaplessQueue) setNext(decoder beep.StreamSeekCloser, path string) {
 	q.next = &queuedSong{decoder: decoder, path: path}
 }
 
+// clearExhausted lifts the exhaust state and reports the end of the silence
+// it padded, so the network wait bookkeeping sees the sound return.
+//
+// clearExhausted 解除耗尽状态并上报其静音结束，
+// 让网络等待记账看到声音回来了。
+func (q *gaplessQueue) clearExhausted() {
+	if q.exhausted.Swap(false) {
+		noteSilenceEnd()
+	}
+}
+
 // armNext queues a decoder for a queue that already ran dry and clears the
 // exhaust state so the handoff can happen on the next pull.
 //
@@ -189,7 +201,7 @@ func (q *gaplessQueue) armNext(decoder beep.StreamSeekCloser, path string) {
 		q.next.decoder.Close()
 	}
 	q.next = &queuedSong{decoder: decoder, path: path}
-	q.exhausted.Store(false)
+	q.clearExhausted()
 	q.erroredPath = ""
 	q.erroredErr = nil
 }
@@ -237,7 +249,7 @@ func (q *gaplessQueue) resetTo(decoder beep.StreamSeekCloser, path string) {
 	q.next = nil
 	q.erroredPath = ""
 	q.erroredErr = nil
-	q.exhausted.Store(false)
+	q.clearExhausted()
 }
 
 // path returns the path of the decoder currently being streamed.
@@ -362,7 +374,7 @@ func (a *App) watchStall(pos int) {
 	a.player.resampler.Reset()
 	speaker.Unlock()
 	if a.player.queue != nil {
-		a.player.queue.exhausted.Store(false)
+		a.player.queue.clearExhausted()
 	}
 }
 
