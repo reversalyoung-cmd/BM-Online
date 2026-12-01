@@ -1083,12 +1083,14 @@ func (p *PlayerPage) updateStatus() {
 // progress bar plus its side padding, and both share its horizontal center.
 // If that width passes the terminal edge, the panel shrinks to the columns
 // left of the edge and the cover keeps its size. With the lyric panel open,
-// its whole block drops one row below the info rows, after the row cap.
+// its whole block drops one row below the info rows, after the row cap. When
+// the capped rows leave no room for the drop, the block keeps its place.
 //
 // updateRightPanel 为宽屏布局在封面右侧的面板中渲染歌曲信息与进度条。
 // 面板宽度为封顶后的进度条宽度加两侧留白，两者共享面板的水平中心。
 // 宽度越过终端右缘时，面板收缩到剩余列宽，封面宽度不变。
 // 歌词面板打开时，歌词块整体下移一行，下移发生在行号封顶之后。
+// 封顶后放不下时保持原位。
 func (p *PlayerPage) updateRightPanel(w int) {
 	if p.imageHeight < rightPanelMinHeight {
 		return
@@ -1117,10 +1119,14 @@ func (p *PlayerPage) updateRightPanel(w int) {
 	}
 
 	if p.lyricsVisible() {
-		progressRow++
+		lyricTop := p.imageTop + 1
+		if progressRow < p.imageTop+p.imageHeight-1 {
+			progressRow++
+			lyricTop++
+		}
 		nameRow := progressRow - 2
 		p.drawSongLine(nameRow, centerCol, panelWidth-2, songLineText(p.flacPath))
-		p.drawLyricsWindow(p.imageTop+2, nameRow-1-(p.imageTop+2), centerCol, panelWidth-2, p.getColorCode())
+		p.drawLyricsWindow(lyricTop, nameRow-1-lyricTop, centerCol, panelWidth-2, p.getColorCode())
 	} else {
 		p.drawSongInfo(titleRow, centerCol, panelWidth-2)
 	}

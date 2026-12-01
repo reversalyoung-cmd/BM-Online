@@ -148,15 +148,17 @@ func userCacheDir() string {
 }
 
 // truncateToWidth shortens text with a leading ellipsis so that its display
-// width fits within the given width.
+// width fits within the given width. Text that fits returns unchanged, even
+// when the width is 3 cells or less.
 //
 // truncateToWidth 以省略号开头对文本进行截断，使其显示宽度不超过给定宽度。
+// 文本放得下时原样返回，宽度不大于 3 格也不例外。
 func truncateToWidth(text string, w int) string {
-	if w <= 3 {
-		return ""
-	}
 	if cellWidth(text) <= w {
 		return text
+	}
+	if w <= 3 {
+		return ""
 	}
 	runes := []rune(text)
 	for len(runes) > 0 && cellWidth("..."+string(runes)) > w {
@@ -166,15 +168,17 @@ func truncateToWidth(text string, w int) string {
 }
 
 // truncateToWidthFromStart shortens text with a trailing ellipsis so that its
-// display width fits within the given width.
+// display width fits within the given width. Text that fits returns
+// unchanged, even when the width is 3 cells or less.
 //
 // truncateToWidthFromStart 以结尾省略号对文本进行截断，使其显示宽度不超过给定宽度。
+// 文本放得下时原样返回，宽度不大于 3 格也不例外。
 func truncateToWidthFromStart(text string, w int) string {
-	if w <= 3 {
-		return ""
-	}
 	if cellWidth(text) <= w {
 		return text
+	}
+	if w <= 3 {
+		return ""
 	}
 	runes := []rune(text)
 	for len(runes) > 0 && cellWidth(string(runes)+"...") > w {
