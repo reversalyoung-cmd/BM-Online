@@ -87,10 +87,17 @@ func (o *Media) footerText(set map[string]bool) string {
 			pos := min(o.createPos, len(runes))
 			return uiText("Create: ", "新建: ") + string(runes[:pos]) + "█" + string(runes[pos:])
 		}
-		if o.status != "" {
-			return o.status + " | " + o.editFooterText()
+		text := o.editFooterText()
+		if o.sortDisplayTimer > 0 {
+			text += " | " + uiText("Sort: ", "排序: ") + sortModeName(o.sortMode)
 		}
-		return o.editFooterText()
+		if o.nameDisplayTimer > 0 {
+			text += " | " + uiText("Name: ", "名称: ") + nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards() || o.showCards()))
+		}
+		if o.status != "" {
+			return o.status + " | " + text
+		}
+		return text
 	}
 	if o.status != "" {
 		return o.status

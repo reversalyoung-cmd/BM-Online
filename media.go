@@ -1196,28 +1196,34 @@ func (o *Media) coverCards() bool {
 }
 
 // showCards reports whether the media page draws cover cards: the cover card
-// name display mode outside terminal multiplexers with the tree picker
-// closed. The name display key switches between these cards and the plain
-// text rows. The search scope column and the tree root column keep text rows
-// whatever the mode shows.
+// name display mode outside terminal multiplexers. The name display key
+// switches between these cards and the plain text rows. The search scope
+// column and the tree root column keep text rows whatever the mode shows.
 //
 // showCards 报告媒体库页面是否绘制封面卡片：封面卡片显示模式、终端复用器
-// 之外、树选择器关闭时。名称显示键在卡片与文本行之间切换。搜索范围列与
-// 树根列不论模式如何都保持文本行。
+// 之外时。名称显示键在卡片与文本行之间切换。搜索范围列与树根列不论模式
+// 如何都保持文本行。
 func (o *Media) showCards() bool {
-	return o.app != nil && o.view != onlineViewQR && !o.app.forcedTextMode && !o.pickMode &&
+	return o.app != nil && o.view != onlineViewQR && !o.app.forcedTextMode &&
 		nameDisplayEffective(o.nameDisplayMode, true) == nameDisplayCoverCard
 }
 
 // currentColumnIsText reports whether the current column draws text rows:
 // the search scope column and the tree root column keep their rows one per
-// line whatever the card mode shows.
+// line whatever the card mode shows. The picker root counts as the tree root
+// while the picker is open.
 //
 // currentColumnIsText 报告当前列是否画文本行：搜索范围列与树根列不论
-// 卡片模式如何都保持一行一条。
+// 卡片模式如何都保持一行一条。选择器打开时选择器根层算树根。
 func (o *Media) currentColumnIsText() bool {
 	level := o.currentLevel()
-	return level.isSearch || (len(o.levels) == 1 && level.pinAccount)
+	if level.isSearch {
+		return true
+	}
+	if o.pickMode {
+		return len(o.levels) == o.pickBaseLevels+1
+	}
+	return len(o.levels) == 1
 }
 
 // applyOfflineSwitch resets the page state after the session mode changed. The
@@ -2627,7 +2633,7 @@ func (o *Media) cycleSortMode() {
 // cycleNameDisplayMode 切换到下一个歌曲名显示模式，为记忆模式保存该选择，
 // 并在页脚显示新模式。同步选项开启时播放列表跟随同一模式。
 func (o *Media) cycleNameDisplayMode() {
-	cardOK := !o.app.forcedTextMode && !o.pickMode
+	cardOK := !o.app.forcedTextMode
 	o.app.applyNameDisplayMode(true, nextNameDisplayMode(o.nameDisplayMode, cardOK))
 	o.nameDisplayTimer = nameDisplayTicks
 	o.sortDisplayTimer = 0

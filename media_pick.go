@@ -127,6 +127,10 @@ func (o *Media) handlePickKey(key rune) {
 		o.enterLayer()
 	case IsKey(key, GlobalConfig.Keymap.Media.NavExitDir):
 		o.pickBack()
+	case IsKey(key, GlobalConfig.Keymap.Media.Sort):
+		o.cycleSortMode()
+	case IsKey(key, GlobalConfig.Keymap.Media.NameDisplay):
+		o.cycleNameDisplayMode()
 	case IsKey(key, GlobalConfig.Keymap.Media.PlaySong):
 		o.pickCommit()
 	}

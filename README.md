@@ -75,6 +75,7 @@ The PlayList draws the same cover cards as the offline media library. Online son
 - `Shift+D` or `Z` deletes an album row or a favorited playlist row in the search results. The delete runs as an unsubscribe against NetEase and every delete asks for confirmation first
 - `e` creates a new row in the edit mode: on a local directory row the folder lands in that directory, on a local level in that level, and on the playlist list a playlist
 - `esc` closes the tree and puts the cursor back on the search result. The left key on the picker root closes it too
+- The picker stays in sync with the edit mode: it draws the same cover cards and the `,` sort key and the `.` display key work there too
 - `ctrl+c` force closes the search page and `tab` closes it before it switches away, leaving no search state behind
 - The first program start after a boot caches every daily recommend cover
 - Cover downloads run by priority: the playing song first, upcoming songs next and the daily batch last
@@ -297,6 +298,8 @@ Open it from the Media page. The screen matches yazi: the left column is the par
 | `X` | Cut the marked rows |
 | `P` | Paste into the current playlist |
 | `Shift+D` / `Z` | Delete the marked rows |
+| `,` | Toggle the sort mode |
+| `.` | Toggle the song name display |
 
 Warning: deleting local files and local directories removes them from the disk. They cannot be recovered.
 

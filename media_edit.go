@@ -213,6 +213,10 @@ func (o *Media) handleEditKey(key rune) {
 		o.enterLayer()
 	case IsKey(key, GlobalConfig.Keymap.Media.NavExitDir):
 		o.editBack()
+	case IsKey(key, GlobalConfig.Keymap.Media.Sort):
+		o.cycleSortMode()
+	case IsKey(key, GlobalConfig.Keymap.Media.NameDisplay):
+		o.cycleNameDisplayMode()
 	case IsKey(key, GlobalConfig.Keymap.Media.Search):
 		o.startEditModeSearch()
 	}
