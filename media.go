@@ -390,6 +390,12 @@ type Media struct {
 	status        string
 	loading       bool
 
+	// selectAll is the full-level selection waiting for the playlists it
+	// needs; nil when nothing waits.
+	//
+	// selectAll 是等待所需歌单的全选；没有在等时为空。
+	selectAll *selectAllState
+
 	// userRefreshing marks an account playlist list refresh in flight and
 	// userRefreshPending remembers one asked for while it flies. Refreshes run
 	// one at a time and a remembered one runs after the current lands, so a
@@ -437,6 +443,12 @@ type Media struct {
 	libDirs     map[string]bool
 	libEngine   *search.Engine
 	libBuilding bool
+
+	// libSearchGen counts the offline search ranking passes, so a result of a
+	// query the user already changed is dropped.
+	//
+	// libSearchGen 计数离线搜索的评分回合，用户已改掉的查询结果因此被丢弃。
+	libSearchGen int
 
 	// searchSaved parks the browsing levels while the offline search results
 	// act as the only column, so clearing the search restores the tree the way
@@ -615,14 +627,40 @@ func (o *Media) buildRootLevel() mediaLevel {
 	var level mediaLevel
 	if o.app != nil && o.app.offlineMode {
 		level = mediaLevel{title: uiText("Local Music", "本地音乐"), dirPath: o.app.LibraryPath}
-		level.setLevelEntries(localEntries(o.app.LibraryPath, o.sortMode != 0))
-		o.rebuildLevelEntries(&level, false)
+		level.setLevelEntries([]mediaEntry{{name: uiText("Loading...", "加载中..."), kind: mediaEntryLoading}})
+		o.scanRootLevelAsync(level.dirPath)
 	} else {
 		level = mediaLevel{pinAccount: true}
 		level.setLevelEntries(o.rootEntries())
 	}
 	o.withTempLocate(&level)
 	return level
+}
+
+// scanRootLevelAsync reads the music directory of the root level away from the
+// main thread and folds it back in place, so the first paint of the media page
+// never waits for the disk. The result is dropped when the root moved on.
+//
+// scanRootLevelAsync 在主线程之外读取根层的音乐目录，读完原位折回，
+// 媒体库页首帧不等磁盘。根层已变化时结果丢弃。
+func (o *Media) scanRootLevelAsync(dirPath string) {
+	if o.app == nil || dirPath == "" {
+		return
+	}
+	slots := []localLevelScan{{index: 0, dirPath: dirPath, needMtime: o.sortMode != 0}}
+	o.app.goSafe("scan library root", func() {
+		scanLocalLevels(slots)
+		o.app.enqueueAction(func() {
+			if len(o.levels) == 0 || o.levels[0].dirPath != dirPath {
+				return
+			}
+			if !o.applyLocalLevelScans(slots) {
+				return
+			}
+			o.withTempLocate(&o.levels[0])
+			o.app.requestRedraw()
+		})
+	})
 }
 
 // currentLevel returns the level the cursor is on. When no level exists yet,
@@ -738,12 +776,7 @@ func (o *Media) rebuildRoot() {
 	if o.app != nil && o.app.offlineMode {
 		o.libCache = nil
 		if len(o.levels) > 0 && o.levels[0].dirPath != "" {
-			root := &o.levels[0]
-			root.setLevelEntries(localEntries(root.dirPath, o.sortMode != 0))
-			o.withTempLocate(root)
-			if root.cursor >= len(root.entries) {
-				root.cursor = max(len(root.entries)-1, 0)
-			}
+			o.scanRootLevelAsync(o.levels[0].dirPath)
 			return
 		}
 		o.levels = []mediaLevel{o.buildRootLevel()}
@@ -1317,12 +1350,21 @@ func (o *Media) handleLibrarySearchKey(key rune) {
 	o.refreshLibrarySearch()
 }
 
+// librarySearchAsyncLimit is the library size above which one search ranking
+// pass runs in the background. Smaller libraries rank on the main thread, so a
+// common library answers without a repaint delay.
+//
+// librarySearchAsyncLimit 是搜索评分改为在后台运行的媒体库条目数阈值。
+// 更小的媒体库在主线程评分，常见规模的库没有重绘延迟。
+const librarySearchAsyncLimit = 4000
+
 // refreshLibrarySearch rebuilds the whole-library result column for the typed
 // query. The first query builds the library index in the background and reports
-// progress; later queries only re-score the cached paths.
+// progress; later queries re-score the cached paths, on a worker when the
+// library is large.
 //
 // refreshLibrarySearch 按输入的查询重建全库结果列。首次查询在后台建立媒体库
-// 索引并报告进度，之后的查询只对缓存路径重新评分。
+// 索引并报告进度，之后的查询对缓存路径重新评分，媒体库很大时在工作线程上评分。
 func (o *Media) refreshLibrarySearch() {
 	query := o.searchQuery
 	if strings.TrimSpace(query) == "" {
@@ -1334,9 +1376,39 @@ func (o *Media) refreshLibrarySearch() {
 		o.setStatus(uiText("Indexing the library…", "正在建立媒体库索引…"))
 		return
 	}
+	if len(o.libCache) > librarySearchAsyncLimit {
+		o.refreshLibrarySearchAsync(query)
+		return
+	}
 	level := o.librarySearchLevel(query)
 	level.title = uiText("Search: ", "搜索: ") + query
 	o.showLibrarySearch(level)
+}
+
+// refreshLibrarySearchAsync ranks the cached library paths on a worker and
+// shows the column on the main thread. A result of a query the user already
+// changed is dropped.
+//
+// refreshLibrarySearchAsync 在工作线程上对缓存的全库路径评分，回到主线程上屏。
+// 用户已改掉的查询结果丢弃。
+func (o *Media) refreshLibrarySearchAsync(query string) {
+	o.libSearchGen++
+	gen := o.libSearchGen
+	cache := o.libCache
+	dirs := o.libDirs
+	engine := o.libEngine
+	maxDirs := GlobalConfig.App.MaxSearchDirs
+	o.app.goSafe("library search", func() {
+		level := buildLibrarySearchLevel(engine, cache, dirs, query, maxDirs)
+		level.title = uiText("Search: ", "搜索: ") + query
+		o.app.enqueueAction(func() {
+			if o.libSearchGen != gen || o.searchQuery != query {
+				return
+			}
+			o.showLibrarySearch(level)
+			o.app.requestRedraw()
+		})
+	})
 }
 
 // buildLibraryCache walks the music library in the background and installs the
@@ -1421,20 +1493,32 @@ func buildLibrarySearchCache(root string) ([]string, map[string]bool, *search.En
 // 数量受 max_search_dirs 限制，文件在后，两组都按分数排序。
 // 两组之间有一条分隔行。
 func (o *Media) librarySearchLevel(query string) mediaLevel {
+	return buildLibrarySearchLevel(o.libEngine, o.libCache, o.libDirs, query, GlobalConfig.App.MaxSearchDirs)
+}
+
+// buildLibrarySearchLevel ranks the cached library paths against one query and
+// builds the result column: directories first, capped at maxDirs, then files,
+// both ordered by score. A separator row sits between the two groups. It only
+// touches the values it is handed, so a worker may call it.
+//
+// buildLibrarySearchLevel 用一个查询对缓存的媒体库路径评分并构建结果列：目录在前，
+// 数量受 maxDirs 限制，文件在后，两组都按分数排序。两组之间有一条分隔行。
+// 它只触碰传入的值，工作线程可以调用。
+func buildLibrarySearchLevel(engine *search.Engine, cache []string, dirs map[string]bool, query string, maxDirs int) mediaLevel {
 	type scoredItem struct {
 		path  string
 		dir   bool
 		score float64
 		name  string
 	}
-	prepared := o.libEngine.Prepare(query)
+	prepared := engine.Prepare(query)
 	items := make([]scoredItem, 0, 64)
-	for _, path := range o.libCache {
-		score := o.libEngine.ScorePrepared(prepared, path)
+	for _, path := range cache {
+		score := engine.ScorePrepared(prepared, path)
 		if score <= 0 {
 			continue
 		}
-		items = append(items, scoredItem{path: path, dir: o.libDirs[path], score: score, name: filepath.Base(path)})
+		items = append(items, scoredItem{path: path, dir: dirs[path], score: score, name: filepath.Base(path)})
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].dir != items[j].dir {
@@ -1445,7 +1529,6 @@ func (o *Media) librarySearchLevel(query string) mediaLevel {
 		}
 		return strings.ToLower(items[i].name) < strings.ToLower(items[j].name)
 	})
-	maxDirs := GlobalConfig.App.MaxSearchDirs
 	if maxDirs <= 0 {
 		maxDirs = 15
 	}
@@ -3175,8 +3258,6 @@ func (o *Media) pushLocalLevel(entry mediaEntry) {
 	})
 }
 
-
-
 // refreshLocalLevelsAsync snapshots the visible local directory levels on the
 // calling thread, re-reads them away from the main thread and folds the result
 // back on the main thread, then runs after on the main thread. The main thread
@@ -3358,45 +3439,132 @@ func (o *Media) toggleCursor() {
 	}
 }
 
-// toggleLevel adds or removes every song of the current level. The rows flip
-// at the press unless the level holds directories to walk. The walk then runs
-// in the background and lands the flip on the main thread.
+// selectAllState is one full-level selection waiting for the playlists it
+// needs: the level stack it started on and how many fetches are still in
+// flight. A result landing after the stack changed is dropped with it.
 //
-// toggleLevel 加入或移出当前层的全部歌曲。各行在按键时切换；层内有要遍历的
-// 目录时除外。此时遍历在后台跑，切换结果落回主线程。
+// selectAllState 是一次等待所需歌单的全选：起点时的层栈，以及仍在途的取回数。
+// 层栈已变后落地的结果随它一起丢弃。
+type selectAllState struct {
+	stamp levelStamp
+	left  int
+}
+
+// toggleLevel adds or removes every song of the current level. Playlist rows
+// contribute the songs the index holds, local directories contribute their
+// tree, and song rows contribute themselves. A playlist the index never loaded
+// is fetched first, and the flip runs once every fetch landed, so one press
+// covers the whole level. One press flips the level together, so a level
+// mixing playlists and directories never ends with half of them added.
+//
+// toggleLevel 加入或移出当前层的全部歌曲。歌单行贡献索引存下的歌曲，
+// 本地目录贡献整棵树，歌曲行贡献自身。索引从未加载过的歌单先取一次，
+// 全部取回后再翻转，一次按键覆盖整层。一次按键把整层一起翻转，
+// 歌单与目录混排的层不会只加入一半。
 func (o *Media) toggleLevel() {
+	if o.selectAll != nil {
+		return
+	}
 	level := o.currentLevel()
-	tracks := make([]idxTrack, 0, len(level.entries))
-	targets := make([]toggleTarget, 0, len(level.entries))
-	walk := false
+	paths, targets, walk, pending := o.collectLevelSongs(*level)
+	if len(pending) > 0 {
+		o.loadForSelectAll(pending)
+		return
+	}
+	o.flipLevel(paths, targets, walk, levelSongSource(*level))
+}
+
+// collectLevelSongs gathers the songs one level contributes and reports the
+// playlists the index never loaded, so the caller can fetch them first.
+//
+// collectLevelSongs 收集一层贡献的歌曲，并报告索引从未加载过的歌单，
+// 调用方据此先取回它们。
+func (o *Media) collectLevelSongs(level mediaLevel) (paths []string, targets []toggleTarget, walk bool, pending []int64) {
 	for _, entry := range level.entries {
 		switch entry.kind {
 		case mediaEntrySong:
-			tracks = append(tracks, entry.track)
+			paths = append(paths, entry.track.path)
 		case mediaEntryLocalFile:
-			targets = append(targets, toggleTarget{path: entry.path})
-		case mediaEntryLocalDir:
-			if o.offlineLibrary() {
-				targets = append(targets, toggleTarget{path: entry.path, dir: true})
-				walk = true
+			paths = append(paths, entry.path)
+		case mediaEntryPlaylist:
+			playlist := o.index.Playlist(entry.trackID)
+			if playlist == nil || !playlist.loaded {
+				pending = append(pending, entry.trackID)
+				continue
 			}
+			for _, track := range playlist.tracks {
+				paths = append(paths, track.path)
+			}
+		case mediaEntryLocalRoot, mediaEntryLocalDir:
+			targets = append(targets, toggleTarget{path: entry.path, dir: true})
+			walk = true
 		}
 	}
-	source := levelSongSource(*level)
-	if len(tracks) > 0 {
-		o.toggleTracks(tracks, source)
-	}
+	return paths, targets, walk, pending
+}
+
+// flipLevel applies one selection change over the gathered rows. A level with
+// directories walks them in the background and flips once the walk lands.
+//
+// flipLevel 对收集到的行应用一次选择变更。层内有目录时在后台遍历，
+// 遍历落地后翻转一次。
+func (o *Media) flipLevel(paths []string, targets []toggleTarget, walk bool, source songSource) {
 	if walk {
+		for _, path := range paths {
+			targets = append(targets, toggleTarget{path: path})
+		}
 		o.toggleCollectedSongs(targets, source)
 		return
-	}
-	paths := make([]string, 0, len(targets))
-	for _, target := range targets {
-		paths = append(paths, target.path)
 	}
 	if len(paths) > 0 {
 		o.togglePaths(paths, source)
 	}
+}
+
+// loadForSelectAll fetches the playlists a full-level selection still needs
+// and reports progress in the footer. Presses that arrive while the fetches
+// run are ignored, so one press never starts a second round.
+//
+// loadForSelectAll 为一次全选取回还缺的歌单，并在页脚报告进度。
+// 取回期间到达的按键被忽略，一次按键不会起第二轮。
+func (o *Media) loadForSelectAll(pending []int64) {
+	o.selectAll = &selectAllState{stamp: o.levelStamp(), left: len(pending)}
+	o.setStatus(fmt.Sprintf(uiText("Loading %d folders…", "正在加载 %d 个歌单…"), len(pending)))
+	for _, id := range pending {
+		o.index.FetchTracks(o.client, id, func(pl idxPlaylist, err error) {
+			o.app.enqueueAction(func() {
+				o.selectAllArrived(err)
+			})
+		})
+	}
+}
+
+// selectAllArrived records one finished fetch and runs the flip once the last
+// one landed. A stack that changed meanwhile drops the selection without
+// touching the playlist.
+//
+// selectAllArrived 记录一次取回，最后一次落地后执行翻转。
+// 层栈已变时丢弃这次全选，不碰播放列表。
+func (o *Media) selectAllArrived(err error) {
+	state := o.selectAll
+	if state == nil {
+		return
+	}
+	state.left--
+	if state.left > 0 {
+		return
+	}
+	o.selectAll = nil
+	if !o.levelStampMatch(state.stamp) {
+		o.setStatus("")
+		return
+	}
+	level := o.currentLevel()
+	paths, targets, walk, skipped := o.collectLevelSongs(*level)
+	if len(skipped) > 0 {
+		l.Warnf("select all skipped %d playlists that failed to load\n\n全选跳过 %d 个加载失败的歌单", len(skipped), len(skipped))
+	}
+	o.flipLevel(paths, targets, walk, levelSongSource(*level))
 }
 
 // toggleTarget is one row of the songs a background toggle collects: one audio

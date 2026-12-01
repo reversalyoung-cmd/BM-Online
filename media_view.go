@@ -195,7 +195,7 @@ func (o *Media) View() {
 		titleStyle = accent + "\x1b[1m"
 		footerColor = accent
 	}
-	fmt.Fprintf(&buf, "\x1b[1;1H\x1b[K\x1b[1;%dH%s%s\x1b[0m", titleX, titleStyle, title)
+	fmt.Fprintf(&buf, "\x1b[1;1H\x1b[K")
 
 	listTop := mediaListTop
 	listHeight := h - mediaListTop
@@ -295,6 +295,7 @@ func (o *Media) View() {
 			fmt.Fprintf(&buf, "\x1b[%d;%dH█", h, cursorX)
 		}
 	}
+	fmt.Fprintf(&buf, "\x1b[1;%dH%s%s\x1b[0m", titleX, titleStyle, title)
 	fmt.Print(buf.String())
 }
 

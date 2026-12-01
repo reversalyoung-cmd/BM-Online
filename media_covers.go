@@ -851,11 +851,14 @@ func (a *App) trimCovers() {
 }
 
 // startupCacheMaintenance trims the cover cache and drops the index files of
-// playlists that no longer belong to the account. It runs once at startup.
+// playlists that no longer belong to the account. It also decodes the default
+// cover once, so the first draw never pays for that decode. It runs once at
+// startup.
 //
-// startupCacheMaintenance 清理封面缓存，并删除不再属于账号的歌单索引文件。
-// 启动时运行一次。
+// startupCacheMaintenance 清理封面缓存，删除不再属于账号的歌单索引文件，
+// 并解码一次默认封面，首帧绘制不再付出这次解码。启动时运行一次。
 func (a *App) startupCacheMaintenance() {
 	a.onlineIndex.CleanupOrphans()
 	a.trimCovers()
+	decodedDefaultCover()
 }

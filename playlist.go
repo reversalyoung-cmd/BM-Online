@@ -36,6 +36,12 @@ type PlayList struct {
 	searchEngine  *search.Engine
 	indexSnapshot []string // Playlist content the search index was built from. / 搜索索引构建时所用的播放列表快照。
 
+	// searchGen counts the search ranking passes, so a result of a query the
+	// user already changed is dropped.
+	//
+	// searchGen 计数搜索评分回合，用户已改掉的查询结果因此被丢弃。
+	searchGen int
+
 	// nameDisplayMode is the active song name display mode of the playlist:
 	// 0 = default, 1 = hide extension, 2 = align, 3 = title first, 4 = title
 	// first with align.
@@ -120,10 +126,30 @@ func (p *PlayList) Init() {
 	p.filterPlaylist()
 }
 
+// playlistSearchAsyncLimit is the playlist length above which one search pass
+// runs in the background. Smaller playlists rank on the main thread, so a
+// normal playlist answers each keystroke at once.
+//
+// playlistSearchAsyncLimit 是搜索评分改为在后台运行的播放列表长度阈值。
+// 更短的播放列表在主线程评分，常见规模每敲一个键立即有结果。
+const playlistSearchAsyncLimit = 500
+
 // filterPlaylist updates the viewPlaylist based on the searchQuery.
 //
 // filterPlaylist 根据 searchQuery 更新 viewPlaylist。
 func (p *PlayList) filterPlaylist() {
+	if p.searchQuery == "" || len(p.app.Playlist) <= playlistSearchAsyncLimit {
+		p.searchGen++
+		p.filterPlaylistSync()
+		return
+	}
+	p.filterPlaylistAsync()
+}
+
+// filterPlaylistSync ranks the playlist on the calling thread.
+//
+// filterPlaylistSync 在调用线程上对播放列表评分。
+func (p *PlayList) filterPlaylistSync() {
 	p.viewPlaylist = make([]string, 0)
 	p.originalIndices = make([]int, 0)
 
@@ -169,6 +195,64 @@ func (p *PlayList) filterPlaylist() {
 	}
 
 	p.clampCursor()
+}
+
+// filterPlaylistAsync builds the index and ranks the playlist on a worker and
+// installs the result on the main thread. The previous view stays on screen
+// until the result lands, and a result of a query the user already changed is
+// dropped.
+//
+// filterPlaylistAsync 在工作线程上建立索引并对播放列表评分，回到主线程安装结果。
+// 结果到达前旧视图继续显示，用户已改掉的查询结果丢弃。
+func (p *PlayList) filterPlaylistAsync() {
+	p.searchGen++
+	gen := p.searchGen
+	query := p.searchQuery
+	snapshot := slices.Clone(p.app.Playlist)
+	p.app.goSafe("playlist search", func() {
+		engine := search.New()
+		engine.BuildFromPaths(snapshot)
+		prepared := engine.Prepare(query)
+		type scoredSong struct {
+			path  string
+			score float64
+			index int
+		}
+		scoredSongs := make([]scoredSong, 0, 64)
+		for i, songPath := range snapshot {
+			score := engine.ScorePrepared(prepared, filepath.Base(songPath))
+			if score > 0 {
+				scoredSongs = append(scoredSongs, scoredSong{
+					path:  songPath,
+					score: score,
+					index: i,
+				})
+			}
+		}
+		sort.Slice(scoredSongs, func(i, j int) bool {
+			if math.Abs(scoredSongs[i].score-scoredSongs[j].score) > 0.0001 {
+				return scoredSongs[i].score > scoredSongs[j].score
+			}
+			return scoredSongs[i].index < scoredSongs[j].index
+		})
+		paths := make([]string, len(scoredSongs))
+		indices := make([]int, len(scoredSongs))
+		for i, scored := range scoredSongs {
+			paths[i] = scored.path
+			indices[i] = scored.index
+		}
+		p.app.enqueueAction(func() {
+			if p.searchGen != gen || p.searchQuery != query {
+				return
+			}
+			p.searchEngine = engine
+			p.indexSnapshot = snapshot
+			p.viewPlaylist = paths
+			p.originalIndices = indices
+			p.clampCursor()
+			p.app.requestRedraw()
+		})
+	})
 }
 
 // clampCursor keeps the cursor within the bounds of the current playlist view.
@@ -350,7 +434,7 @@ func (p *PlayList) removeCurrentSong() {
 	originalIndex := p.originalIndices[p.cursor]
 	songPath := p.app.Playlist[originalIndex]
 
-	p.app.setPlaylist(append(p.app.Playlist[:originalIndex], p.app.Playlist[originalIndex+1:]...))
+	p.app.setPlaylist(slices.Delete(slices.Clone(p.app.Playlist), originalIndex, originalIndex+1))
 	SavePlaylist(p.app.Playlist, p.app.LibraryPath)
 
 	p.app.removeFromPlayHistory(songPath)

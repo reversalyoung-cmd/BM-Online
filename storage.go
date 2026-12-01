@@ -202,10 +202,13 @@ func loadStorageData() (*StorageData, error) {
 // 慢盘不阻塞界面。任务按入队顺序执行。
 var storageWriteQueue = make(chan func(), 64)
 
-// storageWriteMu guards the queue against a send after the writer stopped.
+// storageWriteMu guards the queue against a send after the writer stopped. A
+// reader holds it while the job is queued, so several senders queue their jobs
+// at the same time and no sender waits on the writer to take the lock.
 //
-// storageWriteMu 保护队列，防止写入协程停止后继续发送。
-var storageWriteMu sync.Mutex
+// storageWriteMu 保护队列，防止写入协程停止后继续发送。发送方在入队期间持读锁，
+// 多个发送方因此可以同时入队，没有发送方要等写入协程腾出这把锁。
+var storageWriteMu sync.RWMutex
 
 // storageWriterStopped records that the writer is gone.
 //
@@ -228,8 +231,8 @@ func init() {
 func stopStorageWriter() {
 	storageWriteMu.Lock()
 	storageWriterStopped = true
-	storageWriteMu.Unlock()
 	close(storageWriteQueue)
+	storageWriteMu.Unlock()
 }
 
 // queueStorageWrite schedules a storage read-modify-write on the writer
@@ -239,8 +242,8 @@ func stopStorageWriter() {
 // queueStorageWrite 把一次存储读改写投给写入协程。失败写入日志。
 // 写入协程已停后任务直接丢弃，迟到的保存不会因已关闭的通道而 panic。
 func queueStorageWrite(job func() error) {
-	storageWriteMu.Lock()
-	defer storageWriteMu.Unlock()
+	storageWriteMu.RLock()
+	defer storageWriteMu.RUnlock()
 	if storageWriterStopped {
 		return
 	}
@@ -261,13 +264,13 @@ func queueStorageWrite(job func() error) {
 // 丢弃，早退不丢任何变更。
 func flushStorageWrites() {
 	done := make(chan struct{})
-	storageWriteMu.Lock()
+	storageWriteMu.RLock()
 	if storageWriterStopped {
-		storageWriteMu.Unlock()
+		storageWriteMu.RUnlock()
 		return
 	}
 	storageWriteQueue <- func() { close(done) }
-	storageWriteMu.Unlock()
+	storageWriteMu.RUnlock()
 	<-done
 }
 

@@ -367,9 +367,9 @@ func (a *App) switchToPage(index int) {
 		}
 		newPage := a.pages[a.currentPageIndex]
 		a.beginFrame()
-		fmt.Print("\x1b[2J\x1b[3J\x1b[H") // Clear screen completely
-		newPage.Init()
-		newPage.View()
+		fmt.Print("\x1b[2J\x1b[3J\x1b[H")
+		a.guardPage("page init", newPage.Init)
+		a.viewPage(newPage)
 		a.endFrame()
 		a.resetPollTimer()
 	}
@@ -579,7 +579,7 @@ func (a *App) refreshCurrentView() {
 	if a.overlayOpen() {
 		return
 	}
-	a.pages[a.currentPageIndex].View()
+	a.viewPage(a.pages[a.currentPageIndex])
 }
 
 // libraryPollDelay returns the delay until the next library auto-refresh
@@ -726,6 +726,62 @@ func (a *App) applyMissingPlaylistEntries(missing map[string]bool) bool {
 	}
 	a.PlaySongWithSwitchAndRender(a.Playlist[nextIndex], false, false)
 	return true
+}
+
+// guardPage runs one interface call of a page and keeps a panic from ending
+// the program: the failure goes to the log, the unfinished atomic frame is
+// released and the caller keeps its loop.
+//
+// guardPage 执行页面的一次界面调用，panic 不会带走整个程序：失败写进日志，
+// 未结束的原子帧被释放，调用方的循环继续运行。
+func (a *App) guardPage(what string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic(what, r)
+			a.abortFrame()
+			a.sendErrorNotification(uiText("Internal error: ", "内部错误：") + what)
+		}
+	}()
+	fn()
+}
+
+// viewPage renders one page under the page guard.
+//
+// viewPage 在页面守卫下渲染一个页面。
+func (a *App) viewPage(page Page) {
+	a.guardPage("page view", page.View)
+}
+
+// tickPage runs one page tick under the page guard.
+//
+// tickPage 在页面守卫下执行一次页面 tick。
+func (a *App) tickPage(page Page) {
+	a.guardPage("page tick", page.Tick)
+}
+
+// pageKey hands one key to a page under the page guard, so a broken handler
+// never ends the program.
+//
+// pageKey 在页面守卫下把一个按键交给页面，坏掉的处理器不会结束程序。
+func (a *App) pageKey(page Page, key rune) (Page, bool, error) {
+	var next Page
+	var redraw bool
+	var err error
+	a.guardPage("page key", func() {
+		next, redraw, err = page.HandleKey(key)
+	})
+	return next, redraw, err
+}
+
+// pageSignal hands one signal to a page under the page guard.
+//
+// pageSignal 在页面守卫下把一个信号交给页面。
+func (a *App) pageSignal(page Page, sig os.Signal) error {
+	var err error
+	a.guardPage("page signal", func() {
+		err = page.HandleSignal(sig)
+	})
+	return err
 }
 
 // Quit requests a graceful exit of the Run loop. Safe to call from any
@@ -1053,7 +1109,7 @@ func (a *App) addToPlayHistory(songPath string) {
 
 	for i, song := range a.playHistory {
 		if song == songPath {
-			a.playHistory = append(a.playHistory[:i], a.playHistory[i+1:]...)
+			a.playHistory = slices.Delete(slices.Clone(a.playHistory), i, i+1)
 			if i < a.historyIndex {
 				a.historyIndex--
 			} else if i == a.historyIndex {
@@ -1126,7 +1182,7 @@ func (a *App) recordCurrentSongToHistory() {
 	// Remove existing entry if present
 	for i, song := range a.playHistory {
 		if song == a.currentSongPath {
-			a.playHistory = append(a.playHistory[:i], a.playHistory[i+1:]...)
+			a.playHistory = slices.Delete(slices.Clone(a.playHistory), i, i+1)
 			if i < a.historyIndex {
 				a.historyIndex--
 			} else if i == a.historyIndex {
@@ -1182,7 +1238,7 @@ func (a *App) setCurrentSong(songPath string) {
 // App.currentSongPath，后者要到下一个 UI tick 才同步。
 func (a *App) playingSongPath() string {
 	if a.player != nil && a.player.queue != nil {
-		if hp := a.player.queue.path(); hp != "" {
+		if hp, ok := a.player.queue.pathTry(); ok && hp != "" {
 			return hp
 		}
 	}
@@ -1397,8 +1453,8 @@ func (a *App) Run() error {
 	a.resetPollTimer()
 
 	fmt.Print("\x1b[2J\x1b[3J\x1b[H")
-	a.pages[a.currentPageIndex].Init()
-	a.pages[a.currentPageIndex].View()
+	a.guardPage("page init", a.pages[a.currentPageIndex].Init)
+	a.viewPage(a.pages[a.currentPageIndex])
 
 	for {
 		currentPage := a.pages[a.currentPageIndex]
@@ -1424,10 +1480,10 @@ func (a *App) Run() error {
 			}
 			if IsKey(key, GlobalConfig.Keymap.Global.Quit) {
 				if tryPageBack(currentPage) {
-					currentPage.View()
+					a.viewPage(currentPage)
 				} else if wantsQuitConfirm(currentPage) {
 					a.confirmQuitOpen = true
-					a.drawQuitPrompt()
+					a.guardPage("quit prompt", a.drawQuitPrompt)
 				} else {
 					if a.switchedToRandom {
 						a.recordCurrentSongToHistory()
@@ -1435,16 +1491,16 @@ func (a *App) Run() error {
 					return nil
 				}
 			} else if forceLeaveSearch(currentPage, key) {
-				currentPage.View()
+				a.viewPage(currentPage)
 			} else if isActivelySearching(currentPage) && !allowsSearchPageCycle(currentPage, key) {
 				// In search mode, pass all keys to the page's handler first.
 				// 在搜索模式下，优先将所有按键传递给页面的处理器。
-				_, needsRedraw, err := currentPage.HandleKey(key)
+				_, needsRedraw, err := a.pageKey(currentPage, key)
 				if err != nil {
 					return nil
 				}
 				if needsRedraw {
-					currentPage.View()
+					a.viewPage(currentPage)
 				}
 			} else if IsKey(key, GlobalConfig.Keymap.Global.ShowHelp) {
 				a.helpOpen = true
@@ -1457,17 +1513,17 @@ func (a *App) Run() error {
 						target = (a.currentPageIndex + 1) % len(a.pages)
 					}
 					if target == a.currentPageIndex {
-						currentPage.View()
+						a.viewPage(currentPage)
 					} else {
 						a.switchToPage(target)
 					}
 				} else {
-					_, needsRedraw, err := currentPage.HandleKey(key)
+					_, needsRedraw, err := a.pageKey(currentPage, key)
 					if err != nil {
 						return nil
 					}
 					if needsRedraw {
-						currentPage.View()
+						a.viewPage(currentPage)
 					}
 				}
 			} else if IsKey(key, GlobalConfig.Keymap.Global.CyclePages) {
@@ -1475,12 +1531,12 @@ func (a *App) Run() error {
 			} else if target := pageIndexForKey(key); target >= 0 {
 				a.switchToPage(target)
 			} else {
-				_, needsRedraw, err := currentPage.HandleKey(key)
+				_, needsRedraw, err := a.pageKey(currentPage, key)
 				if err != nil {
 					return nil
 				}
 				if needsRedraw {
-					currentPage.View()
+					a.viewPage(currentPage)
 				}
 			}
 
@@ -1493,7 +1549,7 @@ func (a *App) Run() error {
 			}
 			a.beginFrame()
 			if !a.helpOpen {
-				if err := currentPage.HandleSignal(sig); err != nil {
+				if err := a.pageSignal(currentPage, sig); err != nil {
 					a.endFrame()
 					return err
 				}
@@ -1519,9 +1575,9 @@ func (a *App) Run() error {
 				a.refreshCurrentView()
 			}
 			a.beginFrame()
-			a.tickPlayback()
+			a.safeRun("playback tick", a.tickPlayback)
 			if !a.helpOpen {
-				currentPage.Tick()
+				a.tickPage(currentPage)
 			}
 			a.redrawOverlay()
 			a.endFrame()

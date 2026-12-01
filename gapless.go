@@ -229,15 +229,6 @@ func (q *gaplessQueue) nextPath() string {
 	return q.next.path
 }
 
-// hasNext reports whether a handoff is armed.
-//
-// hasNext 报告是否已排入接续解码器。
-func (q *gaplessQueue) hasNext() bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.next != nil
-}
-
 // resetTo re-arms the queue around a fresh decoder after it was drained.
 //
 // resetTo 在队列耗尽后用新解码器重新武装队列。
@@ -250,15 +241,6 @@ func (q *gaplessQueue) resetTo(decoder beep.StreamSeekCloser, path string) {
 	q.erroredPath = ""
 	q.erroredErr = nil
 	q.clearExhausted()
-}
-
-// path returns the path of the decoder currently being streamed.
-//
-// path 返回当前正在流式播放的解码器对应的路径。
-func (q *gaplessQueue) path() string {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.currentPath
 }
 
 // takeErrored returns and clears the path and the failure of a decoder that
@@ -276,20 +258,47 @@ func (q *gaplessQueue) takeErrored() (string, error) {
 	return p, e
 }
 
-// takeDryPath returns and clears the path of the pending dry exhaust event.
-// The main thread logs it there instead of the audio thread, and Stream flags
-// the event only on the exhaust transition, so at most one log line appears
-// per arm cycle.
+// pathTry returns the path of the current decoder without waiting for the
+// audio thread: false means the queue is busy decoding, so the caller retries
+// on its next tick.
 //
-// takeDryPath 返回并清除待记录的耗尽静音事件路径。日志由主线程写，不在
-// 音频线程写。Stream 只在耗尽翻转时置事件，每个武装周期最多记一行日志。
-func (q *gaplessQueue) takeDryPath() string {
-	if !q.dryPending.Swap(false) {
-		return ""
+// pathTry 不等待音频线程就返回当前解码器的路径：返回 false 表示队列正在解码，
+// 调用方下一个 tick 重试。
+func (q *gaplessQueue) pathTry() (string, bool) {
+	if !q.mu.TryLock() {
+		return "", false
 	}
-	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.dryPath
+	return q.currentPath, true
+}
+
+// hasNextTry reports whether a handoff is armed without waiting for the audio
+// thread. A busy queue reports true, so the caller never arms a second one.
+//
+// hasNextTry 不等待音频线程就报告是否已排入接续解码器。队列忙时报告 true，
+// 调用方因此不会再排入第二个。
+func (q *gaplessQueue) hasNextTry() bool {
+	if !q.mu.TryLock() {
+		return true
+	}
+	defer q.mu.Unlock()
+	return q.next != nil
+}
+
+// takeDryPathTry returns the pending dry exhaust path without waiting for the
+// audio thread. The flag is put back when the queue is busy.
+//
+// takeDryPathTry 不等待音频线程就返回待记录的耗尽路径。队列忙时把标记放回去。
+func (q *gaplessQueue) takeDryPathTry() (string, bool) {
+	if !q.dryPending.Swap(false) {
+		return "", true
+	}
+	if !q.mu.TryLock() {
+		q.dryPending.Store(true)
+		return "", false
+	}
+	defer q.mu.Unlock()
+	return q.dryPath, true
 }
 
 // tickPlayback advances the gapless machinery once per UI tick regardless of
@@ -305,10 +314,10 @@ func (a *App) tickPlayback() {
 	}
 
 	if a.player.queue != nil {
-		if dp := a.player.queue.takeDryPath(); dp != "" {
+		if dp, ok := a.player.queue.takeDryPathTry(); ok && dp != "" {
 			l.Warnf("队列耗尽静音：next 为空，当前 %q", dp)
 		}
-		if hp := a.player.queue.path(); hp != a.currentSongPath {
+		if hp, ok := a.player.queue.pathTry(); ok && hp != a.currentSongPath {
 			a.finishAutoSongSwitch(hp)
 		}
 	}
@@ -471,7 +480,7 @@ func (a *App) prepareNextIfNeeded(pos, total int) {
 
 	q := a.player.queue
 	a.pendingMu.Lock()
-	if a.pendingPreparing || q.hasNext() {
+	if a.pendingPreparing || q.hasNextTry() {
 		a.pendingMu.Unlock()
 		return
 	}
@@ -551,20 +560,24 @@ func (a *App) invalidatePendingNext() {
 // handleAutoAdvance switches to the next song after the queue exhausted at
 // true EOF, which happens when the predecode lost the race or the next track
 // needs a sample-rate change. The whole song has already played; only the
-// transition gap remains, and only for the rate-change case. Idempotent.
+// transition gap remains, and only for the rate-change case. The decode runs
+// in the background, so the interface never waits for the file. Idempotent.
 //
 // handleAutoAdvance 在队列于真实 EOF 处耗尽后切换到下一首——预解码未赶上或
 // 下一首需要变更采样率时发生。整首歌已完整播放；仅换源间隙残留，且仅限
-// 采样率变化的情形。幂等。
+// 采样率变化的情形。解码在后台，界面不等文件。幂等。
 func (a *App) handleAutoAdvance() {
 	if a.player == nil || a.player.queue == nil {
 		return
 	}
 	q := a.player.queue
-	if !q.exhausted.Load() || q.path() != a.currentSongPath {
-		if q.exhausted.Load() {
-			l.Warnf("推进被跳过：队列路径 %q 与当前 %q 不一致", q.path(), a.currentSongPath)
-		}
+	if !q.exhausted.Load() {
+		return
+	}
+	if hp, ok := q.pathTry(); !ok {
+		return
+	} else if hp != a.currentSongPath {
+		l.Warnf("推进被跳过：队列路径 %q 与当前 %q 不一致", hp, a.currentSongPath)
 		return
 	}
 	if ep, epErr := q.takeErrored(); ep != "" {
@@ -576,67 +589,78 @@ func (a *App) handleAutoAdvance() {
 	if a.advancing.Swap(true) {
 		return
 	}
-	defer a.advancing.Store(false)
 
-	nextPath, ok := a.computeNextPath(a.currentSongPath)
+	nextPath, ok := a.pickAdvancePath()
 	if !ok {
+		a.advancing.Store(false)
 		a.stopPlaybackAndClear()
 		return
 	}
-	var dec beep.StreamSeekCloser
-	var format beep.Format
-	tried := map[string]bool{a.currentSongPath: true}
-	for range len(a.Playlist) + 1 {
-		tried[nextPath] = true
-		if a.IsFileCorrupted(nextPath) {
-			np, ok2 := a.computeNextPath(nextPath)
-			if !ok2 || tried[np] {
-				dec = nil
-				break
-			}
-			nextPath = np
-			continue
+	if !fileExists(nextPath) {
+		if _, known := a.onlineSongFor(nextPath); known {
+			a.advancing.Store(false)
+			a.startOnlineAdvance(nextPath)
+			return
 		}
-		if !fileExists(nextPath) {
-			if _, known := a.onlineSongFor(nextPath); known {
-				a.startOnlineAdvance(nextPath)
+	}
+	a.goSafe("advance decode", func() {
+		dec, format, err := decodeAudioFile(nextPath)
+		a.enqueueAction(func() {
+			if err != nil {
+				a.advancing.Store(false)
+				a.MarkFileAsCorrupted(nextPath)
+				a.sendErrorNotification(uiText("Playback failed: ", "播放失败：") + err.Error())
+				a.handleAutoAdvance()
 				return
 			}
-		}
-		var err error
-		var format2 beep.Format
-		dec, format2, err = decodeAudioFile(nextPath)
-		if err == nil {
-			format = format2
-			break
-		}
-		a.MarkFileAsCorrupted(nextPath)
-		a.sendErrorNotification(uiText("Playback failed: ", "播放失败：") + err.Error())
-		np, ok2 := a.computeNextPath(nextPath)
-		if !ok2 || tried[np] {
-			dec = nil
-			break
-		}
-		nextPath = np
-	}
-	if dec == nil {
-		a.stopPlaybackAndClear()
-		return
-	}
-	dec = a.wrapDeviceRate(dec, format)
+			if a.player == nil || a.player.queue != q {
+				a.advancing.Store(false)
+				dec.Close()
+				return
+			}
+			dec = a.wrapDeviceRate(dec, format)
 
-	speaker.Lock()
-	old := a.player.streamer
-	a.player.streamer = dec
-	a.player.queue.resetTo(dec, nextPath)
-	speaker.Unlock()
-	old.Close()
+			speaker.Lock()
+			old := a.player.streamer
+			a.player.streamer = dec
+			a.player.queue.resetTo(dec, nextPath)
+			speaker.Unlock()
+			old.Close()
 
-	// The chain is still in the mixer: the queue pads silence instead of
-	// draining on exhaust, so re-adding it would duplicate the streamer.
-	//
-	// 链仍在混音器中：队列耗尽时以静音填充而非排干，重新添加会导致流重复。
-	a.finishAutoSongSwitch(nextPath)
+			// The chain is still in the mixer: the queue pads silence instead of
+			// draining on exhaust, so re-adding it would duplicate the streamer.
+			//
+			// 链仍在混音器中：队列耗尽时以静音填充而非排干，重新添加会导致流重复。
+			a.finishAutoSongSwitch(nextPath)
+			a.advancing.Store(false)
+		})
+	})
+}
+
+// pickAdvancePath returns the first playable playlist entry the current play
+// mode leads to, skipping entries already marked corrupted. It reports false
+// when every entry the mode reaches is corrupted or already tried, so a
+// playlist full of broken songs ends in silence instead of a loop. A playlist
+// of one song keeps playing that song, like the manual next key does.
+//
+// pickAdvancePath 返回当前播放模式指向的第一条可播放条目，跳过已标记损坏的条目。
+// 模式可达的条目全部损坏或已试过时返回 false，整份歌单都损坏时以静音收场
+// 而不是死循环。只有一首歌的歌单继续播这首，与手动下一首一致。
+func (a *App) pickAdvancePath() (string, bool) {
+	tried := make(map[string]bool)
+	path := a.currentSongPath
+	for range len(a.Playlist) + 1 {
+		next, ok := a.computeNextPath(path)
+		if !ok || tried[next] {
+			return "", false
+		}
+		tried[next] = true
+		if !a.IsFileCorrupted(next) {
+			return next, true
+		}
+		path = next
+	}
+	return "", false
 }
 
 // finishAutoSongSwitch applies playlist history, storage, MPRIS and UI state

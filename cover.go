@@ -81,22 +81,42 @@ func (a *App) playlistHasSong(path string) bool {
 	return state.playlist[path]
 }
 
+// folderCoverWalkLimit caps how many songs one directory cover search reads,
+// so a folder holding a whole library answers in bounded time instead of
+// walking every file of the tree.
+//
+// folderCoverWalkLimit 限制一次目录封面搜索读取的歌曲数，
+// 装着整个音乐库的目录因此在有限时间内给出答案，而不是遍历树上每个文件。
+const folderCoverWalkLimit = 20000
+
 // firstEmbeddedCover walks one directory tree and returns the embedded cover
 // art picked by the configured folder cover mode: default order, newest
 // modified song, or the library sort order. The selected sort puts songs in
-// the playlist first.
+// the playlist first. A directory already on the walk path is skipped, so a
+// symlink cycle never recurses forever.
 //
 // firstEmbeddedCover 遍历目录树，按配置的文件夹封面模式返回内嵌封面：
 // 默认顺序、最新修改的歌曲，或媒体库排序顺序。选中排序时播放列表中的歌曲优先。
+// 已在遍历路径上的目录会被跳过，符号链接成环时不会无限递归。
 func (a *App) firstEmbeddedCover(dir string, sortMode int) image.Image {
 	type songFile struct {
 		path string
 		mod  time.Time
 	}
-	var songs []songFile
+	songs := make([]songFile, 0, 64)
+	onPath := make(map[string]bool)
 	var walk func(string)
 	walk = func(path string) {
+		real := realDirPath(path)
+		if onPath[real] {
+			return
+		}
+		onPath[real] = true
+		defer delete(onPath, real)
 		for _, libEntry := range readLibraryEntries(path, true) {
+			if len(songs) >= folderCoverWalkLimit {
+				return
+			}
 			entryPath := filepath.Join(path, libEntry.entry.Name())
 			if libEntry.isDir {
 				walk(entryPath)

@@ -90,6 +90,9 @@ func (o *Media) drawCoverCardEntry(buf *strings.Builder, geom mediaGeometry, ite
 	canvasY := y - 1
 	if entryIdx < 0 || entryIdx >= len(col.entries) || col.entries[entryIdx].kind == mediaEntrySeparator {
 		for row := range 3 {
+			if y+row < listTop {
+				continue
+			}
 			fmt.Fprintf(buf, "\x1b[%d;%dH%s", y+row, geom.x, strings.Repeat(" ", geom.width))
 		}
 		return
@@ -144,8 +147,9 @@ func (o *Media) drawCoverCardEntry(buf *strings.Builder, geom mediaGeometry, ite
 		l2 += strings.Repeat(" ", max(hlW-cellWidth(l2), 0))
 	}
 	fill := strings.Repeat(" ", max(geom.width-coverW-1, 0))
-	for row := range 4 {
-		fmt.Fprintf(buf, "\x1b[%d;%dH%s", canvasY+row, textX, fill)
+	startRow := max(canvasY, listTop)
+	for row := startRow; row < canvasY+4; row++ {
+		fmt.Fprintf(buf, "\x1b[%d;%dH%s", row, textX, fill)
 	}
 	var card coverCard
 	switch {
@@ -158,7 +162,7 @@ func (o *Media) drawCoverCardEntry(buf *strings.Builder, geom mediaGeometry, ite
 		card = o.app.coverCardAsync(entry.path, cellW, cellH, dim, true, o.sortMode)
 	}
 	if card.seq != "" {
-		fmt.Fprintf(buf, "\x1b[%d;%dH%s", canvasY, geom.x, card.seq)
+		fmt.Fprintf(buf, "\x1b[%d;%dH%s", startRow, geom.x, card.seq)
 	}
 	fmt.Fprintf(buf, "\x1b[%d;%dH%s%s\x1b[0m", y, textX, style, l1)
 	fmt.Fprintf(buf, "\x1b[%d;%dH%s%s\x1b[0m", y+1, textX, style, l2)
@@ -249,25 +253,39 @@ func (o *Media) renderCoverCardColumns(w, listTop, listHeight int, set map[strin
 	topPad := coverCardTopPad(listHeight)
 	cellW, cellH := terminalCellSize()
 
+	lastSpill := 0
+	if preview == nil {
+		lastSpill = max(w-1-geoms[last].x-geoms[last].width, 0)
+	}
+	previewSpill := 0
+	if preview != nil {
+		previewSpill = max(w-1-preview.x-preview.width, 0)
+	}
+
 	var buf strings.Builder
 	for row := range listHeight {
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", row+listTop)
 	}
 	for i, geom := range geoms {
+		if i == last {
+			geom.width += lastSpill
+		}
 		o.drawCoverCardColumn(&buf, geom, i != last, topPad, cellW, cellH, listTop, listHeight, w, geoms, preview, set)
 	}
 	if preview != nil {
-		previewSep := coverCardSeparatorIndex(preview.col)
-		for idx := preview.col.offset; idx < len(preview.col.entries); idx++ {
+		previewGeom := *preview
+		previewGeom.width += previewSpill
+		previewSep := coverCardSeparatorIndex(previewGeom.col)
+		for idx := previewGeom.col.offset; idx < len(previewGeom.col.entries); idx++ {
 			if idx == previewSep {
 				continue
 			}
-			row, shift := coverCardEntryRow(idx, preview.col.offset, previewSep)
+			row, shift := coverCardEntryRow(idx, previewGeom.col.offset, previewSep)
 			y := listTop + row*3 + shift + topPad
 			if y+2 > listTop+listHeight {
 				break
 			}
-			o.drawCoverCardEntry(&buf, *preview, row, shift, topPad, idx, listTop, true, set, cellW, cellH)
+			o.drawCoverCardEntry(&buf, previewGeom, row, shift, topPad, idx, listTop, true, set, cellW, cellH)
 		}
 	}
 	cur := geoms[last].col
@@ -434,6 +452,10 @@ func (o *Media) renderCardColumns(w, listTop, listHeight int, set map[string]boo
 	if preview == nil {
 		spills[last] = max(w-1-geoms[last].x-geoms[last].width, 0)
 	}
+	previewSpill := 0
+	if preview != nil {
+		previewSpill = max(w-1-preview.x-preview.width, 0)
+	}
 	for i, geom := range geoms {
 		if geom.col.isSearch || geom.root {
 			for row := range listHeight {
@@ -441,10 +463,13 @@ func (o *Media) renderCardColumns(w, listTop, listHeight int, set map[string]boo
 			}
 			continue
 		}
+		geom.width += spills[i]
 		o.drawCardColumn(&buf, geom, i != last, topPad, cellW, cellH, listTop, listHeight, set)
 	}
 	if preview != nil {
-		o.drawCardColumn(&buf, *preview, true, topPad, cellW, cellH, listTop, listHeight, set)
+		previewGeom := *preview
+		previewGeom.width += previewSpill
+		o.drawCardColumn(&buf, previewGeom, true, topPad, cellW, cellH, listTop, listHeight, set)
 	}
 	cur := geoms[last].col
 	keys := coverKeysInRange(cur, max(cur.offset-cardItems, 0), cur.offset+cardItems*2)

@@ -582,7 +582,25 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 			preview = &mediaGeometry{x: x, width: previewWidth, col: *pcol, nameWidths: ppad}
 		}
 	}
+	clampGeometryWidth(geoms, preview, w)
 	return geoms, preview
+}
+
+// clampGeometryWidth caps every column at the screen width, so a configured
+// width the interface cannot show never asks a renderer for a cell wider than
+// the terminal. The layout keeps its column order and positions; only the
+// drawn width shrinks.
+//
+// clampGeometryWidth 把每一列夹到屏幕宽度，界面显示不了的配置宽度不会再让绘制
+// 方生成比终端更宽的单元。列顺序与位置不变，只有绘制宽度收缩。
+func clampGeometryWidth(geoms []mediaGeometry, preview *mediaGeometry, w int) {
+	limit := max(w, 1)
+	for i := range geoms {
+		geoms[i].width = min(geoms[i].width, limit)
+	}
+	if preview != nil {
+		preview.width = min(preview.width, limit)
+	}
 }
 
 // planColumnsOffline lays out the offline library page the way the original BM
@@ -692,6 +710,7 @@ func (o *Media) planColumnsOffline(w int) ([]mediaGeometry, *mediaGeometry) {
 			preview = &mediaGeometry{x: previewX, width: max(previewWidth, 1), col: *pcol, nameWidths: ppad}
 		}
 	}
+	clampGeometryWidth(geoms, preview, w)
 	return geoms, preview
 }
 

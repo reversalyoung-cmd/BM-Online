@@ -502,16 +502,16 @@ func (a *App) handleOverlayKey(key rune) bool {
 			a.confirmOpen = false
 			a.confirmAction = nil
 			if action != nil {
-				action()
+				a.guardPage("confirm action", action)
 			} else {
-				a.pages[a.currentPageIndex].View()
+				a.viewPage(a.pages[a.currentPageIndex])
 			}
 			return false
 		}
 		if key == '\x1b' || IsKey(key, GlobalConfig.Keymap.Global.Quit) {
 			a.confirmOpen = false
 			a.confirmAction = nil
-			a.pages[a.currentPageIndex].View()
+			a.viewPage(a.pages[a.currentPageIndex])
 		}
 		return false
 	}
@@ -520,7 +520,7 @@ func (a *App) handleOverlayKey(key rune) bool {
 			return true
 		}
 		if key == '\x1b' || IsKey(key, GlobalConfig.Keymap.Global.Quit) {
-			a.pages[a.currentPageIndex].View()
+			a.viewPage(a.pages[a.currentPageIndex])
 			a.confirmQuitOpen = false
 		}
 		return false
@@ -529,7 +529,7 @@ func (a *App) handleOverlayKey(key rune) bool {
 		if target := pageIndexForKey(key); target >= 0 {
 			a.helpOpen = false
 			if target == a.currentPageIndex {
-				a.pages[a.currentPageIndex].View()
+				a.viewPage(a.pages[a.currentPageIndex])
 			} else {
 				a.switchToPage(target)
 			}
@@ -537,7 +537,7 @@ func (a *App) handleOverlayKey(key rune) bool {
 		}
 	}
 	if key == '\x1b' || IsKey(key, GlobalConfig.Keymap.Global.Quit) || IsKey(key, GlobalConfig.Keymap.Global.ShowHelp) {
-		a.pages[a.currentPageIndex].View()
+		a.viewPage(a.pages[a.currentPageIndex])
 		a.helpOpen = false
 	}
 	return false

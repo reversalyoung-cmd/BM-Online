@@ -195,11 +195,13 @@ func (p *PlayerPage) applyOfflineLyrics(offline bool) {
 }
 
 // songLineText returns the one line song name of the lyric layouts: the title
-// with the artist.
+// with the artist. Metadata comes from the cached read with a background miss,
+// so drawing never waits for the audio file.
 //
 // songLineText 返回歌词版式的一行歌名：标题加歌手。
-func songLineText(songPath string) string {
-	title, artist, _ := getSongMetadata(songPath)
+// 元数据取自缓存的读取，未命中时后台读取，绘制不等音频文件。
+func (p *PlayerPage) songLineText(songPath string) string {
+	title, artist, _ := p.app.songMetadataAsync(songPath)
 	if artist == "" {
 		return title
 	}
@@ -1126,7 +1128,7 @@ func (p *PlayerPage) updateRightPanel(w int) {
 			lyricTop++
 		}
 		nameRow := progressRow - 2
-		p.drawSongLine(nameRow, centerCol, panelWidth-2, songLineText(p.flacPath))
+		p.drawSongLine(nameRow, centerCol, panelWidth-2, p.songLineText(p.flacPath))
 		p.drawLyricsWindow(lyricTop, nameRow-1-lyricTop, centerCol, panelWidth-2, p.getColorCode())
 	} else {
 		p.drawSongInfo(titleRow, centerCol, panelWidth-2)
@@ -1137,12 +1139,14 @@ func (p *PlayerPage) updateRightPanel(w int) {
 
 // drawSongInfo draws the centered title, artist and album lines starting at
 // infoRow. Strings wider than maxTextWidth are shortened with an ellipsis; a
-// non-positive value keeps them untouched.
+// non-positive value keeps them untouched. Metadata comes from the cached read
+// with a background miss, so drawing never waits for the audio file.
 //
 // drawSongInfo 从 infoRow 行开始绘制居中的标题、艺术家与专辑三行。
 // 宽度超过 maxTextWidth 的字符串以省略号截断；传入非正值则不截断。
+// 元数据取自缓存的读取，未命中时后台读取，绘制不等音频文件。
 func (p *PlayerPage) drawSongInfo(infoRow, centerCol, maxTextWidth int) {
-	title, artist, album := getSongMetadata(p.flacPath)
+	title, artist, album := p.app.songMetadataAsync(p.flacPath)
 	if maxTextWidth > 0 {
 		title = truncateToWidthFromStart(title, maxTextWidth)
 		artist = truncateToWidthFromStart(artist, maxTextWidth)
@@ -1181,7 +1185,7 @@ func (p *PlayerPage) updateNarrowStatus(w, h int) {
 
 	if p.lyricsVisible() {
 		nameRow := max(infoRow-lyricNameGapRows, imageTop+1)
-		p.drawSongLine(nameRow, centerCol, virtualWidth-2, songLineText(p.flacPath))
+		p.drawSongLine(nameRow, centerCol, virtualWidth-2, p.songLineText(p.flacPath))
 		p.drawLyricsWindow(infoRow+1, min(4, progressRow-infoRow-1), centerCol, virtualWidth-2, p.getColorCode())
 	} else {
 		p.drawSongInfo(infoRow, centerCol, virtualWidth-2)
@@ -1229,7 +1233,7 @@ func (p *PlayerPage) drawTextLyricsLayout(w, h int) {
 	if nameRows == 3 {
 		p.drawSongInfo(top, w/2, w-2)
 	} else {
-		p.drawSongLine(top, w/2, w-2, songLineText(p.flacPath))
+		p.drawSongLine(top, w/2, w-2, p.songLineText(p.flacPath))
 	}
 	p.drawLyricsWindow(top+nameRows+1, lyricRows, w/2, w-2, p.getColorCode())
 	p.drawProgressBar(top+nameRows+lyricRows+2, progressBarStartCol, bar, p.getColorCode())
@@ -1548,6 +1552,13 @@ func getCellSize() (width, height int, err error) {
 var songMetaCache = make(map[string]songMeta)
 var songMetaMu sync.RWMutex
 
+// songMetaPending marks the paths whose background read is already running, so
+// drawing a row twice never starts the same read twice.
+//
+// songMetaPending 标记已在后台读取的路径，同一行画两次不会起两次读取。
+var songMetaPending = make(map[string]bool)
+var songMetaPendingMu sync.Mutex
+
 type songMeta struct {
 	title, artist, album string
 }
@@ -1582,10 +1593,11 @@ func getSongMetadata(flacPath string) (title, artist, album string) {
 // songMetadataAsync returns the cached metadata immediately and schedules a
 // background read plus one collapsed repaint on a miss so drawing never
 // stalls on audio files. The split file name stands in until the read
-// finishes.
+// finishes. One path is read once however often it is drawn.
 //
 // songMetadataAsync 立即返回缓存元数据，未命中时调度后台读取并合并重绘一次，
 // 绘制永不因读取音频文件而卡顿。读取完成前用拆分的文件名占位。
+// 同一路径不论画多少次只读一次。
 func (a *App) songMetadataAsync(flacPath string) (title, artist, album string) {
 	songMetaMu.RLock()
 	m, ok := songMetaCache[flacPath]
@@ -1593,10 +1605,21 @@ func (a *App) songMetadataAsync(flacPath string) (title, artist, album string) {
 	if ok {
 		return m.title, m.artist, m.album
 	}
-	a.goSafe("song metadata read", func() {
-		getSongMetadata(flacPath)
-		a.requestRedraw()
-	})
+	songMetaPendingMu.Lock()
+	pending := songMetaPending[flacPath]
+	songMetaPending[flacPath] = true
+	songMetaPendingMu.Unlock()
+	if !pending {
+		a.goSafe("song metadata read", func() {
+			defer func() {
+				songMetaPendingMu.Lock()
+				delete(songMetaPending, flacPath)
+				songMetaPendingMu.Unlock()
+			}()
+			getSongMetadata(flacPath)
+			a.requestRedraw()
+		})
+	}
 	title, artist, _ = parseMetadataFromFilename(flacPath)
 	if title == "" {
 		title = strings.TrimSuffix(filepath.Base(flacPath), filepath.Ext(flacPath))

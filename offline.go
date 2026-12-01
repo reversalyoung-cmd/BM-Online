@@ -236,6 +236,13 @@ func (a *App) watchLinkTriggers() {
 	}
 }
 
+// offlineRecoveryAskInterval is how long the offline session waits before it
+// asks again when the user dismissed the return-to-online prompt. Without it
+// one cancel keeps the session offline for the rest of the run.
+// offlineRecoveryAskInterval 是用户关掉回联网提示后，离线会话再次询问前的等待时长。
+// 没有它时，一次取消会让会话整场停在离线。
+const offlineRecoveryAskInterval = 5 * time.Minute
+
 // watchConnectivity follows the reachability of the NetEase service and flips
 // the session between the offline-only player and the full one. A request
 // that fails at the transport level probes at once and turns the session
@@ -248,7 +255,7 @@ func (a *App) watchLinkTriggers() {
 // 离线会话每分钟复探一次，回到联网模式前先问用户。会话结束前一直在跑。
 func (a *App) watchConnectivity() {
 	online := !a.offlineModeBg.Load()
-	recoveryAsked := false
+	var recoveryAskedAt time.Time
 	for {
 		if online {
 			select {
@@ -263,7 +270,7 @@ func (a *App) watchConnectivity() {
 				continue
 			}
 			online = false
-			recoveryAsked = false
+			recoveryAskedAt = time.Time{}
 			a.applyOfflineMode(true)
 			continue
 		}
@@ -272,17 +279,17 @@ func (a *App) watchConnectivity() {
 			return
 		case <-a.netGoOnline:
 			online = true
-			recoveryAsked = false
+			recoveryAskedAt = time.Time{}
 			continue
 		case <-time.After(offlineReprobeInterval):
 		case <-a.netHint:
 		}
 		netease, _ := probeReachability(offlineProbeURLs, offlineProbeTimeout)
 		if !netease {
-			recoveryAsked = false
+			recoveryAskedAt = time.Time{}
 			continue
 		}
-		if recoveryAsked {
+		if !recoveryAskedAt.IsZero() && time.Since(recoveryAskedAt) < offlineRecoveryAskInterval {
 			continue
 		}
 		reply := make(chan bool, 1)
@@ -303,7 +310,7 @@ func (a *App) watchConnectivity() {
 		select {
 		case asked := <-reply:
 			if asked {
-				recoveryAsked = true
+				recoveryAskedAt = time.Now()
 			}
 		case <-a.quitChan:
 			return

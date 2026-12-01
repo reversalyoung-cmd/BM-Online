@@ -296,15 +296,24 @@ func (a *App) isCurrentPlayGen(gen int) bool {
 // decodeLocalAsync decodes a local file off the main thread and installs it on
 // the main thread, so a slow MP3 frame scan never freezes the interface. The
 // switch mutes the current song at once like the online path, and a request
-// that a newer one replaced is dropped.
+// that a newer one replaced is dropped. A decode that dies before it hands off
+// still settles the switch, so the player never stays muted.
 //
 // decodeLocalAsync 在主线程之外解码本地文件，在主线程安装，使 MP3 的慢帧扫描
 // 不卡界面。与在线路径一样切歌瞬间先静音；被更新请求作废的安装丢弃。
+// 解码在交接前死掉也会落定这次切歌，播放器不会停在静音。
 func (a *App) decodeLocalAsync(songPath string, switchToPlayer, forceRender, recordHistory, notify bool) {
 	gen := a.nextPlayGen()
 	token := a.pauseForSwitch()
 	a.goSafe("decode local song", func() {
+		settled := false
+		defer func() {
+			if !settled {
+				a.settleSwitch(token, true)
+			}
+		}()
 		streamer, format, err := decodeAudioFile(songPath)
+		settled = true
 		a.enqueueAction(func() {
 			if !a.isCurrentPlayGen(gen) {
 				if streamer != nil {
@@ -691,12 +700,19 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 	token := a.pauseForSwitch()
 	a.onlineStatus(uiText("Connecting: ", "连接中：") + song.Artists + " - " + song.Name)
 	a.goSafe("stream online song", func() {
+		settled := false
+		defer func() {
+			if !settled {
+				a.settleSwitch(token, true)
+			}
+		}()
 		a.covers.request(song, placeholder, coverPriPlaying)
 		dec, format, ok := a.takeWarmedStream(placeholder)
 		var err error
 		if !ok {
 			dec, format, err = openSongStream(song, a.ncmClient, false, a.onSongCached(placeholder))
 		}
+		settled = true
 		a.enqueueAction(func() {
 			delete(a.onlinePending, placeholder)
 			if !a.isCurrentPlayGen(gen) {

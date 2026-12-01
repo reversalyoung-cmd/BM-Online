@@ -9,17 +9,19 @@
 [app]
 # Maximum number of history entries - limits the maximum number of playback history records.
 #
-# 最大历史记录数量 - 限制播放历史记录的最大条数
+# 最大历史记录数量 - 限制播放历史记录的最大条数。取负值时按 0 处理。
 max_history_size = 100
 
 # Song switching debounce time (milliseconds) - prevents rapid continuous song switching, avoiding misoperation.
 #
-# 切歌防抖时间（毫秒）- 防止快速连续切歌，避免误操作
+# 切歌防抖时间（毫秒）- 防止快速连续切歌，避免误操作。
+# 取值 1 至 60000。
 switch_debounce_ms = 50
 
 # Layout switching debounce time (milliseconds) - prevents rapid layout switching.
 #
 # 布局切换防抖时间（毫秒）- 防止快速连续切换布局。
+# 取值 1 至 60000。
 layout_debounce_ms = 200
 
 # Default starting page - the page displayed when the program starts.
@@ -167,7 +169,7 @@ enable_notifications = true
 # the notice.
 #
 # 网络提示弹出前的可听静音时长（毫秒）- 只有缓冲耗尽、听者真的静音这么久才弹提示。
-# 0 禁用该提示。
+# 0 禁用该提示。取值 0 至 86400000。
 network_notice_silence_ms = 3000
 
 # Healthy playback before the network notice may pop again (milliseconds) -
@@ -175,7 +177,7 @@ network_notice_silence_ms = 3000
 # is healthy this long.
 #
 # 网络提示再次弹出前的健康播放时长（毫秒）- 一段不稳的链路只报告一次，
-# 播放连续健康这么久后才允许下一次。
+# 播放连续健康这么久后才允许下一次。取值 0 至 86400000。
 network_notice_recovery_ms = 120000
 
 # Storage file path - used to save full path information entered by the user.
@@ -252,17 +254,20 @@ max_search_dirs = 15
 # Minimum width of the preview column - the preview only shows when its share of the row reaches this width.
 #
 # 预览列的最小宽度 - 预览列分到的宽度达到该值才显示。
+# 取值 3 至 500。
 min_column_width = 15
 
 # Width of the tree root column - the first column of the Media tree keeps this width everywhere.
 #
 # 媒体库树根列宽度 - 媒体库树第一列在任何场景下都保持该宽度。
+# 取值 3 至 500。
 root_column_width = 20
 
 # Width of the other navigation columns - every category column and every song list under a playlist
 # shares this one width, so nothing resizes while switching.
 #
 # 其余导航列宽度 - 每个分类列与每个歌单下的歌曲列共用该宽度，切换时不会变形。
+# 取值 3 至 500。
 nav_column_width = 36
 
 # Fixed width of the two text lines in a cover card - the title line and the artist line share this width.
@@ -271,6 +276,7 @@ nav_column_width = 36
 #
 # 封面卡片两行文本的固定宽度 - 歌名行与歌手行共用该宽度。
 # 每个卡片行同宽，歌曲元数据加载时列位置不动。超宽文本按省略号截断。
+# 取值 3 至 500。
 card_text_width = 24
 
 # Library auto-refresh interval (milliseconds) - how often the music folder is checked for added or removed songs while the Media page is shown.
@@ -280,13 +286,14 @@ card_text_width = 24
 # 媒体库自动刷新间隔（毫秒）- 显示媒体库页面时检查音乐文件夹新增或删除歌曲的频率。
 # 0 表示禁用检查。1 至 49 之间的取值提升为 50 毫秒下限。
 # 搜索索引的全库扫描在后台运行，超大媒体库使用过小的间隔会增加磁盘读取。
+# 取值 50 至 86400000。超过上限的取值按 86400000 处理。
 library_refresh_ms = 500
 
 # Library auto-refresh interval in background (milliseconds) - how often the music folder is checked for added or removed songs on every page other than the Media page.
 # The same 0 = disabled and 50 millisecond floor rules apply.
 #
 # 媒体库后台自动刷新间隔（毫秒）- 在媒体库页面以外时检查音乐文件夹新增或删除歌曲的频率。
-# 同样适用 0 表示禁用和 50 毫秒下限的规则。
+# 同样适用 0 表示禁用和 50 毫秒下限的规则。取值 50 至 86400000。
 library_refresh_bg_ms = 5000
 
 # Online page settings - streaming of NetEase Cloud Music songs.
@@ -307,7 +314,7 @@ name_format = "artist - title"
 # Covers re-download on demand. 0 or less disables the limit.
 #
 # 封面缓存上限（兆字节）- 超出时删除最久未使用的封面。封面可按需重下。
-# 取 0 或更小的值时不限制。
+# 取 0 或更小的值时不限制。取值 0 至 102400。
 cover_cache_mb = 500
 
 # Personal radar playlist id - opens the 私人雷达 playlist with this id.

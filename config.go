@@ -305,13 +305,35 @@ func stringToRune(s string) (rune, error) {
 	return 0, fmt.Errorf("invalid key: '%s'\n\n无效的键: '%s'", s, s)
 }
 
+// configValueLimits bound the numbers a configuration file may set: a column
+// wider than the widest terminal is meaningless, a refresh interval beyond one
+// day is indistinguishable from off, and a cover cache cap beyond 100 GiB no
+// longer fits the byte counter. Values outside a limit fall back to the value
+// the loader already used for an invalid one.
+//
+// configValueLimits 限定配置文件可设置的数值：比最宽终端还宽的列没有意义，
+// 超过 1 天的刷新间隔与关闭无法区分，超过 100 GiB 的封面缓存上限放不进字节计数。
+// 超出限定值的取值回退到加载器原本用于非法值的取值。
+const (
+	configMaxColumnWidth   = 500
+	configMaxCoverCacheMB  = 102400
+	configMaxRefreshMs     = 86400000
+	configMaxDebounceMs    = 60000
+	configMaxNoticeMs      = 86400000
+	configMaxProgressWidth = 300
+)
+
 // LoadConfig loads the configuration from ~/.config/BM-online/config.toml.
 // If the file doesn't exist, it creates it with default values.
-// Also ensures the default cover image is copied to the config directory.
+// Also ensures the default cover image is copied to the config directory. The
+// numeric settings are clamped to their limits, so a hand edited value can
+// never size a column or a timer beyond what the interface and the storage can
+// carry.
 //
 // LoadConfig 从 ~/.config/BM-online/config.toml 加载配置。
 // 如果文件不存在，它会使用默认值创建它。
-// 同时确保默认封面图片被复制到配置目录。
+// 同时确保默认封面图片被复制到配置目录。数值配置项会被夹到各自的限定值，
+// 手改的值不会把列宽或定时器撑到界面与存储承受不了的大小。
 func LoadConfig() error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -355,8 +377,14 @@ func LoadConfig() error {
 	if GlobalConfig.App.SwitchDebounceMs <= 0 {
 		GlobalConfig.App.SwitchDebounceMs = 200
 	}
+	if GlobalConfig.App.SwitchDebounceMs > configMaxDebounceMs {
+		GlobalConfig.App.SwitchDebounceMs = configMaxDebounceMs
+	}
 	if GlobalConfig.App.LayoutDebounceMs <= 0 {
 		GlobalConfig.App.LayoutDebounceMs = 200
+	}
+	if GlobalConfig.App.LayoutDebounceMs > configMaxDebounceMs {
+		GlobalConfig.App.LayoutDebounceMs = configMaxDebounceMs
 	}
 	if GlobalConfig.App.SessionMemory < 0 || GlobalConfig.App.SessionMemory > 3 {
 		GlobalConfig.App.SessionMemory = 3
@@ -364,29 +392,56 @@ func LoadConfig() error {
 	if GlobalConfig.App.NetworkNoticeSilenceMs < 0 {
 		GlobalConfig.App.NetworkNoticeSilenceMs = 3000
 	}
+	if GlobalConfig.App.NetworkNoticeSilenceMs > configMaxNoticeMs {
+		GlobalConfig.App.NetworkNoticeSilenceMs = configMaxNoticeMs
+	}
 	if GlobalConfig.App.NetworkNoticeRecoveryMs < 0 {
 		GlobalConfig.App.NetworkNoticeRecoveryMs = 120000
+	}
+	if GlobalConfig.App.NetworkNoticeRecoveryMs > configMaxNoticeMs {
+		GlobalConfig.App.NetworkNoticeRecoveryMs = configMaxNoticeMs
 	}
 	if GlobalConfig.App.DefaultLayout < 0 || GlobalConfig.App.DefaultLayout > 4 {
 		GlobalConfig.App.DefaultLayout = 4
 	}
-	if GlobalConfig.App.MinColumnWidth < 3 {
+	if GlobalConfig.App.MinColumnWidth < 3 || GlobalConfig.App.MinColumnWidth > configMaxColumnWidth {
 		GlobalConfig.App.MinColumnWidth = 15
 	}
-	if GlobalConfig.App.RootColumnWidth < 3 {
+	if GlobalConfig.App.RootColumnWidth < 3 || GlobalConfig.App.RootColumnWidth > configMaxColumnWidth {
 		GlobalConfig.App.RootColumnWidth = 20
 	}
-	if GlobalConfig.App.NavColumnWidth < 3 {
+	if GlobalConfig.App.NavColumnWidth < 3 || GlobalConfig.App.NavColumnWidth > configMaxColumnWidth {
 		GlobalConfig.App.NavColumnWidth = 36
 	}
-	if GlobalConfig.App.CardTextWidth < 3 {
+	if GlobalConfig.App.CardTextWidth < 3 || GlobalConfig.App.CardTextWidth > configMaxColumnWidth {
 		GlobalConfig.App.CardTextWidth = 24
 	}
-	if GlobalConfig.App.ProgressBarWidth < 20 || GlobalConfig.App.ProgressBarWidth > 300 {
+	if GlobalConfig.App.ProgressBarWidth < 20 || GlobalConfig.App.ProgressBarWidth > configMaxProgressWidth {
 		GlobalConfig.App.ProgressBarWidth = 70
 	}
 	if GlobalConfig.App.DefaultPage < 0 || GlobalConfig.App.DefaultPage > 3 {
 		GlobalConfig.App.DefaultPage = 3
+	}
+	if GlobalConfig.App.MaxHistorySize < 0 {
+		GlobalConfig.App.MaxHistorySize = 0
+	}
+	if GlobalConfig.App.LibraryRefreshMs < 0 {
+		GlobalConfig.App.LibraryRefreshMs = 0
+	}
+	if GlobalConfig.App.LibraryRefreshMs > configMaxRefreshMs {
+		GlobalConfig.App.LibraryRefreshMs = configMaxRefreshMs
+	}
+	if GlobalConfig.App.LibraryRefreshBgMs < 0 {
+		GlobalConfig.App.LibraryRefreshBgMs = 0
+	}
+	if GlobalConfig.App.LibraryRefreshBgMs > configMaxRefreshMs {
+		GlobalConfig.App.LibraryRefreshBgMs = configMaxRefreshMs
+	}
+	if GlobalConfig.Online.CoverCacheMB < 0 {
+		GlobalConfig.Online.CoverCacheMB = 0
+	}
+	if GlobalConfig.Online.CoverCacheMB > configMaxCoverCacheMB {
+		GlobalConfig.Online.CoverCacheMB = configMaxCoverCacheMB
 	}
 	if GlobalConfig.Online.NameFormat == "" {
 		GlobalConfig.Online.NameFormat = "artist - title"
