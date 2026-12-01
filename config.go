@@ -677,9 +677,9 @@ const keymapEditSection = `
     # 复制已标记的行。
     Copy = ["y"]
 
-    # Paste into the current playlist.
+    # Paste into the current playlist, and commit the picked result in the search picker.
     #
-    # 粘贴到当前歌单。
+    # 粘贴到当前歌单；搜索屏选择器里提交选中的结果。
     Paste = ["p"]
 
     # Mark or unmark the row under the cursor.

@@ -19,10 +19,12 @@ import (
 // esc 关闭树并把光标放回搜索结果。其余按键与歌单编辑模式一致。
 
 // enterPickMode opens the media tree picker with the search result under the
-// cursor already selected. Only a song, a playlist or an album can be picked.
+// cursor already selected and copied into the clipboard, so the paste key
+// lands it on the target under the cursor at once. Only a song, a playlist, an
+// album or an artist can be picked.
 //
-// enterPickMode 打开媒体树选择器，光标处的搜索结果已被选中。
-// 只有歌曲、歌单与专辑可以被选中。
+// enterPickMode 打开媒体树选择器，光标处的搜索结果已被选中并放进剪贴板，
+// 按粘贴键即可把它落到光标处的目标上。只有歌曲、歌单、专辑与歌手可以被选中。
 func (o *Media) enterPickMode() {
 	if o.view != onlineViewSearch {
 		o.setStatus(uiText("The picker opens on the search screen only", "选择器只在搜索屏打开"))
@@ -46,6 +48,7 @@ func (o *Media) enterPickMode() {
 		o.editSel = make(map[string]bool)
 	}
 	o.editSel[editMarkKey(*level, entry)] = true
+	o.editClip = editClipboard{entries: []mediaEntry{entry}, cut: false, sourceID: 0, levelKey: editLevelKey(*level)}
 	o.levels = append(o.levels, o.buildPickRootLevel())
 	o.rebuildLevelEntries(o.currentLevel(), false)
 	o.setStatus("")
@@ -110,7 +113,7 @@ func (o *Media) handlePickKey(key rune) {
 	case IsKey(key, edit.Copy):
 		o.editMark(false)
 	case IsKey(key, edit.Paste):
-		o.editPaste()
+		o.pickPaste()
 	case IsKey(key, edit.Select):
 		o.editToggleSelect()
 	case IsKey(key, edit.SelectAll):
@@ -135,6 +138,36 @@ func (o *Media) handlePickKey(key rune) {
 		o.pickCommit()
 	}
 	o.redraw()
+}
+
+// pickPaste handles the paste key of the picker. A song result pastes from the
+// clipboard, so the target under the cursor follows the edit mode rules. An
+// album, an artist or a playlist result commits the way the enter key does.
+// A row copied inside the picker pastes from the clipboard instead, whatever
+// the result was.
+//
+// pickPaste 处理选择器的粘贴键。歌曲结果从剪贴板粘贴，光标处的目标按编辑
+// 模式规则处理。专辑、歌手与歌单结果按 enter 键的方式提交。
+// 在选择器内复制过别的行时，不论起点是什么结果都改为从剪贴板粘贴。
+func (o *Media) pickPaste() {
+	if o.pickEntry.kind == mediaEntrySong || !o.pickClipboardHoldsPick() {
+		o.editPaste()
+		return
+	}
+	o.pickCommit()
+}
+
+// pickClipboardHoldsPick reports whether the clipboard still holds the result
+// the picker started with. Copying another row inside the picker replaces it.
+//
+// pickClipboardHoldsPick 报告剪贴板是否仍是选择器起点的结果。
+// 在选择器内复制别的行会替换它。
+func (o *Media) pickClipboardHoldsPick() bool {
+	clip := o.editClip
+	if clip.cut || len(clip.entries) != 1 {
+		return false
+	}
+	return editEntryPart(clip.entries[0]) == editEntryPart(o.pickEntry)
 }
 
 // pickBack steps one level outward inside the tree picker. At the root level

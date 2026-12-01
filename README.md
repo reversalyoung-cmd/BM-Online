@@ -68,8 +68,9 @@ The PlayList draws the same cover cards as the offline media library. Online son
 - The screen stays on the search page after a start and the status bar shows what started playing, so one goes on trying songs without switching pages
 - The playing song is red in the search results, the same rule as the PlayList page
 - A page switch away and back keeps the search screen: only the input box closes and the query and the results stay
-- On the online search screen `ctrl+e`, `shift+e`, `alt+x` or `ctrl+y` opens the media library tree. The tree sits to the right of the results and the picker selects the result under the cursor
+- On the online search screen `ctrl+e`, `shift+e`, `alt+x` or `ctrl+y` opens the media library tree. The tree sits to the right of the results, and the picker selects the result under the cursor and puts it in the clipboard
 - `enter` lands the selection on the target under the cursor. A playlist row or level takes it in and a local directory row or level downloads it, while a playlist, an album or an artist opens a folder of its own name there
+- `p` lands the result on the target under the cursor too. A song pastes from the clipboard and an album, an artist or a playlist commits by the `enter` rules. A row copied inside the picker pastes instead
 - An artist result is editable too: its hot songs take part in adding, downloading and playlist creation like album tracks
 - An album or an artist landing on the account playlist list creates a playlist of its own name there and fills it with its songs
 - `Shift+D` or `Z` deletes an album row or a favorited playlist row in the search results. The delete runs as an unsubscribe against NetEase and every delete asks for confirmation first

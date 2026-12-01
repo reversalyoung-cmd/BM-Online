@@ -489,12 +489,14 @@ func (o *Media) editMark(cut bool) {
 // playlist of the level and a cut also removes them from the source playlist.
 // An album or an artist row brings its songs into the playlist or creates a
 // playlist of its own name on the account playlist list. Playlists only paste
-// into Local Music, which is the download module, and no other level accepts
-// a paste without a reason.
+// into Local Music, which is the download module. A local directory row of the
+// search picker downloads instead, the way the enter key does. No other level
+// accepts a paste without a reason.
 //
 // editPaste 把剪贴板写入当前层。歌曲加入该层的歌单，剪切同时从源歌单移除。
 // 专辑行或歌手行把它的歌曲带进歌单，或在账号歌单列表上建一个同名歌单。
-// 歌单只粘贴进「本地音乐」，那是下载模块。其余层不接受粘贴时都会给出理由。
+// 歌单只粘贴进「本地音乐」，那是下载模块。搜索屏选择器里落在本地目录行上时
+// 按下载处理，与确认键一致。其余层不接受粘贴时都会给出理由。
 func (o *Media) editPaste() {
 	if len(o.editClip.entries) == 0 {
 		o.setStatus(uiText("Clipboard is empty", "剪贴板为空"))
@@ -516,6 +518,7 @@ func (o *Media) editPaste() {
 	clip := o.editClip
 	songs := make([]mediaEntry, 0, len(clip.entries))
 	folders := make([]mediaEntry, 0, len(clip.entries))
+	playlistRows := make([]mediaEntry, 0, len(clip.entries))
 	playlists := 0
 	localRows := 0
 	for _, entry := range clip.entries {
@@ -525,6 +528,7 @@ func (o *Media) editPaste() {
 		case mediaEntryAlbum, mediaEntryArtist:
 			folders = append(folders, entry)
 		case mediaEntryPlaylist:
+			playlistRows = append(playlistRows, entry)
 			playlists++
 		case mediaEntryLocalFile, mediaEntryLocalDir:
 			localRows++
@@ -547,6 +551,12 @@ func (o *Media) editPaste() {
 		}
 		o.pasteSongsInto(target, clip, songs, folders, playlists, localRows)
 		return
+	}
+	if o.pickMode && len(songs)+len(playlistRows)+len(folders) > 0 {
+		if entry, ok := entryAtCursor(level); ok && (entry.kind == mediaEntryLocalRoot || entry.kind == mediaEntryLocalDir) {
+			o.editDownloadRows(entry.path, songs, playlistRows, folders)
+			return
+		}
 	}
 	if level.accountList {
 		if playlists > 0 {
@@ -672,10 +682,23 @@ func (o *Media) editPasteSongs(target int64, clip editClipboard, songs []mediaEn
 					feedback = fmt.Sprintf(uiText("Pasted %d songs, the source removal failed", "已粘贴 %d 首，源歌单移除失败"), len(songs))
 				}
 			}
-			o.exitEditMode()
-			o.setStatus(feedback)
+			o.finishPaste(feedback)
 		})
 	})
+}
+
+// finishPaste leaves the mode a paste ran in and shows its feedback: the
+// picker returns to the search results and the playlist edit mode exits.
+//
+// finishPaste 退出粘贴所在的模式并显示反馈：选择器退回搜索结果，
+// 歌单编辑模式退出。
+func (o *Media) finishPaste(feedback string) {
+	if o.pickMode {
+		o.pickFinish(feedback)
+		return
+	}
+	o.exitEditMode()
+	o.setStatus(feedback)
 }
 
 // editPasteNewPlaylist pastes one album or artist row on the account
@@ -702,8 +725,7 @@ func (o *Media) editPasteNewPlaylist(entry mediaEntry) {
 				return
 			}
 			feedback := fmt.Sprintf(uiText("Created playlist %s with %d songs", "已新建歌单 %s，加入 %d 首"), entry.name, len(ids))
-			o.exitEditMode()
-			o.setStatus(feedback)
+			o.finishPaste(feedback)
 		})
 	}
 	switch entry.kind {
@@ -828,8 +850,7 @@ func (o *Media) editDownloadRows(dstDir string, songs []mediaEntry, playlists []
 		}
 	}
 	o.download.start(tasks)
-	o.exitEditMode()
-	o.setStatus(fmt.Sprintf(uiText("Downloading %d songs to %s", "开始下载 %d 首到 %s"), len(tasks), dstDir))
+	o.finishPaste(fmt.Sprintf(uiText("Downloading %d songs to %s", "开始下载 %d 首到 %s"), len(tasks), dstDir))
 }
 
 // editPasteLocalRows copies or moves local rows into the current local
