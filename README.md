@@ -369,6 +369,8 @@ Notes:
 
 The cover card mode also takes covers for directories. With `folder_cover_image` a directory prefers its own cover image. Without one the directory falls back to the embedded cover of one song, chosen by `folder_cover_mode`: 0 = name order, 1 = newest modified song, 2 = the library sort mode.
 
+In the cover card mode an album, an artist and a playlist row each use their own cover address. The covers cache in the index cover directory under keys: the song id for a song, `al_<id>` for an album, `ar_<id>` for an artist and `pl_<id>` for a playlist. A missing cover keeps the card slot blank and never shows the default cover.
+
 A song switch keeps the previous cover. The new cover replaces it as soon as it is ready within 3 seconds. The default cover appears only after that timeout.
 
 ### Image formats
