@@ -296,11 +296,18 @@ func copyTree(src, dst string, onPath map[string]bool) error {
 	return nil
 }
 
-// copyFile streams one file to the destination path. The destination is
-// removed again when the copy fails halfway.
+// copyFile hard links one file into the destination path, so several
+// folders share one file and deleting one name keeps the bytes on the other
+// names. When the filesystem refuses the link it streams the bytes instead,
+// and a failed copy removes the destination again.
 //
-// copyFile 把一个文件流式复制到目标路径。复制中途失败时删除目标。
+// copyFile 把一个文件硬链接到目标路径，多个文件夹因此共用一个文件，
+// 删除其中一个名字不丢其余名字上的字节。文件系统拒绝链接时改为流式复制，
+// 复制中途失败时删除目标。
 func copyFile(src, dst string) error {
+	if linkFile(src, dst) {
+		return nil
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err

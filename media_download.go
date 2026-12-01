@@ -38,7 +38,7 @@ type mediaDownloader struct {
 	client *ncm.Client
 	ctx    context.Context
 	cancel context.CancelFunc
-	fetch  func(context.Context, downloadTask) (string, bool, error)
+	fetch  func(context.Context, downloadTask) (string, bool, bool, error)
 	onItem func()
 	onDone func(done, failed, nocover int)
 }
@@ -121,7 +121,7 @@ func (d *mediaDownloader) run() {
 		d.tasks = d.tasks[1:]
 		d.mu.Unlock()
 
-		name, coverMissing, err := d.fetch(d.ctx, task)
+		name, coverMissing, linked, err := d.fetch(d.ctx, task)
 		if d.ctx.Err() != nil {
 			d.mu.Lock()
 			d.running = false
@@ -142,7 +142,7 @@ func (d *mediaDownloader) run() {
 		d.mu.Unlock()
 		if err != nil {
 			d.app.sendErrorNotification(uiText("Failed to download: ", "下载失败：") + task.track.title + ": " + err.Error())
-		} else {
+		} else if !linked {
 			setFileOrderTime(filepath.Join(task.folder, name), base.Add(time.Duration(order)*time.Second))
 		}
 		if d.onItem != nil {
@@ -156,10 +156,49 @@ func (d *mediaDownloader) run() {
 //
 // fetchOne 把一首歌下载进它的目录，写入元数据与封面。
 // 第二个结果报告封面是否缺失。
-func (d *mediaDownloader) fetchOne(ctx context.Context, task downloadTask) (string, bool, error) {
+// fetchOne downloads one song into its folder and embeds the metadata and
+// the cover art. A song already downloaded elsewhere hard links its file
+// into the folder under the name the current format asks for instead of
+// downloading the bytes again. The second result reports whether the cover
+// stayed missing and the third whether the song landed as a link.
+//
+// fetchOne 把一首歌下载进它的目录，写入元数据与封面。已在别处下载过的歌
+// 按当前命名规则对已有文件建硬链接，不再下载字节。第二个结果报告封面是否
+// 缺失，第三个结果报告歌曲是否以链接落地。
+func (d *mediaDownloader) fetchOne(ctx context.Context, task downloadTask) (string, bool, bool, error) {
 	song := task.track.songItem()
+	base := ncm.BuildOutputName(GlobalConfig.Online.NameFormat, song)
+	if base == "" {
+		base = ncm.SanitizeFileName(song.Name)
+	}
+	if name, ok := linkDownloaded(song, task.folder, base); ok {
+		return name, false, true, nil
+	}
 	level := ncm.BestLevel(d.client, song.ID)
-	return ncm.DownloadTrack(ctx, d.client, song, level, task.folder, GlobalConfig.Online.NameFormat)
+	name, coverMissing, err := ncm.DownloadTrack(ctx, d.client, song, level, task.folder, GlobalConfig.Online.NameFormat)
+	if err == nil {
+		dedupStore(song.ID, filepath.Join(task.folder, name))
+	}
+	return name, coverMissing, false, err
+}
+
+// linkDownloaded hard links the file of an earlier download of one song into
+// the folder. It reports the link name when the link landed.
+//
+// linkDownloaded 把一首歌先前下载的文件硬链接进目录，链接落地时返回链接名。
+func linkDownloaded(song ncm.SongItem, folder, base string) (string, bool) {
+	existing := dedupFind(song.ID)
+	if existing == "" {
+		return "", false
+	}
+	if err := os.MkdirAll(folder, 0755); err != nil {
+		return "", false
+	}
+	name := base + filepath.Ext(existing)
+	if !linkFile(existing, filepath.Join(folder, name)) {
+		return "", false
+	}
+	return name, true
 }
 
 // setFileOrderTime assigns the modification time that keeps the playlist

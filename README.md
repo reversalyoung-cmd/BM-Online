@@ -308,7 +308,8 @@ Notes:
 - Without marks, copy, cut and delete act on the cursor row.
 - A pasted song joins the playlist. A cut paste also removes it from the source playlist.
 - A playlist never pastes into a playlist and the root level accepts no paste. A playlist only pastes into `Local Music`, which downloads it.
-- Local files and local directories pasted into a local directory move on a cut and copy on a copy.
+- Local files and local directories pasted into a local directory move on a cut and hard link on a copy. Several folders share one file and a refused link falls back to a copy.
+- One song downloads once. Downloading it into another folder hard links the existing file instead of fetching the bytes again.
 - Online songs and playlists pasted cut into `Local Music` ask whether to copy instead.
 - Cut, delete and paste do nothing on Daily Recommendations and Personal Radar.
 - Cut and paste do nothing on a playlist the account cannot modify. Copy and delete stay possible. A delete runs as an unsubscribe against NetEase.
