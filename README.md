@@ -23,6 +23,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 
 - One tree holds the online catalog and the local music browsing, with a preview column
 - Rows start with a type icon: `●` liked songs, `●` daily recommendations, `●` personal radar, `●` my music, folders and artists, `☰` playlist, `●` a playlist the account cannot modify, `☰` album, `●` local music, `♪` song, `●` search category, `●` QR code login, `✕` log out. Every glyph has display width one and the same visual weight. Folder rows in Local Music carry no icon and no leading spaces: the name starts at the row edge, like the folders of the original BM
+- Every list row keeps two blank cells past the name and the cursor highlight covers them too, so the highlight looks the same on every row. Long names cut early and a name that fits a narrow column is never dropped
 - In the offline mode the media library page matches the media library page of the original BM:
   - The title is Library. The footer shows `Path: <library name>/<relative path>`, and `Sort: …` or `Name: …` right after a switch.
   - Row prefixes: `▸ name/` for a directory, two spaces for a file, `✓ name` for a selected row and for a directory holding a selected song. No type icons and no column dividers.
@@ -42,6 +43,7 @@ The PlayList draws the same cover cards as the offline media library. Online son
 - `enter` runs the row: a song joins the playlist and plays, a playlist folder replaces the whole playlist and starts playing without opening the song list. In shuffle mode the starting song is picked at random
 - `L`, `D` and `→` enter a layer without replacing the playlist
 - `space` adds a song to the playlist and moves one row down, so holding it builds the list row after row. A song already inside stays; folder rows toggle their whole content. When nothing is playing, the added songs start playing at once, a random one in shuffle mode. A song already playing keeps playing and is not interrupted
+- Collecting the songs of a directory row and rescanning the local levels run in the background, so the switch lands a moment later and the keys never stall
 - Online songs stream over HTTP byte ranges and never touch the disk. Several range requests buffer one song from different points at the same time and a seek re-anchors them
 - A fetch attempt aborts 10 seconds after the last received byte, so a dead connection moves playback to the next song. The playing song keeps the bandwidth: prefetching streams pause while its buffer is thin
 - An underrun buffers silently and playback resumes after 2 seconds of audio, so a thin network shows a pause instead of a stutter
@@ -74,7 +76,7 @@ The PlayList draws the same cover cards as the offline media library. Online son
 - `ctrl+c` force closes the search page and `tab` closes it before it switches away, leaving no search state behind
 - The first program start after a boot caches every daily recommend cover
 - Cover downloads run by priority: the playing song first, upcoming songs next and the daily batch last
-- A lyric panel on the player page, toggled with `Y` and remembered across runs. Synced lines follow the playback position. The current line keeps its translation first and the surrounding lines fill the rest by importance. Rows follow a fixed brightness ladder scaled from the cover color: the current original, its translation at 75 percent, the context originals at 40 percent and the context translations at 30 percent, so the pair of the current line highlights together and the tiers stay apart on every terminal. Translations can be hidden with `T`, appear in the Chinese interface only, and lyrics are cached under the index directory
+- A lyric panel on the player page, toggled with `Y` and remembered across runs. Synced lines follow the playback position. The current line keeps its translation first and the surrounding lines fill the rest by importance. Rows follow a fixed brightness ladder scaled from the cover color: the current original, its translation at 75 percent, the context originals at 40 percent and the context translations at 30 percent, so the pair of the current line highlights together and the tiers stay apart on every terminal. Translations can be hidden with `T`, appear in the Chinese interface only, and lyrics are cached under the index directory. In the wide layout the lyric block drops one row as a whole and keeps its place when the cover is too short for the drop
 
 ### Terminal UI
 
