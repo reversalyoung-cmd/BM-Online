@@ -1664,7 +1664,7 @@ func tryPageBack(page Page) bool {
 // version is the release version, kept in sync with the GitHub release tag.
 //
 // version 是发布版本号，与 GitHub release tag 保持一致。
-const version = "v0.1.1"
+const version = "v0.1.2"
 
 func main() {
 	defer stopStorageWriter()
