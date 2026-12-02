@@ -22,7 +22,9 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
 ![](images/image2.png)
 
 - One tree holds the online catalog and the local music browsing, with a preview column
-- Tree columns take the width their content needs: the root column never narrows below `root_column_width`, every other column never narrows below `nav_column_width` and a column may grow up to one fifth of a wide screen. The current column stops at the middle of the screen and deeper levels fold the leftmost column. The preview column takes its content width and leaves the rest of the row blank
+- Tree columns take the width their content needs: the root column takes the width of its names up to `root_column_width`, every other column starts at `nav_column_width`
+- The playlist list may grow to a third of the screen and the current column to half of it. The column group may reach three quarters of the screen on the browsing pages and stops at the middle on the search screen
+- The preview column takes its content width and leaves the rest of the row blank
 - The search screen picker freezes its column widths when it opens, so adding a song never moves the target column; only a window resize measures them again
 - Rows start with a type icon: `●` liked songs, `●` daily recommendations, `●` personal radar, `●` my music, folders and artists, `☰` playlist, `●` a playlist the account cannot modify, `☰` album, `●` local music, `♪` song, `●` search category, `●` QR code login, `✕` log out. Every glyph has display width one and the same visual weight. Folder rows in Local Music carry no icon and no leading spaces: the name starts at the row edge, like the folders of the original BM
 - Every list row keeps two blank cells past the name and the cursor highlight covers them too, so the highlight looks the same on every row. Long names cut early and a name that fits a narrow column is never dropped

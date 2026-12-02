@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -127,6 +128,19 @@ func (d *mediaDownloader) run() {
 			d.running = false
 			d.total, d.done, d.failed, d.nocover = 0, 0, 0, 0
 			d.mu.Unlock()
+			return
+		}
+		if errors.Is(err, ncm.ErrNotLoggedIn) {
+			d.mu.Lock()
+			d.tasks = nil
+			d.running = false
+			d.total, d.done, d.failed, d.nocover = 0, 0, 0, 0
+			d.mu.Unlock()
+			d.app.enqueueAction(func() {
+				if d.app.mediaPage != nil {
+					d.app.mediaPage.expireSession()
+				}
+			})
 			return
 		}
 		d.mu.Lock()

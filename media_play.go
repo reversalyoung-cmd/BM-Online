@@ -723,6 +723,10 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 				return
 			}
 			if err != nil {
+				if a.mediaPage != nil && a.mediaPage.noteMediaError(err) {
+					a.settleSwitch(token, true)
+					return
+				}
 				a.settleSwitch(token, true)
 				if isNetworkFailure(err) {
 					a.retrySongNetwork(func() {
@@ -785,6 +789,9 @@ func (a *App) startOnlineAdvance(path string) {
 				return
 			}
 			if err != nil {
+				if a.mediaPage != nil && a.mediaPage.noteMediaError(err) {
+					return
+				}
 				if isNetworkFailure(err) {
 					a.retrySongNetwork(func() { a.startOnlineAdvance(path) })
 					return

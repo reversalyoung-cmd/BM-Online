@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -396,6 +397,14 @@ type Media struct {
 	// selectAll 是等待所需歌单的全选；没有在等时为空。
 	selectAll *selectAllState
 
+	// refreshRetryAt blocks the automatic account refresh until the shown
+	// time after a failed attempt, so a broken session never retries on every
+	// page switch.
+	//
+	// refreshRetryAt 在一次失败后挡住自动账号刷新直到该时刻，
+	// 坏掉的会话不会每次切页都重试。
+	refreshRetryAt time.Time
+
 	// userRefreshing marks an account playlist list refresh in flight and
 	// userRefreshPending remembers one asked for while it flies. Refreshes run
 	// one at a time and a remembered one runs after the current lands, so a
@@ -719,9 +728,82 @@ func (o *Media) Init() {
 	if len(o.levels) == 0 && o.view == onlineViewTree {
 		o.levels = []mediaLevel{o.buildRootLevel()}
 	}
-	if (o.app == nil || !o.app.offlineMode) && o.client.LoggedIn() && (o.index.User() == "" || o.index.missingPlaylistCovers()) {
+	if o.shouldRefreshUser() {
 		o.refreshUser()
 	}
+}
+
+// mediaRefreshRetryDelay is how long a failed account refresh blocks the next
+// automatic one.
+//
+// mediaRefreshRetryDelay 是一次失败的账号刷新挡住下一次自动刷新的时长。
+const mediaRefreshRetryDelay = 5 * time.Minute
+
+// noteMediaError handles one failed media request that may mean the stored
+// login is gone: an expired session returns the interface to the login row and
+// reports true, so the caller stops instead of showing a load failure. Any
+// other error reports false and keeps the caller's own report.
+//
+// noteMediaError 处理一次可能意味着登录失效的媒体请求失败：会话过期时把界面
+// 带回登录行并返回真，调用方就此停下，不再报加载失败。其余错误返回假，
+// 保留调用方自己的上报。
+func (o *Media) noteMediaError(err error) bool {
+	if !errors.Is(err, ncm.ErrNotLoggedIn) {
+		return false
+	}
+	o.expireSession()
+	return true
+}
+
+// shouldRefreshUser reports whether the account playlist list needs a
+// background refresh now: the session claims a login, the last failure is far
+// enough behind and the list or a cover is missing.
+//
+// shouldRefreshUser 报告现在是否需要后台刷新账号歌单列表：会话声称已登录、
+// 上次失败已过去足够久，且列表或某个封面缺失。
+func (o *Media) shouldRefreshUser() bool {
+	if o.app != nil && o.app.offlineMode {
+		return false
+	}
+	if !o.client.LoggedIn() {
+		return false
+	}
+	if time.Now().Before(o.refreshRetryAt) {
+		return false
+	}
+	return o.index.User() == "" || o.index.missingPlaylistCovers()
+}
+
+// applyRefreshFailure records one failed account refresh. An expired session
+// drops the stored cookies so the interface returns to the login row, while
+// any other failure keeps the login and only waits out the retry delay; only
+// that second kind reaches the desktop as a notification.
+//
+// applyRefreshFailure 记录一次失败的账号刷新。会话过期时清掉存储的 cookie，
+// 界面回到登录行；其余失败保留登录状态，只等过退避时长。只有后一种发桌面通知。
+func (o *Media) applyRefreshFailure(err error) {
+	if errors.Is(err, ncm.ErrNotLoggedIn) {
+		o.expireSession()
+		return
+	}
+	o.refreshRetryAt = time.Now().Add(mediaRefreshRetryDelay)
+	o.app.sendErrorNotification(uiText("Failed to refresh playlists: ", "刷新歌单失败：") + err.Error())
+}
+
+// expireSession treats the stored login as gone: it clears the cookies, says
+// so in the footer and rebuilds the root so the account row turns back into
+// the login row.
+//
+// expireSession 把存储的登录视为失效：清掉 cookie，在页脚说明，
+// 并重建根层让账号行变回登录行。
+func (o *Media) expireSession() {
+	o.refreshRetryAt = time.Time{}
+	if err := o.client.Logout(); err != nil {
+		l.Warnf("could not clear the expired login cookies: %v\n\n无法清除失效的登录 cookie: %v", err, err)
+	}
+	o.rebuildRoot()
+	o.refreshAccountLevels()
+	o.setStatus(uiText("Login expired. Scan the QR code again", "登录已失效，请重新扫码登录"))
 }
 
 // refreshUser fetches the account playlist list in the background and then
@@ -744,8 +826,9 @@ func (o *Media) refreshUser() {
 		o.app.enqueueAction(func() {
 			o.userRefreshing = false
 			if err != nil {
-				o.app.sendErrorNotification(uiText("Failed to refresh playlists: ", "刷新歌单失败：") + err.Error())
+				o.applyRefreshFailure(err)
 			} else {
+				o.refreshRetryAt = time.Time{}
 				o.rebuildRoot()
 				o.refreshAccountLevels()
 				o.setStatus(uiText("Playlists updated", "歌单已更新"))
@@ -2873,8 +2956,13 @@ func (o *Media) prefetchPreview() {
 		if o.index.FetchFailed(entry.trackID) {
 			return
 		}
-		o.index.FetchTracks(o.client, entry.trackID, func(idxPlaylist, error) {
-			o.app.requestRedraw()
+		o.index.FetchTracks(o.client, entry.trackID, func(_ idxPlaylist, err error) {
+			o.app.enqueueAction(func() {
+				if o.noteMediaError(err) {
+					return
+				}
+				o.app.requestRedraw()
+			})
 		})
 	case mediaEntryAlbum, mediaEntryArtist:
 		o.prefetchPreviewTracks(entry)
@@ -2945,6 +3033,10 @@ func (o *Media) loadEntityRows(entry mediaEntry, take func(string, []mediaEntry,
 				load.name = name
 				load.rows = o.searchSongEntries(songs)
 				load.loaded = true
+			} else if o.noteMediaError(err) {
+				load.retryAt = time.Now().Add(fetchRetryAfter)
+				load.waiters = nil
+				return
 			} else {
 				load.retryAt = time.Now().Add(fetchRetryAfter)
 			}
@@ -3337,6 +3429,10 @@ func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 	if o.loading {
 		return
 	}
+	if o.index.FetchFailed(entry.trackID) {
+		o.setStatus(uiText("This folder failed to load, try again in a moment", "该歌单上次加载失败，稍后再试"))
+		return
+	}
 	o.loading = true
 	stamp := o.levelStamp()
 	o.setStatus(uiText("Loading: ", "加载：") + entry.name)
@@ -3344,6 +3440,9 @@ func (o *Media) enterPlaylist(entry mediaEntry, replace bool) {
 		o.app.enqueueAction(func() {
 			o.loading = false
 			if err != nil {
+				if o.noteMediaError(err) {
+					return
+				}
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name)
 				o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name)
 				return
@@ -3543,9 +3642,7 @@ func (o *Media) loadForSelectAll(pending []int64) {
 	o.setStatus(fmt.Sprintf(uiText("Loading %d folders…", "正在加载 %d 个歌单…"), len(pending)))
 	for _, id := range pending {
 		o.index.FetchTracks(o.client, id, func(pl idxPlaylist, err error) {
-			o.app.enqueueAction(func() {
-				o.selectAllArrived(err)
-			})
+			o.app.enqueueAction(o.selectAllArrived)
 		})
 	}
 }
@@ -3556,7 +3653,7 @@ func (o *Media) loadForSelectAll(pending []int64) {
 //
 // selectAllArrived 记录一次取回，最后一次落地后执行翻转。
 // 层栈已变时丢弃这次全选，不碰播放列表。
-func (o *Media) selectAllArrived(err error) {
+func (o *Media) selectAllArrived() {
 	state := o.selectAll
 	if state == nil {
 		return

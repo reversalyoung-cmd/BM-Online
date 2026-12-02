@@ -144,27 +144,40 @@ func (o *Media) handlePickKey(key rune) {
 	o.redraw()
 }
 
-// pickColumnWidth returns the frozen width of one picker column. The width is
-// measured when the column first shows, widened by the window size, and kept
-// until the window resizes, so adding a song or a playlist row never moves the
-// columns. A width never falls below the configured navigation width and never
-// passes a third of the window.
+// Picker column roles: the search result list, the picker root and every other
+// column. Each role has its own floor, so the result list gets room while the
+// root list shrinks to its names.
 //
-// pickColumnWidth 返回选择器一列的冻结宽度。列首次出现时测量，按窗口尺寸
-// 放宽，保留到窗口尺寸变化为止，加歌或加歌单行都不会移动列。
-// 宽度不低于配置的导航宽度，也不超过窗口的三分之一。
-func (o *Media) pickColumnWidth(index, measured, w int) int {
+// 选择器列角色：搜索结果列、选择器根列，以及其余列。每个角色有自己的下限，
+// 结果列拿到空间，根列收缩到名字所需的宽度。
+const (
+	pickRoleNav = iota
+	pickRoleRoot
+	pickRoleGroup
+)
+
+// pickColumnWidth returns the frozen width of one picker column. The width is
+// measured when the column first shows, widened by the role floor, and kept
+// until the window resizes, so adding a song or a playlist row never moves the
+// columns. The root list of the picker takes exactly its names, the search
+// result list takes a quarter of the window, and every other column keeps a
+// sixth. A width never passes a third of the window.
+//
+// pickColumnWidth 返回选择器一列的冻结宽度。列首次出现时测量，按角色下限放宽，
+// 保留到窗口尺寸变化为止，加歌或加歌单行都不会移动列。选择器根列只取名字所需的
+// 宽度，搜索结果列取窗口的四分之一，其余列取六分之一。宽度不超过窗口的三分之一。
+func (o *Media) pickColumnWidth(index, measured, w, floor, role int) int {
 	if o.pickWidths == nil || o.pickWidthScreen != w {
 		o.pickWidths = make(map[int]int)
 		o.pickWidthScreen = w
 	}
-	if width, ok := o.pickWidths[index]; ok {
+	key := index*8 + role
+	if width, ok := o.pickWidths[key]; ok {
 		return width
 	}
-	_, navW, _ := columnWidths()
-	width := max(measured, navW, w/6)
-	width = min(width, max(w/3, navW))
-	o.pickWidths[index] = width
+	width := max(measured, floor, 1)
+	width = min(width, max(w/3, floor))
+	o.pickWidths[key] = width
 	return width
 }
 
@@ -392,6 +405,9 @@ func (o *Media) pickAddSongs(target int64, name string, songs []mediaEntry) {
 		err := o.client.PlaylistTracksAdd(target, ids)
 		o.app.enqueueAction(func() {
 			if err != nil {
+				if o.noteMediaError(err) {
+					return
+				}
 				o.app.sendErrorNotification(uiText("Failed to add: ", "加入失败：") + err.Error())
 				o.setStatus(uiText("Failed to add: ", "加入失败：") + err.Error())
 				return
@@ -421,6 +437,9 @@ func (o *Media) pickFetchPlaylist(entry mediaEntry, take func([]mediaEntry)) {
 	o.index.FetchTracks(o.client, entry.trackID, func(pl idxPlaylist, err error) {
 		o.app.enqueueAction(func() {
 			if err != nil {
+				if o.noteMediaError(err) {
+					return
+				}
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 				o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 				return
@@ -441,6 +460,9 @@ func (o *Media) pickFetchAlbum(entry mediaEntry, take func([]mediaEntry)) {
 		_, songs, err := o.client.AlbumDetail(entry.trackID)
 		o.app.enqueueAction(func() {
 			if err != nil {
+				if o.noteMediaError(err) {
+					return
+				}
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 				o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 				return
@@ -459,6 +481,9 @@ func (o *Media) pickFetchArtist(entry mediaEntry, take func([]mediaEntry)) {
 		songs, err := o.client.ArtistHotSongs(entry.trackID)
 		o.app.enqueueAction(func() {
 			if err != nil {
+				if o.noteMediaError(err) {
+					return
+				}
 				o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 				o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 				return

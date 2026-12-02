@@ -347,6 +347,9 @@ func (o *Media) createFinish(name string) {
 		id, err := o.client.PlaylistCreate(name, true)
 		o.app.enqueueAction(func() {
 			if err != nil {
+				if o.noteMediaError(err) {
+					return
+				}
 				o.app.sendErrorNotification(uiText("Failed to create: ", "新建失败：") + err.Error())
 				return
 			}
@@ -720,6 +723,9 @@ func (o *Media) editPasteNewPlaylist(entry mediaEntry) {
 		o.setStatus(uiText("Creating playlist…", "新建歌单中…"))
 		o.createPlaylistWithSongs(entry.name, ids, func(err error) {
 			if err != nil {
+				if o.noteMediaError(err) {
+					return
+				}
 				o.app.sendErrorNotification(uiText("Failed to add: ", "加入失败：") + err.Error())
 				o.setStatus(uiText("Failed to add: ", "加入失败：") + err.Error())
 				return
@@ -816,6 +822,9 @@ func (o *Media) editDownloadRows(dstDir string, songs []mediaEntry, playlists []
 		o.index.FetchTracks(o.client, playlistID, func(pl idxPlaylist, err error) {
 			o.app.enqueueAction(func() {
 				if err != nil {
+					if o.noteMediaError(err) {
+						return
+					}
 					o.app.sendErrorNotification(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 					o.setStatus(uiText("Failed to load: ", "加载失败：") + entry.name + ": " + err.Error())
 					return
@@ -1116,6 +1125,9 @@ func (o *Media) deleteFavRun(entry mediaEntry, album bool) {
 		}
 		o.app.enqueueAction(func() {
 			if err != nil {
+				if o.noteMediaError(err) {
+					return
+				}
 				o.app.sendErrorNotification(uiText("Failed to delete: ", "删除失败：") + err.Error())
 				o.setStatus(uiText("Failed to delete: ", "删除失败：") + err.Error())
 				return

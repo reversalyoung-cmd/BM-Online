@@ -48,7 +48,7 @@ func levelFileNames(entries []mediaEntry) []string {
 // columnContentWidth 测量列完整显示所有条目名所需的显示宽度，不截断任何名字。
 // 封面卡片模式改测卡片行宽度。
 func (o *Media) columnContentWidth(col mediaLevel, widths nameWidths) int {
-	if o.cardMode() {
+	if o.showCards() && !col.pinAccount && !col.isSearch {
 		cellW, cellH := terminalCellSize()
 		return o.coverCardColumnWidth(col, cellW, cellH)
 	}
@@ -513,11 +513,18 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	navCap := autoNavWidth(w)
 	widths := make([]int, len(cols))
 	for i := firstNav; i <= last; i++ {
-		width := max(o.columnContentWidth(cols[i], pads[i]), navW)
+		content := o.columnContentWidth(cols[i], pads[i])
+		width := max(content, navW)
 		limit := navCap
+		switch {
+		case cols[i].accountList:
+			limit = max(navCap, w/3)
+		case i == last:
+			limit = max(navCap, w/2)
+		}
 		if i == rootIdx {
-			width = max(o.columnContentWidth(cols[i], pads[i]), rootW)
-			limit = max(navCap, rootW)
+			width = max(min(content, max(rootW, 3)), 3)
+			limit = navCap
 		}
 		widths[i] = min(width, limit)
 	}
@@ -530,12 +537,22 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	x := baseX
 	scopeShown := searchScope
 	if o.pickMode {
-		for i := firstNav; i <= last; i++ {
-			widths[i] = o.pickColumnWidth(i, widths[i], w)
-		}
 		groupIdx := -1
 		if o.pickBaseLevels >= 2 && o.pickBaseLevels-1 <= last {
 			groupIdx = o.pickBaseLevels - 1
+		}
+		for i := firstNav; i <= last; i++ {
+			role := pickRoleNav
+			floor := max(navW, w/6)
+			switch i {
+			case o.pickBaseLevels:
+				role = pickRoleRoot
+				floor = 0
+			case groupIdx:
+				role = pickRoleGroup
+				floor = max(navW, w/4)
+			}
+			widths[i] = o.pickColumnWidth(i, widths[i], w, floor, role)
 		}
 		kept, colWidths = pickKeptColumns(widths, firstNav, last, room, rootIdx, groupIdx, catWidth)
 		span := 0
@@ -552,7 +569,11 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 		}
 		scopeShown = searchScope && span+catWidth+1 <= avail
 	} else {
-		kept, colWidths, x = planAutoGroup(widths, firstNav, last, baseX, avail, w/2, previewMin)
+		mid := w / 2
+		if !searchScreen {
+			mid = w * 3 / 4
+		}
+		kept, colWidths, x = planAutoGroup(widths, firstNav, last, baseX, avail, mid, previewMin)
 		if searchScope {
 			x = baseX
 		}

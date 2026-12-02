@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -17,6 +18,14 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrNotLoggedIn reports that the stored login cookies no longer identify an
+// account. The transport worked and the service answered, so a caller can tell
+// an expired session from a network failure and act on it.
+//
+// ErrNotLoggedIn 报告存储的登录 cookie 已不再对应任何账号。传输可用且服务端已应答，
+// 调用方据此区分会话过期与网络故障并分别处理。
+var ErrNotLoggedIn = errors.New("not logged in\n\n登录已失效，请重新扫码登录")
 
 const (
 	ncmWebDomain = "https://music.163.com"
@@ -211,7 +220,7 @@ func (c *Client) Account() (string, error) {
 	}
 	profile, _ := body["profile"].(map[string]any)
 	if profile == nil {
-		return "", fmt.Errorf("not logged in")
+		return "", ErrNotLoggedIn
 	}
 	c.mu.Lock()
 	c.uid = int64FromAny(profile["userId"])
@@ -977,8 +986,8 @@ func (c *Client) send(endpoint string, form url.Values, headers map[string]strin
 // apiCodeError 把接口错误码换成读者能懂的句子，503、406 这类数字不进屏。
 func apiCodeError(code int) error {
 	switch code {
-	case 401:
-		return fmt.Errorf("登录已失效或请求被限流，请稍后再试")
+	case 301, 401:
+		return ErrNotLoggedIn
 	case 406, 503:
 		return fmt.Errorf("歌单已有这首歌，或服务繁忙，请稍后再试")
 	default:

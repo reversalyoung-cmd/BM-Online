@@ -257,10 +257,10 @@ max_search_dirs = 15
 # 取值 3 至 500。
 min_column_width = 15
 
-# Minimum width of the tree root column - the first column of the Media tree grows with its names and never
-# narrows below this width.
+# Maximum width of the tree root column - the first column of the Media tree takes the width of its names
+# and never grows past this width.
 #
-# 媒体库树根列的最小宽度 - 媒体库树第一列随名字增长，不会窄于该值。
+# 媒体库树根列的最大宽度 - 媒体库树第一列按名字取宽，不会超过该值。
 # 取值 3 至 500。
 root_column_width = 20
 

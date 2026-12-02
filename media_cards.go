@@ -119,9 +119,6 @@ func (o *Media) drawCoverCardEntry(buf *strings.Builder, geom mediaGeometry, ite
 	canvasY := y - 1
 	if entryIdx < 0 || entryIdx >= len(col.entries) || col.entries[entryIdx].kind == mediaEntrySeparator {
 		for row := range 3 {
-			if y+row < listTop {
-				continue
-			}
 			fmt.Fprintf(buf, "\x1b[%d;%dH%s", y+row, geom.x, strings.Repeat(" ", geom.width))
 		}
 		return
@@ -176,8 +173,7 @@ func (o *Media) drawCoverCardEntry(buf *strings.Builder, geom mediaGeometry, ite
 		l2 += strings.Repeat(" ", max(hlW-cellWidth(l2), 0))
 	}
 	fill := strings.Repeat(" ", max(geom.width-coverW-1, 0))
-	startRow := max(canvasY, listTop)
-	for row := startRow; row < canvasY+4; row++ {
+	for row := canvasY; row < canvasY+4; row++ {
 		fmt.Fprintf(buf, "\x1b[%d;%dH%s", row, textX, fill)
 	}
 	var card coverCard
@@ -191,7 +187,7 @@ func (o *Media) drawCoverCardEntry(buf *strings.Builder, geom mediaGeometry, ite
 		card = o.app.coverCardAsync(entry.path, cellW, cellH, dim, true, o.sortMode)
 	}
 	if card.seq != "" {
-		fmt.Fprintf(buf, "\x1b[%d;%dH%s", startRow, geom.x, card.seq)
+		fmt.Fprintf(buf, "\x1b[%d;%dH%s", canvasY, geom.x, card.seq)
 	}
 	fmt.Fprintf(buf, "\x1b[%d;%dH%s%s\x1b[0m", y, textX, style, l1)
 	fmt.Fprintf(buf, "\x1b[%d;%dH%s%s\x1b[0m", y+1, textX, style, l2)
