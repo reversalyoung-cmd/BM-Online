@@ -35,7 +35,7 @@ BM-online is a terminal music player written in Go. It builds on [BM](https://gi
   - Columns take the width their names need. Deeper levels fold the leftmost column once the current one reaches the middle of the screen. The preview takes the next slot.
   - `enter`, `ctrl+e`, `y`, `t`, `alt+h` and `alt+x` do nothing.
   - `space` selects a row and moves one row down. When nothing is playing, the selection starts playing at once, a random one while shuffle mode is active or remembered.
-  - `e` selects the whole level, songs inside subdirectories included.
+  - `e` selects the whole level, songs inside subdirectories and the account playlists under My Music included.
   - `/` searches the whole music library. Directory results come first, capped by `max_search_dirs`, and a separator line sits between the two groups. `l`, `d` and `→` enter a directory result. `esc` clears the search. The music library root never appears among the directory results.
   - `.` cycles to the cover card mode: songs become three-row cards, the cover on the left, the title on the right top and the artist with the album below. In the search results the folder cards sit above the separator and the song cards below. Cards render ahead of the scroll. Inside terminal multiplexers the mode stays out of the cycle and the rows fall back to the default display.
 

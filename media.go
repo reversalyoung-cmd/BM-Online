@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3595,7 +3594,7 @@ func (o *Media) toggleCursor() {
 	case mediaEntrySong:
 		o.toggleTracks([]idxTrack{entry.track}, levelSongSource(*o.currentLevel()))
 	case mediaEntryLocalFile:
-		o.togglePaths([]string{entry.path}, levelSongSource(*o.currentLevel()))
+		o.togglePaths([]string{entry.path}, levelSongSource(*o.currentLevel()), nil)
 	case mediaEntryPlaylist:
 		pl := o.index.Playlist(entry.trackID)
 		if pl == nil || !pl.loaded {
@@ -3605,7 +3604,7 @@ func (o *Media) toggleCursor() {
 		}
 		o.toggleTracks(pl.tracks, songSource{PlaylistID: entry.trackID})
 	case mediaEntryLocalRoot, mediaEntryLocalDir:
-		o.toggleCollectedSongs([]toggleTarget{{path: entry.path, dir: true}}, songSource{DirPath: entry.path})
+		o.toggleCollectedSongs([]toggleTarget{{path: entry.path, dir: true}}, songSource{DirPath: entry.path}, nil)
 	}
 }
 
@@ -3636,12 +3635,12 @@ func (o *Media) toggleLevel() {
 		return
 	}
 	level := o.currentLevel()
-	paths, targets, walk, pending := o.collectLevelSongs(*level)
+	paths, targets, walk, pending, sources := o.collectLevelSongs(*level)
 	if len(pending) > 0 {
 		o.loadForSelectAll(pending)
 		return
 	}
-	o.flipLevel(paths, targets, walk, levelSongSource(*level))
+	o.flipLevel(paths, targets, walk, levelSongSource(*level), sources)
 }
 
 // collectLevelSongs gathers the songs one level contributes and reports the
@@ -3649,28 +3648,51 @@ func (o *Media) toggleLevel() {
 //
 // collectLevelSongs 收集一层贡献的歌曲，并报告索引从未加载过的歌单，
 // 调用方据此先取回它们。
-func (o *Media) collectLevelSongs(level mediaLevel) (paths []string, targets []toggleTarget, walk bool, pending []int64) {
+func (o *Media) collectLevelSongs(level mediaLevel) (paths []string, targets []toggleTarget, walk bool, pending []int64, sources map[string]songSource) {
+	sources = make(map[string]songSource)
+	levelSource := levelSongSource(level)
 	for _, entry := range level.entries {
 		switch entry.kind {
 		case mediaEntrySong:
 			paths = append(paths, entry.track.path)
+			if levelSource != (songSource{}) {
+				sources[entry.track.path] = levelSource
+			}
 		case mediaEntryLocalFile:
 			paths = append(paths, entry.path)
+			if levelSource != (songSource{}) {
+				sources[entry.path] = levelSource
+			}
 		case mediaEntryPlaylist:
 			playlist := o.index.Playlist(entry.trackID)
 			if playlist == nil || !playlist.loaded {
 				pending = append(pending, entry.trackID)
 				continue
 			}
+			source := songSource{PlaylistID: entry.trackID}
 			for _, track := range playlist.tracks {
 				paths = append(paths, track.path)
+				sources[track.path] = source
+			}
+		case mediaEntryFolder:
+			for _, child := range o.accountPlaylistEntries() {
+				playlist := o.index.Playlist(child.trackID)
+				if playlist == nil || !playlist.loaded {
+					pending = append(pending, child.trackID)
+					continue
+				}
+				source := songSource{PlaylistID: child.trackID}
+				for _, track := range playlist.tracks {
+					paths = append(paths, track.path)
+					sources[track.path] = source
+				}
 			}
 		case mediaEntryLocalRoot, mediaEntryLocalDir:
 			targets = append(targets, toggleTarget{path: entry.path, dir: true})
 			walk = true
 		}
 	}
-	return paths, targets, walk, pending
+	return paths, targets, walk, pending, sources
 }
 
 // flipLevel applies one selection change over the gathered rows. A level with
@@ -3678,16 +3700,16 @@ func (o *Media) collectLevelSongs(level mediaLevel) (paths []string, targets []t
 //
 // flipLevel 对收集到的行应用一次选择变更。层内有目录时在后台遍历，
 // 遍历落地后翻转一次。
-func (o *Media) flipLevel(paths []string, targets []toggleTarget, walk bool, source songSource) {
+func (o *Media) flipLevel(paths []string, targets []toggleTarget, walk bool, source songSource, sources map[string]songSource) {
 	if walk {
 		for _, path := range paths {
 			targets = append(targets, toggleTarget{path: path})
 		}
-		o.toggleCollectedSongs(targets, source)
+		o.toggleCollectedSongs(targets, source, sources)
 		return
 	}
 	if len(paths) > 0 {
-		o.togglePaths(paths, source)
+		o.togglePaths(paths, source, sources)
 	}
 }
 
@@ -3728,11 +3750,11 @@ func (o *Media) selectAllArrived() {
 		return
 	}
 	level := o.currentLevel()
-	paths, targets, walk, skipped := o.collectLevelSongs(*level)
+	paths, targets, walk, skipped, sources := o.collectLevelSongs(*level)
 	if len(skipped) > 0 {
 		l.Warnf("select all skipped %d playlists that failed to load\n\n全选跳过 %d 个加载失败的歌单", len(skipped), len(skipped))
 	}
-	o.flipLevel(paths, targets, walk, levelSongSource(*level))
+	o.flipLevel(paths, targets, walk, levelSongSource(*level), sources)
 }
 
 // toggleTarget is one row of the songs a background toggle collects: one audio
@@ -3755,13 +3777,13 @@ type toggleTarget struct {
 // toggleCollectedSongs 在后台收集目标的歌曲，收集落到主线程后切换它们在播放
 // 列表中的状态。是否切换按那一刻的播放列表计算，遍历还在跑时再次按键仍然
 // 再次切换，不丢按键。状态行在按键时清空，与同步切换一致。
-func (o *Media) toggleCollectedSongs(targets []toggleTarget, source songSource) {
+func (o *Media) toggleCollectedSongs(targets []toggleTarget, source songSource, sources map[string]songSource) {
 	o.status = ""
 	state := o.walkSortState()
 	o.app.goSafe("collect songs to toggle", func() {
 		paths := collectTargetSongs(targets, state)
 		o.app.enqueueAction(func() {
-			o.togglePaths(paths, source)
+			o.togglePaths(paths, source, sources)
 		})
 	})
 }
@@ -3774,7 +3796,7 @@ func (o *Media) toggleTracks(tracks []idxTrack, source songSource) {
 	for _, track := range tracks {
 		paths = append(paths, track.path)
 	}
-	o.togglePaths(paths, source)
+	o.togglePaths(paths, source, nil)
 }
 
 // togglePaths flips the playlist membership of a batch of paths: when every
@@ -3783,7 +3805,7 @@ func (o *Media) toggleTracks(tracks []idxTrack, source songSource) {
 //
 // togglePaths 切换一批路径在播放列表中的状态：全部在内则全部移出，
 // 否则追加缺失的路径。
-func (o *Media) togglePaths(paths []string, source songSource) {
+func (o *Media) togglePaths(paths []string, source songSource, sources map[string]songSource) {
 	o.status = ""
 	set := o.playlistSet()
 	allIn := len(paths) > 0
@@ -3793,31 +3815,48 @@ func (o *Media) togglePaths(paths []string, source songSource) {
 			break
 		}
 	}
-	updated := append([]string(nil), o.app.Playlist...)
+	sourceOf := func(path string) songSource {
+		if src, ok := sources[path]; ok {
+			return src
+		}
+		return source
+	}
+	levelSources := make(map[songSource]bool)
 	for _, path := range paths {
-		if allIn {
-			updated = removePaths(updated, []string{path})
+		if src := sourceOf(path); src != (songSource{}) {
+			levelSources[src] = true
+		}
+	}
+	drop := make(map[string]bool)
+	if allIn {
+		for _, path := range paths {
+			drop[path] = true
+		}
+		for _, path := range o.app.Playlist {
+			if src, ok := SongSourceFor(path); ok && levelSources[src] {
+				drop[path] = true
+			}
+		}
+	}
+	updated := make([]string, 0, len(o.app.Playlist))
+	for _, path := range o.app.Playlist {
+		if drop[path] {
 			continue
 		}
-		if !set[path] {
-			updated = append(updated, path)
-			RememberSongSource(path, source)
+		updated = append(updated, path)
+	}
+	if !allIn {
+		added := make(map[string]bool, len(paths))
+		for _, path := range paths {
+			if !set[path] && !added[path] {
+				updated = append(updated, path)
+				added[path] = true
+			}
+			RememberSongSource(path, sourceOf(path))
 		}
 	}
 	o.commitSelectionPlaylist(updated, len(paths) > 0 && !allIn)
-}
-
-// removePaths drops every listed path from a playlist copy.
-//
-// removePaths 从播放列表副本中删除列出的全部路径。
-func removePaths(playlist []string, paths []string) []string {
-	out := make([]string, 0, len(playlist))
-	for _, path := range playlist {
-		if !slices.Contains(paths, path) {
-			out = append(out, path)
-		}
-	}
-	return out
+	o.redraw()
 }
 
 // commitPlaylist publishes a new playlist and persists it.
