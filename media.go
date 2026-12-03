@@ -439,6 +439,7 @@ type Media struct {
 	artistAlbums   map[int64]*previewLoad
 	previewBusy    map[string]bool
 	savedLevels    []mediaLevel
+	searchLevels   []mediaLevel
 	searchQuery    string
 
 	// libCache, libDirs and libEngine are the whole-library index of the
@@ -1366,6 +1367,7 @@ func (o *Media) applyOfflineSwitch() {
 	o.searchInputPos = 0
 	o.searchSaved = nil
 	o.savedLevels = nil
+	o.searchLevels = nil
 	o.editMode = false
 	o.editSel = nil
 	o.editClip = editClipboard{}
@@ -1753,6 +1755,42 @@ func stepSelectable(level *mediaLevel, delta int) {
 	}
 }
 
+// editSelectable reports whether a row may hold the edit mode cursor. The
+// logout row, the loading row and the temporary locate row never may, so the
+// cursor never lands on a row the edit keys leave alone.
+//
+// editSelectable 报告一行是否可以放编辑模式光标。退出登录行、加载行与定位
+// 临时行永远不行，光标因此不会停在编辑键不处理的行上。
+func (o *Media) editSelectable(entry mediaEntry) bool {
+	switch entry.kind {
+	case mediaEntryAccount, mediaEntryLoading, mediaEntrySeparator:
+		return false
+	}
+	if o.tempLocate != nil && editEntryPart(entry) == editEntryPart(*o.tempLocate) {
+		return false
+	}
+	return true
+}
+
+// stepEditCursor moves the edit mode cursor one selectable row forward or
+// backward and wraps around, so the rows the edit mode never lands on are
+// skipped.
+//
+// stepEditCursor 把编辑模式光标向前或向后移到一行可选行并循环，
+// 编辑模式永不落上的行被跳过。
+func (o *Media) stepEditCursor(level *mediaLevel, delta int) {
+	n := len(level.entries)
+	if n == 0 {
+		return
+	}
+	for range n {
+		level.cursor = (level.cursor + delta + n) % n
+		if o.editSelectable(level.entries[level.cursor]) {
+			return
+		}
+	}
+}
+
 // clampSelectable keeps the cursor inside the rows and moves it forward off the
 // separator row.
 //
@@ -1813,33 +1851,51 @@ func (o *Media) startEditModeSearch() {
 	o.searchInputPos = len([]rune(level.filter))
 }
 
-// openOnlineSearch parks the tree and opens the online search screen with the
-// input active and an empty query, so every search starts fresh.
+// openOnlineSearch parks the tree and opens the online search screen. A search
+// the page kept from an earlier visit comes back with its query, its result
+// levels and the input carrying the query, so leaving the screen never loses
+// the search. Without a kept search the input opens with an empty query.
 //
-// openOnlineSearch 停放树并打开在线搜索屏，输入框激活且查询为空，
-// 每次搜索都从头开始。
+// openOnlineSearch 停放树并打开在线搜索屏。上次离开时保留的搜索带着查询、结果层
+// 与填好查询的输入框回来，离开搜索屏不会丢掉搜索。没有保留的搜索时输入框以
+// 空查询打开。
 func (o *Media) openOnlineSearch() {
-	o.searchQuery = ""
-	o.searchInputPos = 0
 	if o.view != onlineViewSearch {
 		o.savedLevels = o.levels
 		o.levels = nil
 	}
+	if len(o.searchLevels) > 0 {
+		o.levels = o.searchLevels
+		o.searchLevels = nil
+		o.searchMode = searchOnline
+		o.searchInputPos = len([]rune(o.searchQuery))
+		o.view = onlineViewSearch
+		return
+	}
+	o.searchQuery = ""
+	o.searchInputPos = 0
 	o.searchMode = searchOnline
 	o.view = onlineViewSearch
 }
 
 // exitSearchView restores the tree levels parked when the online search
 // opened, so the search screen never leaks the tree root beside its results.
-// The input, the query and the results are dropped, so the page comes back as
-// the plain tree.
+// The query and the result levels stay in the page until the next search or
+// the process end, so coming back shows the same search. Only the tree page
+// itself comes back now.
 //
 // exitSearchView 恢复在线搜索打开时停放的树层，搜索屏的结果旁永远不会露出树根层。
-// 输入、查询与结果一并丢弃，页面回到普通树。
+// 查询与结果层留在页面里，直到下次搜索或进程退出，回来时看到同一个搜索。
+// 当下回到的只是树页本身。
 func (o *Media) exitSearchView() {
+	if o.view == onlineViewSearch {
+		for i := 1; i < len(o.levels); i++ {
+			o.rememberBrowse(o.levels[i])
+		}
+		o.searchLevels = o.levels
+	}
 	o.view = onlineViewTree
 	o.searchMode = searchNone
-	o.searchQuery = ""
 	if o.savedLevels != nil {
 		o.levels = o.savedLevels
 		o.savedLevels = nil
@@ -2849,7 +2905,9 @@ func (o *Media) moveCursor(delta int) {
 	if len(level.entries) == 0 {
 		return
 	}
-	if level.isSearch || level.searchGroup {
+	if o.editMode {
+		o.stepEditCursor(level, delta)
+	} else if level.isSearch || level.searchGroup {
 		level.cursor = min(max(level.cursor+delta, 0), len(level.entries)-1)
 	} else if level.librarySearch {
 		stepSelectable(level, delta)
@@ -3081,8 +3139,7 @@ func (o *Media) escapeBack() bool {
 		return true
 	}
 	if o.view == onlineViewSearch {
-		if len(o.levels) > 1 {
-			o.levels = o.levels[:len(o.levels)-1]
+		if o.popLevel() {
 			return true
 		}
 		o.exitSearchView()
@@ -3118,9 +3175,7 @@ func (o *Media) escapeBack() bool {
 // 离开搜索屏只用 esc 与 tab。
 func (o *Media) navExitDir() {
 	if o.view == onlineViewSearch {
-		if len(o.levels) > 1 {
-			o.levels = o.levels[:len(o.levels)-1]
-		}
+		o.popLevel()
 		return
 	}
 	if o.offlineLibrary() && len(o.levels) > 0 && o.currentLevel().librarySearch {
@@ -3503,6 +3558,11 @@ func (o *Media) replacePlaylistWith(entries []mediaEntry, source songSource) {
 func (o *Media) selectAdvance() {
 	level := o.currentLevel()
 	if len(level.entries) == 0 {
+		return
+	}
+	if o.editMode {
+		o.stepEditCursor(level, 1)
+		o.prefetchPreview()
 		return
 	}
 	if o.offlineLibrary() {

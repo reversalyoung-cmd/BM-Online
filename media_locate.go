@@ -101,17 +101,33 @@ func (o *Media) locateSong(path string) {
 // moveCursorToLiked 把光标停在「我喜欢的音乐」行上，按一次粘贴键即可把复制的
 // 歌收藏进去。没有该行的会话把光标留在临时行上。
 func (o *Media) moveCursorToLiked() {
-	liked := o.index.LikedPlaylist()
-	if liked == nil {
-		return
-	}
 	level := o.currentLevel()
-	for i, entry := range level.entries {
-		if entry.kind == mediaEntryPlaylist && entry.trackID == liked.id {
-			level.cursor = i
-			return
+	if liked := o.index.LikedPlaylist(); liked != nil {
+		for i, entry := range level.entries {
+			if entry.kind == mediaEntryPlaylist && entry.trackID == liked.id {
+				level.cursor = i
+				return
+			}
 		}
 	}
+	o.moveEditCursorToStart(level)
+}
+
+// moveEditCursorToStart parks the edit mode cursor on the first selectable row
+// when the row it wants is absent, so a session without My Liked Music starts
+// on a row the edit keys act on instead of the temporary locate row.
+//
+// moveEditCursorToStart 在目标行缺失时把编辑模式光标停到第一行可选行，
+// 没有「我喜欢的音乐」的会话从编辑键能处理的行开始，不停在定位临时行。
+func (o *Media) moveEditCursorToStart(level *mediaLevel) {
+	if len(level.entries) == 0 {
+		return
+	}
+	level.cursor = 0
+	if o.editSelectable(level.entries[0]) {
+		return
+	}
+	o.stepEditCursor(level, 1)
 }
 
 // showTempLocate lands the tree on the root with one temporary row for a song

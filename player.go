@@ -54,6 +54,7 @@ type PlayerPage struct {
 	layoutIndicatorTicks                  int
 	overrideLayout                        LayoutType // Override layout (-1=none). / 覆盖布局（-1=无）。
 	showLyrics                            bool
+	forceLyrics                           bool
 	showTrans                             bool
 	coverCacheFile                        string
 	lyrics                                playerLyrics
@@ -127,7 +128,7 @@ func (p *PlayerPage) UpdateSong(songPath string) {
 	} else {
 		p.armCoverHoldTimer()
 	}
-	if p.lyricsVisible() && songPath != "" {
+	if p.lyricsRequested() && songPath != "" {
 		p.loadLyricsFor(songPath)
 	}
 }
@@ -165,19 +166,39 @@ func (p *PlayerPage) armCoverHoldTimer() {
 //
 // ensureLyrics 在面板先于需要打开时加载当前歌曲的歌词。
 func (p *PlayerPage) ensureLyrics() {
-	if p.lyricsVisible() && p.lyrics.state == lyricsIdle && p.flacPath != "" {
+	if p.lyricsRequested() && p.lyrics.state == lyricsIdle && p.flacPath != "" {
 		p.loadLyricsFor(p.flacPath)
 	}
 }
 
-// lyricsVisible reports whether the lyric panel belongs on screen: the user
-// turned it on and the session is not the offline-only player, which has no
-// lyric panel the way the original BM does not.
+// lyricsRequested reports whether the page should load lyrics: the user
+// turned the panel on and the session is not the offline-only player. Loading
+// follows the switch alone, so a track without lyrics never stops the next
+// track from loading its own.
 //
-// lyricsVisible 报告歌词面板是否应该上屏：用户已打开它，且会话不是纯离线
-// 播放器——原版 BM 没有歌词面板。
-func (p *PlayerPage) lyricsVisible() bool {
+// lyricsRequested 报告页面是否应加载歌词：用户已打开面板，且会话不是纯离线
+// 播放器。加载只看开关，没有歌词的曲子不会让下一首停止加载。
+func (p *PlayerPage) lyricsRequested() bool {
 	return p.showLyrics && (p.app == nil || !p.app.offlineMode)
+}
+
+// lyricsVisible reports whether the lyric panel belongs on screen. A track
+// without lyrics and an instrumental one both hide it by default, so the page
+// falls back to the song info; the panel returns by itself with the next track
+// that has words. Turning the panel on by hand forces it open for the current
+// track, and the next track decides again.
+//
+// lyricsVisible 报告歌词面板是否应该上屏。没有歌词的曲子与纯音乐默认收起面板，
+// 页面回落到歌名信息；切回有歌词的曲子时面板自动回来。手动打开面板会在当前
+// 曲子上强制显示，下一首重新判断。
+func (p *PlayerPage) lyricsVisible() bool {
+	if !p.lyricsRequested() {
+		return false
+	}
+	if p.forceLyrics {
+		return true
+	}
+	return p.lyrics.state != lyricsNone && p.lyrics.state != lyricsPure
 }
 
 // applyOfflineLyrics drops the lyric panel when the session turns offline and
@@ -337,11 +358,15 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 			needsRedraw = false
 			return nil, false, nil
 		}
-		p.showLyrics = !p.showLyrics
-		SaveLyricsOpen(p.showLyrics)
-		if p.showLyrics {
+		if p.lyricsVisible() {
+			p.showLyrics = false
+			p.forceLyrics = false
+		} else {
+			p.showLyrics = true
+			p.forceLyrics = true
 			p.ensureLyrics()
 		}
+		SaveLyricsOpen(p.showLyrics)
 		// The lyric panel changes the shape of the text block, so the partial
 		// text refresh would leave the old rows on screen.
 		//

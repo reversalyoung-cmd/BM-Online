@@ -19,12 +19,15 @@ type LyricLine struct {
 }
 
 // Lyrics is a parsed lyric document. Synced reports whether the rows carry
-// timestamps that can follow playback.
+// timestamps that can follow playback, and Pure reports an instrumental track
+// whose document holds no words.
 //
-// Lyrics 是解析后的歌词文档。Synced 报告各行是否带可跟随播放的时间戳。
+// Lyrics 是解析后的歌词文档。Synced 报告各行是否带可跟随播放的时间戳，
+// Pure 报告没有填词的纯音乐。
 type Lyrics struct {
 	Lines  []LyricLine
 	Synced bool
+	Pure   bool
 }
 
 // lrcTimePattern matches one LRC time tag with an optional fraction of one to
@@ -49,11 +52,69 @@ func (c *Client) SongLyrics(id int64) (Lyrics, error) {
 	lrc := nestedLyric(body, "lrc")
 	trans := nestedLyric(body, "tlyric")
 	doc := ParseLyric(lrc, trans)
-	if len(doc.Lines) == 0 {
-		return Lyrics{}, ErrNoLyrics
+	nolyric, _ := body["nolyric"].(bool)
+	if len(doc.Lines) > 0 {
+		if InstrumentalLines(doc.Lines) {
+			return Lyrics{Pure: true}, nil
+		}
+		return doc, nil
 	}
-	return doc, nil
+	if nolyric {
+		return Lyrics{Pure: true}, nil
+	}
+	return Lyrics{}, ErrNoLyrics
 }
+
+// InstrumentalLines reports whether a document is the credit block of an
+// instrumental track: every row is blank, a credit line or the notice, with at
+// least one notice. A real lyric row anywhere keeps the document as lyrics.
+// The cached documents carry no pure flag, so the player runs the same test on
+// them when they load.
+//
+// InstrumentalLines 报告文档是否是纯音乐的制作信息块：每行都是空行、
+// 制作信息行或纯音乐提示，且至少有一行提示。任何一行真实歌词都让文档
+// 保持为歌词。缓存文档不带纯音乐标记，播放页加载它们时跑同一个判断。
+func InstrumentalLines(lines []LyricLine) bool {
+	notice := false
+	for _, line := range lines {
+		text := strings.TrimSpace(line.Text)
+		if text == "" {
+			continue
+		}
+		if isInstrumentalNotice(text) {
+			notice = true
+			continue
+		}
+		if !creditLinePattern.MatchString(text) {
+			return false
+		}
+	}
+	return notice
+}
+
+// creditLinePattern matches one production credit row like "作曲 : Name" or
+// "编曲：Name". The label stays short, so a lyric row that happens to hold a
+// colon rarely matches.
+//
+// creditLinePattern 匹配一行制作信息，例如「作曲 : 某某」或「编曲：某某」。
+// 标签保持短，偶然带冒号的歌词行很少匹配。
+var creditLinePattern = regexp.MustCompile(`^[^:：]{1,16}\s*[:：]\s*\S`)
+
+// isInstrumentalNotice reports whether one row is NetEase's notice for a track
+// without lyrics, whatever punctuation or spacing it uses.
+//
+// isInstrumentalNotice 报告一行是否是网易云给没有填词的曲子的提示，
+// 不论标点与空格如何写。
+func isInstrumentalNotice(text string) bool {
+	compact := noticeStrip.Replace(strings.ToLower(text))
+	return compact == "纯音乐" || compact == "纯音乐请欣赏"
+}
+
+// noticeStrip removes the punctuation and spacing the instrumental notice may
+// carry, so the comparison sees only its words.
+//
+// noticeStrip 去掉纯音乐提示可能带的标点与空格，比较时只看文字。
+var noticeStrip = strings.NewReplacer(" ", "", "\t", "", "，", "", ",", "", "。", "", ".", "")
 
 // ErrNoLyrics reports that a song has no lyric document at all.
 //

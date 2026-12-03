@@ -28,6 +28,7 @@ const (
 	lyricsIdle = iota
 	lyricsLoading
 	lyricsNone
+	lyricsPure
 	lyricsReady
 )
 
@@ -215,6 +216,8 @@ func (p *PlayerPage) drawLyricsWindow(top, height, centerCol, maxTextWidth int, 
 	switch {
 	case p.lyrics.state == lyricsLoading:
 		rows = []lyricRow{{text: uiText("Loading lyrics...", "歌词加载中...")}}
+	case p.lyrics.state == lyricsPure:
+		rows = []lyricRow{{text: uiText("Instrumental", "纯音乐")}}
 	case p.lyrics.state == lyricsNone || len(rows) == 0:
 		rows = []lyricRow{{text: uiText("No lyrics", "暂无歌词")}}
 	default:
@@ -528,6 +531,7 @@ func saveCachedLyrics(id int64, doc ncm.Lyrics) {
 func (p *PlayerPage) loadLyricsFor(songPath string) {
 	p.lyrics.gen++
 	gen := p.lyrics.gen
+	p.forceLyrics = false
 	p.lyrics.state = lyricsLoading
 	p.lyrics.lines = nil
 	seconds := 0
@@ -544,17 +548,25 @@ func (p *PlayerPage) loadLyricsFor(songPath string) {
 		} else {
 			doc, _ = p.app.loadLocalLyrics(songPath, seconds)
 		}
+		if len(doc.Lines) > 0 {
+			doc.Pure = ncm.InstrumentalLines(doc.Lines)
+		}
 		p.app.enqueueAction(func() {
 			if p.lyrics.gen != gen {
 				return
 			}
-			if err != nil || len(doc.Lines) == 0 {
+			switch {
+			case err != nil:
 				p.lyrics.state = lyricsNone
-				return
+			case doc.Pure:
+				p.lyrics.state = lyricsPure
+			case len(doc.Lines) == 0:
+				p.lyrics.state = lyricsNone
+			default:
+				p.lyrics.state = lyricsReady
+				p.lyrics.lines = doc.Lines
+				p.lyrics.synced = doc.Synced
 			}
-			p.lyrics.state = lyricsReady
-			p.lyrics.lines = doc.Lines
-			p.lyrics.synced = doc.Synced
 			p.app.refreshCurrentView()
 		})
 	})
@@ -568,6 +580,7 @@ func (p *PlayerPage) loadLyricsFor(songPath string) {
 // 无网络时只认缓存，不发请求。
 func (a *App) loadSongLyrics(song ncm.SongItem) (ncm.Lyrics, error) {
 	if doc, ok := loadCachedLyrics(song.ID); ok {
+		doc.Pure = ncm.InstrumentalLines(doc.Lines)
 		return doc, nil
 	}
 	if a.offlineModeBg.Load() {

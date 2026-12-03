@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -421,10 +422,30 @@ func (a *App) leaveOfflineSession() {
 	a.dropOfflineArchive()
 	a.setPlaylist(playlist)
 	SavePlaylist(a.Playlist, a.LibraryPath)
-	if songPath == "" || !slices.Contains(a.Playlist, songPath) {
-		return
+	if start, ok := a.restoredStartPath(songPath); ok {
+		a.PlaySongWithSwitchAndRender(start, false, false)
 	}
-	a.PlaySongWithSwitchAndRender(songPath, false, false)
+}
+
+// restoredStartPath picks the song that continues a restored session. The
+// archived song wins while the list still holds it. Without one the first
+// entry starts when the player is empty and the session remembers the last
+// song, so a restore that missed the song does not leave the player silent.
+//
+// restoredStartPath 选出恢复会话后继续播放的歌曲。存档的歌曲仍在列表里时
+// 优先用它。没有存档歌曲时，若播放器为空且会话记忆着上次的歌曲，从第一首
+// 开始，避免恢复后播放器空着不出声。
+func (a *App) restoredStartPath(songPath string) (string, bool) {
+	if songPath != "" && slices.Contains(a.Playlist, songPath) {
+		return songPath, true
+	}
+	if a.player != nil || len(a.Playlist) == 0 || GlobalConfig.App.SessionMemory < 3 {
+		return "", false
+	}
+	if a.playMode == 2 {
+		return a.Playlist[rand.Intn(len(a.Playlist))], true
+	}
+	return a.Playlist[0], true
 }
 
 // dropOfflineArchive invalidates the archive: the offline playlist becomes the
@@ -455,7 +476,12 @@ func (a *App) beginOfflineAtStartup() {
 		a.offlineArchiveSong = songPath
 	} else {
 		a.offlineArchive = slices.Clone(a.Playlist)
-		SaveOfflineArchive(a.offlineArchive, "", a.LibraryPath)
+		songPath := ""
+		if current, err := LoadCurrentSong(a.LibraryPath); err == nil && current != "" && slices.Contains(a.offlineArchive, current) {
+			songPath = current
+		}
+		a.offlineArchiveSong = songPath
+		SaveOfflineArchive(a.offlineArchive, songPath, a.LibraryPath)
 	}
 	a.offlineArchiveOn = true
 	offlineArchiveHold.Store(true)

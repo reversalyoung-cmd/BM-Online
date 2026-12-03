@@ -515,12 +515,9 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	for i := firstNav; i <= last; i++ {
 		content := o.columnContentWidth(cols[i], pads[i])
 		width := max(content, navW)
-		limit := navCap
-		switch {
-		case cols[i].accountList:
+		limit := max(navCap, w/2)
+		if cols[i].accountList {
 			limit = max(navCap, w/3)
-		case i == last:
-			limit = max(navCap, w/2)
 		}
 		if i == rootIdx {
 			width = max(min(content, max(rootW, 3)), 3)
@@ -615,22 +612,40 @@ func autoNavWidth(w int) int {
 	return max(navW, w/5)
 }
 
-// planAutoGroup places the navigation columns of the auto layout. The current
-// column takes its content width, its parent keeps one slot beside it, and the
-// ancestor columns join from the right only while the group still ends before
-// the middle of the screen. A current column that cannot keep its parent shows
-// alone with all the room. When any column gives way the group slides right so
-// the current column ends near the middle; the group never starts left of
-// baseX.
+// planAutoGroup places the navigation columns of the auto layout. When the
+// whole group fits the available room every column keeps its width and the
+// group starts at baseX, so the layout never folds a column or slides while
+// the screen holds everything. A group that does not fit gives way as before:
+// the current column takes its content width, its parent keeps one slot beside
+// it, and the ancestor columns join from the right only while the group still
+// ends before the middle of the screen. A current column that cannot keep its
+// parent shows alone with all the room. When any column gives way the group
+// slides right so the current column ends near the middle; the group never
+// starts left of baseX.
 //
-// planAutoGroup 排布 auto 布局的导航列。当前列取内容宽度，父列保留旁边一个
-// 列位，祖先列从右往左加入，直到整组列越过屏幕中部为止。当前列放不下父列时
-// 单独占满可用宽度。任何列让位时整组向右滑动，使当前列落在中部附近；
-// 组的左缘不早于 baseX。
+// planAutoGroup 排布 auto 布局的导航列。整组列放得下时每列保持宽度、整组从
+// baseX 开始，屏幕装得下时布局从不折叠列或滑动。放不下的整组按原规则让位：
+// 当前列取内容宽度，父列保留旁边一个列位，祖先列从右往左加入，直到整组列
+// 越过屏幕中部为止。当前列放不下父列时单独占满可用宽度。任何列让位时整组
+// 向右滑动，使当前列落在中部附近；组的左缘不早于 baseX。
 func planAutoGroup(full []int, first, last, baseX, avail, mid, minWidth int) ([]bool, []int, int) {
 	widths := make([]int, len(full))
 	kept := make([]bool, len(full))
 	room := max(avail-(baseX-1), 1)
+	total := 0
+	for i := first; i <= last; i++ {
+		if i > first {
+			total++
+		}
+		total += max(full[i], 1)
+	}
+	if total <= room {
+		for i := first; i <= last; i++ {
+			widths[i] = max(full[i], 1)
+			kept[i] = true
+		}
+		return kept, widths, baseX
+	}
 	parentBudget := 0
 	if last > first {
 		parentBudget = full[last-1] + 1
@@ -863,10 +878,7 @@ func (o *Media) renderColumns(w, listTop, listHeight int, set map[string]bool) s
 
 	gaps := make([]int, 0, len(geoms))
 	if !offline {
-		for i, geom := range geoms {
-			if i == last && preview == nil {
-				continue
-			}
+		for _, geom := range geoms {
 			gaps = append(gaps, geom.x+geom.width)
 		}
 	}
@@ -899,18 +911,13 @@ func (o *Media) renderColumns(w, listTop, listHeight int, set map[string]bool) s
 				fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[90m%s\x1b[0m", y, geoms[i].x, strings.Repeat("─", max(end-geoms[i].x+1, 1)))
 			}
 		}
-		spills := make([]int, len(geoms))
 		previewSpill := 0
-		if !o.pickMode && !offline {
-			if preview == nil {
-				spills[last] = max(w-1-geoms[last].x-geoms[last].width, 0)
-			} else {
-				previewSpill = max(w-1-preview.x-preview.width, 0)
-			}
+		if !o.pickMode && !offline && preview != nil {
+			previewSpill = max(w-1-preview.x-preview.width, 0)
 		}
 		for i := range geoms {
 			gutter := !offline && (i == 0 || geoms[i].root)
-			buf.WriteString(o.drawMediaRow(geoms[i], row, listTop, i != last, gutter, set, listHeight, spills[i]))
+			buf.WriteString(o.drawMediaRow(geoms[i], row, listTop, i != last, gutter, set, listHeight, 0))
 		}
 		if preview != nil {
 			buf.WriteString(o.drawMediaRow(*preview, row, listTop, true, false, set, listHeight, previewSpill))
@@ -959,17 +966,16 @@ func mediaEntryRow(col mediaLevel, row, listHeight int) int {
 // keep a blank gutter on their left, so the cursor box reaches left of the
 // icon: the tree root on the tree screen and the picker root next to the
 // search scope. The gutter never changes columns, so no row shifts while the
-// cursor walks the tree. The overflow budget lets a name run past the column
-// edge wherever no divider stands: the rightmost column without a preview
-// and the right edge of the preview itself. A name never covers a divider,
-// in the browse mode and in the playlist edit mode alike. The picker keeps
-// the column edge.
+// cursor walks the tree. The overflow budget only the preview column gets lets
+// its names run to the right edge of the screen, where no divider stands. A
+// name never covers a divider, in the browse mode and in the playlist edit
+// mode alike. The picker keeps the column edge.
 //
 // drawMediaRow 绘制列中的一个可见行。根列的行在左侧留出空白，
 // 使白色框向左盖过图标：树屏是树根列，搜索范围列旁是选择器根列。
-// 留白不随光标换列，光标在树里移动时行不平移。溢出预算让名字在没有
-// 分隔线的列边越过列边：无预览的最右列与预览列本身的右缘。
-// 名字永不盖分隔线，浏览模式与歌单编辑模式一致。选择器守住列边。
+// 留白不随光标换列，光标在树里移动时行不平移。只有预览列拿溢出预算，
+// 名字可以铺到没有分隔线的屏幕右缘。名字永不盖分隔线，
+// 浏览模式与歌单编辑模式一致。选择器守住列边。
 func (o *Media) drawMediaRow(geom mediaGeometry, row, listTop int, dim, gutter bool, set map[string]bool, listHeight, overflow int) string {
 	col := geom.col
 	idx := mediaEntryRow(col, row, listHeight)

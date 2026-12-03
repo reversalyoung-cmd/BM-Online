@@ -125,10 +125,26 @@ func (o *Media) enterEditMode() {
 		o.setStatus(uiText("The playlist edit mode opens on the tree view only", "歌单编辑模式只在树视图打开"))
 		return
 	}
-	o.currentLevel()
 	o.editMode = true
 	o.editSel = make(map[string]bool)
+	o.landEditCursor(o.currentLevel())
 	o.redraw()
+}
+
+// landEditCursor moves the cursor off the rows the edit mode never acts on
+// when the mode opens on one of them, so entering on the logout row lands on
+// the first row the edit keys handle.
+//
+// landEditCursor 在编辑模式停在不处理的行上时把光标移开，从退出登录行进入
+// 编辑模式会落在第一行编辑键能处理的行上。
+func (o *Media) landEditCursor(level *mediaLevel) {
+	if len(level.entries) == 0 {
+		return
+	}
+	switch level.entries[level.cursor].kind {
+	case mediaEntryAccount, mediaEntryLoading:
+		o.stepEditCursor(level, 1)
+	}
 }
 
 // exitEditMode leaves the playlist edit mode, drops the clipboard and cancels
@@ -433,7 +449,7 @@ func (o *Media) editToggleSelectAll() {
 		return
 	}
 	for _, entry := range level.entries {
-		if entry.kind == mediaEntryLoading {
+		if !o.editSelectable(entry) {
 			continue
 		}
 		o.editSel[editMarkKey(*level, entry)] = true
