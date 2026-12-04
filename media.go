@@ -489,11 +489,13 @@ type Media struct {
 	editSel  map[string]bool
 	editClip editClipboard
 
-	// editCopyAt is when the copy information prefix opened. A zero value
-	// means no prefix is waiting for its second key.
+	// editCopyAt and editSearchAt are when the copy and the search prefixes
+	// opened. A zero value means that prefix waits for no second key.
 	//
-	// editCopyAt 是复制信息前缀打开的时刻。零值表示没有前缀在等第二个键。
-	editCopyAt time.Time
+	// editCopyAt 与 editSearchAt 是复制前缀与搜索前缀打开的时刻。
+	// 零值表示该前缀没有在等第二个键。
+	editCopyAt   time.Time
+	editSearchAt time.Time
 
 	// tempLocate is the temporary root row of the song the locate landed on.
 	//

@@ -283,7 +283,7 @@ Playlist and history entries for online songs use placeholder paths under `~/.ca
 | `Enter` | Run the entry: a song joins the playlist and plays, a playlist folder replaces the playlist and starts playing without opening the song list. Shuffle mode picks the starting song at random |
 | `Space` | Add the song to the playlist and move one row down |
 | `E` | Toggle selection of all items |
-| `F` / `/` | Filter the current level; open the online search on the root |
+| `/` | Filter the current level; open the online search on the root |
 | `,` | Cycle the sort mode |
 | `.` | Cycle the song name display mode |
 | `Ctrl+E` / `Shift+E` / `Alt+X` / `Ctrl+Y` | Open the playlist edit mode |
@@ -312,7 +312,11 @@ Open it from the Media page. The screen matches yazi: the left column is the par
 | `C` `N` | Copy the name: the song title, the file name or the folder name |
 | `C` `S` | Copy the artist, the album artist on an album row |
 | `C` `D` | Copy the album, the album name on an album row |
-| `C` `F` | Search the song and the artist of the row together |
+| `F` | Open the search prefix, the second key within 120 seconds |
+| `F` `C` | Search the id of a song, playlist, album or artist row |
+| `F` `N` | Search the song title |
+| `F` `S` | Search the artist |
+| `F` `D` | Search the album |
 
 Warning: deleting local files and local directories removes them from the disk. They cannot be recovered.
 
@@ -320,7 +324,8 @@ Notes:
 
 - Without marks, copy, cut and delete act on the cursor row.
 - Copy information acts on the cursor row only and always writes to the system clipboard. A row without that information reports it as missing, and a system without a clipboard tool reports the tool as unavailable.
-- The exit key leaves the edit mode while the copy prefix waits and drops the prefix with it.
+- The first exit key press cancels the copy or the search prefix; a second one leaves the edit mode.
+- The search prefix leaves the edit mode only when it runs a search, opens the search screen on the matching scope and drops a kept search from an earlier visit.
 - A pasted song joins the playlist. A cut paste also removes it from the source playlist.
 - A playlist never pastes into a playlist and the root level accepts no paste. A playlist only pastes into `Local Music`, which downloads it.
 - Local files and local directories pasted into a local directory move on a cut and hard link on a copy. Several folders share one file and a refused link falls back to a copy.

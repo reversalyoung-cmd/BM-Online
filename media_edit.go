@@ -157,6 +157,7 @@ func (o *Media) exitEditMode() {
 	o.editSel = nil
 	o.editClip = editClipboard{}
 	o.clearEditCopy()
+	o.clearEditSearch()
 	o.cancelCreate()
 	o.clearTempLocate()
 	o.searchMode = searchNone
@@ -210,6 +211,9 @@ func (o *Media) handleEditKey(key rune) {
 		switch {
 		case IsKey(key, edit.Exit):
 			o.clearEditCopy()
+			o.setStatus(uiText("Copy cancelled", "复制已取消"))
+			o.redraw()
+			return
 		case time.Since(o.editCopyAt) > editCopyWindow:
 			o.clearEditCopy()
 			o.setStatus(uiText("Copy cancelled", "复制已取消"))
@@ -225,11 +229,34 @@ func (o *Media) handleEditKey(key rune) {
 		case IsKey(key, edit.CopyAlbum):
 			o.copyCursorInfo(copyFieldAlbum)
 			return
-		case IsKey(key, edit.CopySearch):
-			o.searchCursorSong()
-			return
 		default:
 			o.clearEditCopy()
+		}
+	}
+	if o.editSearchWaiting() {
+		switch {
+		case IsKey(key, edit.Exit):
+			o.clearEditSearch()
+			o.setStatus(uiText("Search cancelled", "搜索已取消"))
+			o.redraw()
+			return
+		case time.Since(o.editSearchAt) > editCopyWindow:
+			o.clearEditSearch()
+			o.setStatus(uiText("Search cancelled", "搜索已取消"))
+		case IsKey(key, edit.SearchID):
+			o.searchCursorInfo(searchFieldID)
+			return
+		case IsKey(key, edit.SearchName):
+			o.searchCursorInfo(searchFieldName)
+			return
+		case IsKey(key, edit.SearchArtist):
+			o.searchCursorInfo(searchFieldArtist)
+			return
+		case IsKey(key, edit.SearchAlbum):
+			o.searchCursorInfo(searchFieldAlbum)
+			return
+		default:
+			o.clearEditSearch()
 		}
 	}
 	switch {
@@ -237,6 +264,8 @@ func (o *Media) handleEditKey(key rune) {
 		o.exitEditMode()
 	case IsKey(key, edit.CopyInfo):
 		o.openEditCopy()
+	case IsKey(key, edit.SearchInfo):
+		o.openEditSearch()
 	case IsKey(key, edit.Cut):
 		o.editMark(true)
 	case IsKey(key, edit.Copy):
@@ -300,7 +329,8 @@ func (o *Media) editCopyWaiting() bool {
 // openEditCopy 打开复制信息前缀并提示它接受哪些键。
 func (o *Media) openEditCopy() {
 	o.editCopyAt = time.Now()
-	o.setStatus(uiText("Copy c path or id, n name, s artist, d album, f search", "复制 c 路径或 id，n 名字，s 歌手，d 专辑，f 搜索"))
+	o.editSearchAt = time.Time{}
+	o.setStatus(uiText("Copy c path or id, n name, s artist, d album", "复制 c 路径或 id，n 名字，s 歌手，d 专辑"))
 }
 
 // clearEditCopy drops the copy information prefix.
@@ -341,15 +371,49 @@ func (o *Media) copyCursorInfo(field int) {
 	o.redraw()
 }
 
-// searchCursorSong runs one online search for the song and the artist of the
-// row under the cursor. The search opens the online search screen on the song
-// scope with the words of the row as the query, so a playlist can be found
-// again from one song.
+// searchField selects one piece of information the search prefix acts on.
 //
-// searchCursorSong 用光标行的歌名与歌手发起一次在线搜索。搜索在歌曲范围打开
-// 在线搜索屏，查询词取自该行，找歌单时可以从一首歌找起。
-func (o *Media) searchCursorSong() {
-	o.clearEditCopy()
+// searchField 选择搜索前缀要处理的一项信息。
+const (
+	searchFieldID = iota
+	searchFieldName
+	searchFieldArtist
+	searchFieldAlbum
+)
+
+// editSearchWaiting reports whether the search prefix waits for its second
+// key.
+//
+// editSearchWaiting 报告搜索前缀是否在等第二个键。
+func (o *Media) editSearchWaiting() bool {
+	return !o.editSearchAt.IsZero()
+}
+
+// openEditSearch opens the search prefix and names the keys it takes.
+//
+// openEditSearch 打开搜索前缀并提示它接受哪些键。
+func (o *Media) openEditSearch() {
+	o.editCopyAt = time.Time{}
+	o.editSearchAt = time.Now()
+	o.setStatus(uiText("Search c id, n name, s artist, d album", "搜索 c id，n 歌名，s 歌手，d 专辑"))
+}
+
+// clearEditSearch drops the search prefix.
+//
+// clearEditSearch 丢弃搜索前缀。
+func (o *Media) clearEditSearch() {
+	o.editSearchAt = time.Time{}
+}
+
+// searchCursorInfo runs one online search for one piece of information of the
+// row under the cursor. The scope follows the information: a name searches the
+// songs, an artist the artists and an album the albums. Rows without that
+// information report it as missing.
+//
+// searchCursorInfo 用光标行的一项信息发起一次在线搜索。范围跟随信息类型：
+// 歌名搜歌曲，歌手搜歌手，专辑搜专辑。行没有这项信息时报告缺失。
+func (o *Media) searchCursorInfo(field int) {
+	o.clearEditSearch()
 	if o.offlineLibrary() {
 		o.setStatus(uiText("Search needs a network connection", "搜索需要联网"))
 		o.redraw()
@@ -361,48 +425,89 @@ func (o *Media) searchCursorSong() {
 		o.redraw()
 		return
 	}
-	query := searchQueryForEntry(entry)
-	if query == "" {
+	query, scope, ok := searchValueForEntry(entry, field)
+	if !ok || query == "" {
 		o.setStatus(uiText("That information is missing", "该信息缺失"))
 		o.redraw()
 		return
 	}
-	o.runSearchFor(query)
+	o.runSearchFor(query, scope)
 }
 
-// searchQueryForEntry builds the query of one row: the song title followed by
-// the artist. Rows without a title report an empty query.
+// searchValueForEntry returns the query and the scope of one piece of
+// information of a row. It reports false when the row has no such value.
 //
-// searchQueryForEntry 构造一行的查询词：歌名在前，歌手在后。
-// 没有歌名的行返回空查询。
-func searchQueryForEntry(entry mediaEntry) string {
-	var title, artist string
+// searchValueForEntry 返回一行某项信息的查询词与搜索范围。
+// 该行没有这项取值时报告 false。
+func searchValueForEntry(entry mediaEntry, field int) (string, int, bool) {
 	switch entry.kind {
 	case mediaEntrySong:
-		title, artist = entry.track.title, entry.track.artists
+		switch field {
+		case searchFieldID:
+			if entry.track.id == 0 {
+				return "", 0, false
+			}
+			return strconv.FormatInt(entry.track.id, 10), searchCatSongs, true
+		case searchFieldName:
+			return entry.track.title, searchCatSongs, entry.track.title != ""
+		case searchFieldArtist:
+			return entry.track.artists, searchCatArtists, entry.track.artists != ""
+		case searchFieldAlbum:
+			return entry.track.album, searchCatAlbums, entry.track.album != ""
+		}
 	case mediaEntryLocalFile:
-		if a, t, _, ok := songNameParts(entry.name); ok {
-			title, artist = t, a
-		} else {
-			title = strings.TrimSuffix(entry.name, nameExt(entry.name))
+		switch field {
+		case searchFieldName:
+			if _, title, _, ok := songNameParts(entry.name); ok {
+				return title, searchCatSongs, true
+			}
+			title := strings.TrimSuffix(entry.name, nameExt(entry.name))
+			return title, searchCatSongs, title != ""
+		case searchFieldArtist:
+			artist, _, _, ok := songNameParts(entry.name)
+			return artist, searchCatArtists, ok && artist != ""
+		}
+	case mediaEntryPlaylist:
+		if field == searchFieldID && entry.trackID != 0 {
+			return strconv.FormatInt(entry.trackID, 10), searchCatPlaylists, true
+		}
+	case mediaEntryAlbum:
+		switch field {
+		case searchFieldID:
+			if entry.trackID == 0 {
+				return "", 0, false
+			}
+			return strconv.FormatInt(entry.trackID, 10), searchCatAlbums, true
+		case searchFieldName, searchFieldAlbum:
+			return entry.name, searchCatAlbums, entry.name != ""
+		case searchFieldArtist:
+			return entry.sub, searchCatArtists, entry.sub != ""
+		}
+	case mediaEntryArtist:
+		switch field {
+		case searchFieldID:
+			if entry.trackID == 0 {
+				return "", 0, false
+			}
+			return strconv.FormatInt(entry.trackID, 10), searchCatArtists, true
+		case searchFieldName, searchFieldArtist:
+			return entry.name, searchCatArtists, entry.name != ""
 		}
 	}
-	title = strings.TrimSpace(title)
-	artist = strings.TrimSpace(artist)
-	return strings.TrimSpace(strings.TrimSpace(title + " " + artist))
+	return "", 0, false
 }
 
 // runSearchFor leaves the edit mode and runs one online search for the query
-// on the song scope. A kept search from an earlier visit is dropped, so this
+// on the given scope. A kept search from an earlier visit is dropped, so this
 // search shows its own results.
 //
-// runSearchFor 退出编辑模式并在歌曲范围发起一次在线搜索。上次保留的搜索被
+// runSearchFor 退出编辑模式并在指定范围发起一次在线搜索。上次保留的搜索被
 // 丢弃，这次搜索显示自己的结果。
-func (o *Media) runSearchFor(query string) {
+func (o *Media) runSearchFor(query string, scope int) {
 	o.exitEditMode()
 	o.searchLevels = nil
 	o.openOnlineSearch()
-	o.searchType = searchCatSongs
+	o.searchType = scope
 	o.searchQuery = query
 	o.searchInputPos = len([]rune(query))
 	o.searchMode = searchNone

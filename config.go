@@ -225,20 +225,24 @@ type SearchModeKeymap struct {
 //
 // EditModeKeymap 保存歌单编辑模式特有的按键绑定。
 type EditModeKeymap struct {
-	Exit       Key `toml:"Exit"`
-	Cut        Key `toml:"Cut"`
-	Copy       Key `toml:"Copy"`
-	Paste      Key `toml:"Paste"`
-	Select     Key `toml:"Select"`
-	SelectAll  Key `toml:"SelectAll"`
-	Delete     Key `toml:"Delete"`
-	Create     Key `toml:"Create"`
-	CopyInfo   Key `toml:"CopyInfo"`
-	CopyID     Key `toml:"CopyID"`
-	CopyName   Key `toml:"CopyName"`
-	CopyArtist Key `toml:"CopyArtist"`
-	CopyAlbum  Key `toml:"CopyAlbum"`
-	CopySearch Key `toml:"CopySearch"`
+	Exit         Key `toml:"Exit"`
+	Cut          Key `toml:"Cut"`
+	Copy         Key `toml:"Copy"`
+	Paste        Key `toml:"Paste"`
+	Select       Key `toml:"Select"`
+	SelectAll    Key `toml:"SelectAll"`
+	Delete       Key `toml:"Delete"`
+	Create       Key `toml:"Create"`
+	CopyInfo     Key `toml:"CopyInfo"`
+	CopyID       Key `toml:"CopyID"`
+	CopyName     Key `toml:"CopyName"`
+	CopyArtist   Key `toml:"CopyArtist"`
+	CopyAlbum    Key `toml:"CopyAlbum"`
+	SearchInfo   Key `toml:"SearchInfo"`
+	SearchID     Key `toml:"SearchID"`
+	SearchName   Key `toml:"SearchName"`
+	SearchArtist Key `toml:"SearchArtist"`
+	SearchAlbum  Key `toml:"SearchAlbum"`
 }
 
 // PlaylistKeymap holds keybindings for the Playlist page.
@@ -742,10 +746,33 @@ const keymapEditSection = `
     # 歌曲行复制专辑，专辑行复制专辑名。没有这项信息的行报告缺失。
     CopyAlbum = ["d"]
 
-    # Search the song and the artist of the row together on the search screen.
+    # Open the search prefix - the next key picks what the row under the cursor
+    # searches. The prefix waits for this long at most.
     #
-    # 把该行的歌名与歌手一起放进搜索页进行一次搜索。
-    CopySearch = ["f"]
+    # 打开搜索前缀 - 下一个键选择用光标行的哪项信息搜索。
+    # 前缀最多等待这么久。
+    SearchInfo = ["f"]
+
+    # Search the id of a song, a playlist, an album or an artist row.
+    #
+    # 用歌曲、歌单、专辑或歌手行的 id 搜索。
+    SearchID = ["c"]
+
+    # Search the song title of a song row or a local file.
+    #
+    # 用歌曲行或本地文件的歌名搜索。
+    SearchName = ["n"]
+
+    # Search the artist of a song row, the album artist of an album row and the
+    # artist of an artist row.
+    #
+    # 用歌曲行的歌手、专辑行的专辑艺人、歌手行的歌手名搜索。
+    SearchArtist = ["s"]
+
+    # Search the album of a song row or the name of an album row.
+    #
+    # 用歌曲行的专辑或专辑行的专辑名搜索。
+    SearchAlbum = ["d"]
 `
 
 // migrateConfigContent upgrades a configuration file written before the media
@@ -991,7 +1018,11 @@ func migrateConfigContent(content string) (string, bool) {
 			{"CopyName", `CopyName = ["n"]`},
 			{"CopyArtist", `CopyArtist = ["s"]`},
 			{"CopyAlbum", `CopyAlbum = ["d"]`},
-			{"CopySearch", `CopySearch = ["f"]`},
+			{"SearchInfo", `SearchInfo = ["f"]`},
+			{"SearchID", `SearchID = ["c"]`},
+			{"SearchName", `SearchName = ["n"]`},
+			{"SearchArtist", `SearchArtist = ["s"]`},
+			{"SearchAlbum", `SearchAlbum = ["d"]`},
 		} {
 			if sectionHasLineKey(lines, "[keymap.media.EditMode]", entry.name) {
 				continue
@@ -1005,6 +1036,21 @@ func migrateConfigContent(content string) (string, bool) {
 			if inserted {
 				updated = true
 			}
+		}
+	}
+
+	if s, e := sectionRange(lines, "[keymap.media]"); s >= 0 {
+		for i := s; i < e; i++ {
+			k, v, ok := splitKeyValue(lines[i])
+			if !ok || k != "Search" {
+				continue
+			}
+			normalized := strings.ReplaceAll(v, " ", "")
+			if normalized != `["/","f"]` {
+				continue
+			}
+			lines[i] = lineIndent(lines[i]) + `Search = ["/"]`
+			updated = true
 		}
 	}
 
@@ -1267,13 +1313,13 @@ func updateConfigFile(configPath string) error {
 // validateModeKeys 检查一个模式按键表的未知键与同一模式内的重复符文。
 // 前缀字段打开第二阶段，因此不与第二阶段接受的键冲突；第二阶段字段共用
 // 独立的池，只在彼此之间检查冲突。
-func validateModeKeys(pool map[rune]string, mode reflect.Value, pageName, label, prefixField string, followFields map[string]bool) error {
+func validateModeKeys(pool map[rune]string, mode reflect.Value, pageName, label string, prefixFields map[string]bool, followGroups map[string]string) error {
 	modeType := mode.Type()
-	followPool := make(map[rune]string)
+	followPools := make(map[string]map[rune]string)
 	for k := 0; k < mode.NumField(); k++ {
 		field := mode.Field(k)
 		fieldName := modeType.Field(k).Name
-		if prefixField != "" && fieldName == prefixField {
+		if prefixFields[fieldName] {
 			continue
 		}
 		keys, ok := reflect.TypeAssert[Key](field)
@@ -1281,8 +1327,11 @@ func validateModeKeys(pool map[rune]string, mode reflect.Value, pageName, label,
 			continue
 		}
 		target := pool
-		if followFields[fieldName] {
-			target = followPool
+		if group, grouped := followGroups[fieldName]; grouped {
+			if followPools[group] == nil {
+				followPools[group] = make(map[rune]string)
+			}
+			target = followPools[group]
 		}
 		for _, keyStr := range keys {
 			r, err := stringToRune(keyStr)
@@ -1298,16 +1347,28 @@ func validateModeKeys(pool map[rune]string, mode reflect.Value, pageName, label,
 	return nil
 }
 
-// editCopyFollowFields names the edit mode fields the copy prefix passes its
-// second key to.
+// editPrefixFields names the edit mode fields that open a second stage.
 //
-// editCopyFollowFields 列出复制前缀把第二个键交给的编辑模式字段。
-var editCopyFollowFields = map[string]bool{
-	"CopyID":     true,
-	"CopyName":   true,
-	"CopyArtist": true,
-	"CopyAlbum":  true,
-	"CopySearch": true,
+// editPrefixFields 列出打开第二阶段的编辑模式字段。
+var editPrefixFields = map[string]bool{
+	"CopyInfo":   true,
+	"SearchInfo": true,
+}
+
+// editFollowGroups names the edit mode fields each prefix passes its second
+// key to. Fields of one prefix only collide with each other.
+//
+// editFollowGroups 列出各前缀把第二个键交给的编辑模式字段。
+// 同一前缀的字段只在彼此之间检查冲突。
+var editFollowGroups = map[string]string{
+	"CopyID":       "copy",
+	"CopyName":     "copy",
+	"CopyArtist":   "copy",
+	"CopyAlbum":    "copy",
+	"SearchID":     "search",
+	"SearchName":   "search",
+	"SearchArtist": "search",
+	"SearchAlbum":  "search",
 }
 
 func validateKeymap(keymap Keymap) error {
@@ -1339,11 +1400,11 @@ func validateKeymap(keymap Keymap) error {
 					normalModeKeys[r] = fieldName
 				}
 			} else if mode, ok := reflect.TypeAssert[SearchModeKeymap](field); ok {
-				if err := validateModeKeys(searchModeKeys, reflect.ValueOf(mode), pageNames[i], "SearchMode", "", nil); err != nil {
+				if err := validateModeKeys(searchModeKeys, reflect.ValueOf(mode), pageNames[i], "SearchMode", nil, nil); err != nil {
 					return err
 				}
 			} else if mode, ok := reflect.TypeAssert[EditModeKeymap](field); ok {
-				if err := validateModeKeys(editModeKeys, reflect.ValueOf(mode), pageNames[i], "EditMode", "CopyInfo", editCopyFollowFields); err != nil {
+				if err := validateModeKeys(editModeKeys, reflect.ValueOf(mode), pageNames[i], "EditMode", editPrefixFields, editFollowGroups); err != nil {
 					return err
 				}
 			}

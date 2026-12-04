@@ -519,7 +519,7 @@ radar_playlist_id = 3136952023
     # 进入搜索模式。根层打开在线搜索屏。其他层就地过滤该层，只保留匹配行。
     # enter 与 esc 都关闭输入框并保留过滤，再按一次 esc 清除过滤。
     # 输入框打开时 tab 仍可切换页面。
-    Search = ["/", "f"]
+    Search = ["/"]
 
     # Sort key - local levels cycle the sort mode (default, modified time,
     # selected) and remember it. Online levels switch between their own order
@@ -657,10 +657,32 @@ radar_playlist_id = 3136952023
       # 歌曲行复制专辑，专辑行复制专辑名。没有这项信息的行报告缺失。
       CopyAlbum = ["d"]
 
-      # Search the song and the artist of the row together on the search screen.
+      # Open the search prefix - the next key picks what the row under the
+      # cursor searches. The prefix waits up to 120 seconds.
       #
-      # 把该行的歌名与歌手一起放进搜索页进行一次搜索。
-      CopySearch = ["f"]
+      # 打开搜索前缀 - 下一个键选择用光标行的哪项信息搜索。前缀最多等待 120 秒。
+      SearchInfo = ["f"]
+
+      # Search the id of a song, a playlist, an album or an artist row.
+      #
+      # 用歌曲、歌单、专辑或歌手行的 id 搜索。
+      SearchID = ["c"]
+
+      # Search the song title of a song row or a local file.
+      #
+      # 用歌曲行或本地文件的歌名搜索。
+      SearchName = ["n"]
+
+      # Search the artist of a song row, the album artist of an album row and
+      # the artist of an artist row.
+      #
+      # 用歌曲行的歌手、专辑行的专辑艺人、歌手行的歌手名搜索。
+      SearchArtist = ["s"]
+
+      # Search the album of a song row or the name of an album row.
+      #
+      # 用歌曲行的专辑或专辑行的专辑名搜索。
+      SearchAlbum = ["d"]
 
   # Playlist page keybindings.
   #
