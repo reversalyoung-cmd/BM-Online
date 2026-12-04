@@ -307,12 +307,19 @@ Open it from the Media page. The screen matches yazi: the left column is the par
 | `Shift+D` / `Z` | Delete the marked rows |
 | `,` | Toggle the sort mode |
 | `.` | Toggle the song name display |
+| `C` | Open the copy information prefix, the second key within 120 seconds |
+| `C` `C` | Copy the song id, the path on a local row, the id on a playlist, album or artist row |
+| `C` `N` | Copy the name: the song title, the file name or the folder name |
+| `C` `S` | Copy the artist, the album artist on an album row |
+| `C` `D` | Copy the album, the album name on an album row |
 
 Warning: deleting local files and local directories removes them from the disk. They cannot be recovered.
 
 Notes:
 
 - Without marks, copy, cut and delete act on the cursor row.
+- Copy information acts on the cursor row only and always writes to the system clipboard. A row without that information reports it as missing, and a system without a clipboard tool reports the tool as unavailable.
+- The exit key leaves the edit mode while the copy prefix waits and drops the prefix with it.
 - A pasted song joins the playlist. A cut paste also removes it from the source playlist.
 - A playlist never pastes into a playlist and the root level accepts no paste. A playlist only pastes into `Local Music`, which downloads it.
 - Local files and local directories pasted into a local directory move on a cut and hard link on a copy. Several folders share one file and a refused link falls back to a copy.

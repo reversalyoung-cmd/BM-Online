@@ -102,16 +102,16 @@ func (o *Media) coverCardColumnWidth(col mediaLevel, cellW, cellH int) int {
 }
 
 // drawCoverCardEntry draws one column entry as a three-row cover card inside
-// the given column: the cover sits left and spans two thirds of a row beyond
-// the two text rows so consecutive covers keep a small gap. rowShift moves
+// the given column: the cover starts on the first text row, so the top card
+// never rises above the list and covers the rows above it. rowShift moves
 // the card down when a separator line takes rows above it. The dim variant
 // darkens cover and text for the ancestor and preview columns. An online row
 // draws its cover by cover key and a song row without a cached cover asks for
 // the download, so rendering alone still fills the blank slot.
 //
-// drawCoverCardEntry 把一个列条目绘制为列内三行封面卡片：封面居左并比
-// 两行文本高出三分之二行，上下封面之间保留小间隙。分隔线占行时 rowShift
-// 把卡片下移。暗化版本为祖先列与预览列调暗封面与文本。在线行按封面键
+// drawCoverCardEntry 把一个列条目绘制为列内三行封面卡片：封面与第一行
+// 文本同高起始，最上面的卡片不会越过列表区盖住上方内容。分隔线占行时
+// rowShift 把卡片下移。暗化版本为祖先列与预览列调暗封面与文本。在线行按封面键
 // 取封面，封面未缓存的歌曲行顺带请求下载，渲染本身也填补空白槽位。
 func (o *Media) drawCoverCardEntry(buf *strings.Builder, geom mediaGeometry, itemRow, rowShift, topPad, entryIdx, listTop int, dim bool, set map[string]bool, cellW, cellH int) {
 	col := geom.col
@@ -259,6 +259,10 @@ func (o *Media) renderCoverCardColumns(w, listTop, listHeight int, set map[strin
 	if len(geoms) == 0 {
 		return ""
 	}
+	clearTop, clearHeight := listTop, listHeight
+	if listHeight > 3 {
+		listTop++
+	}
 	last := len(geoms) - 1
 	visibleItems := listHeight / 3
 	for i := range geoms {
@@ -288,8 +292,8 @@ func (o *Media) renderCoverCardColumns(w, listTop, listHeight int, set map[strin
 	}
 
 	var buf strings.Builder
-	for row := range listHeight {
-		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", row+listTop)
+	for row := range clearHeight {
+		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", row+clearTop)
 	}
 	for i, geom := range geoms {
 		if i == last {
@@ -429,6 +433,10 @@ func (o *Media) renderCardColumns(w, listTop, listHeight int, set map[string]boo
 	if len(geoms) == 0 {
 		return ""
 	}
+	clearTop, clearHeight := listTop, listHeight
+	if listHeight > 3 {
+		listTop++
+	}
 	last := len(geoms) - 1
 	cardItems := listHeight / 3
 	for i := range geoms {
@@ -466,8 +474,8 @@ func (o *Media) renderCardColumns(w, listTop, listHeight int, set map[string]boo
 	}
 
 	var buf strings.Builder
-	for row := range listHeight {
-		y := row + listTop
+	for row := range clearHeight {
+		y := row + clearTop
 		fmt.Fprintf(&buf, "\x1b[%d;1H\x1b[K", y)
 		for _, x := range gaps {
 			fmt.Fprintf(&buf, "\x1b[%d;%dH%s│\x1b[0m", y, x, border)

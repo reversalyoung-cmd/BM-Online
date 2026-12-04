@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"bm-online/ncm"
 )
@@ -155,6 +156,7 @@ func (o *Media) exitEditMode() {
 	o.editMode = false
 	o.editSel = nil
 	o.editClip = editClipboard{}
+	o.clearEditCopy()
 	o.cancelCreate()
 	o.clearTempLocate()
 	o.searchMode = searchNone
@@ -204,9 +206,34 @@ func (o *Media) handleEditKey(key rune) {
 		return
 	}
 	edit := GlobalConfig.Keymap.Media.Edit
+	if o.editCopyWaiting() {
+		switch {
+		case IsKey(key, edit.Exit):
+			o.clearEditCopy()
+		case time.Since(o.editCopyAt) > editCopyWindow:
+			o.clearEditCopy()
+			o.setStatus(uiText("Copy cancelled", "复制已取消"))
+		case IsKey(key, edit.CopyID):
+			o.copyCursorInfo(copyFieldID)
+			return
+		case IsKey(key, edit.CopyName):
+			o.copyCursorInfo(copyFieldName)
+			return
+		case IsKey(key, edit.CopyArtist):
+			o.copyCursorInfo(copyFieldArtist)
+			return
+		case IsKey(key, edit.CopyAlbum):
+			o.copyCursorInfo(copyFieldAlbum)
+			return
+		default:
+			o.clearEditCopy()
+		}
+	}
 	switch {
 	case IsKey(key, edit.Exit):
 		o.exitEditMode()
+	case IsKey(key, edit.CopyInfo):
+		o.openEditCopy()
 	case IsKey(key, edit.Cut):
 		o.editMark(true)
 	case IsKey(key, edit.Copy):
@@ -237,6 +264,156 @@ func (o *Media) handleEditKey(key rune) {
 		o.startEditModeSearch()
 	}
 	o.redraw()
+}
+
+// editCopyWindow is how long the copy information prefix waits for its second
+// key. A prefix that waits longer is dropped, so a forgotten prefix never
+// swallows a later key.
+//
+// editCopyWindow 是复制信息前缀等待第二个键的时长。等待更久的前缀被丢弃，
+// 忘记的前缀不会吞掉后来的按键。
+const editCopyWindow = 120 * time.Second
+
+// copyField selects one piece of information the copy prefix acts on.
+//
+// copyField 选择复制前缀要处理的一项信息。
+const (
+	copyFieldID = iota
+	copyFieldName
+	copyFieldArtist
+	copyFieldAlbum
+)
+
+// editCopyWaiting reports whether the copy information prefix waits for its
+// second key.
+//
+// editCopyWaiting 报告复制信息前缀是否在等第二个键。
+func (o *Media) editCopyWaiting() bool {
+	return !o.editCopyAt.IsZero()
+}
+
+// openEditCopy opens the copy information prefix and names the keys it takes.
+//
+// openEditCopy 打开复制信息前缀并提示它接受哪些键。
+func (o *Media) openEditCopy() {
+	o.editCopyAt = time.Now()
+	o.setStatus(uiText("Copy c path or id, n name, s artist, d album", "复制 c 路径或 id，n 名字，s 歌手，d 专辑"))
+}
+
+// clearEditCopy drops the copy information prefix.
+//
+// clearEditCopy 丢弃复制信息前缀。
+func (o *Media) clearEditCopy() {
+	o.editCopyAt = time.Time{}
+}
+
+// copyCursorInfo copies one piece of information of the row under the cursor
+// into the system clipboard and reports the result in the footer. A row
+// without that information, or a system without a clipboard tool, reports why
+// nothing was copied.
+//
+// copyCursorInfo 把光标行的一项信息复制进系统剪贴板，并在页脚报告结果。
+// 行没有这项信息或系统没有剪贴板工具时，报告没有复制的原因。
+func (o *Media) copyCursorInfo(field int) {
+	o.clearEditCopy()
+	entry, ok := entryAtCursor(o.currentLevel())
+	if !ok {
+		o.setStatus(uiText("Nothing to copy", "没有可复制的内容"))
+		o.redraw()
+		return
+	}
+	text, ok := copyEntryText(entry, field)
+	if !ok || text == "" {
+		o.setStatus(uiText("That information is missing", "该信息缺失"))
+		o.redraw()
+		return
+	}
+	if err := copyToClipboard(text); err != nil {
+		l.Warnf("clipboard unavailable: %v\n\n剪贴板不可用：%v", err, err)
+		o.setStatus(uiText("Clipboard unavailable: ", "剪贴板不可用：") + err.Error())
+		o.redraw()
+		return
+	}
+	o.setStatus(uiText("Copied: ", "已复制：") + truncateToWidth(text, 40))
+	o.redraw()
+}
+
+// copyEntryText returns one piece of information of a row. It reports false
+// when the row has none of that kind.
+//
+// copyEntryText 返回一行的某项信息。该行没有这类信息时报告 false。
+func copyEntryText(entry mediaEntry, field int) (string, bool) {
+	switch entry.kind {
+	case mediaEntrySong:
+		switch field {
+		case copyFieldID:
+			if entry.track.id == 0 {
+				return "", false
+			}
+			return strconv.FormatInt(entry.track.id, 10), true
+		case copyFieldName:
+			return entry.track.title, entry.track.title != ""
+		case copyFieldArtist:
+			return entry.track.artists, entry.track.artists != ""
+		case copyFieldAlbum:
+			return entry.track.album, entry.track.album != ""
+		}
+	case mediaEntryLocalFile:
+		switch field {
+		case copyFieldID:
+			return entry.path, entry.path != ""
+		case copyFieldName:
+			if _, title, _, ok := songNameParts(entry.name); ok {
+				return title, true
+			}
+			return strings.TrimSuffix(entry.name, nameExt(entry.name)), entry.name != ""
+		case copyFieldArtist:
+			artist, _, _, ok := songNameParts(entry.name)
+			return artist, ok && artist != ""
+		case copyFieldAlbum:
+			return "", false
+		}
+	case mediaEntryLocalRoot, mediaEntryLocalDir:
+		switch field {
+		case copyFieldID:
+			return entry.path, entry.path != ""
+		case copyFieldName:
+			return entry.name, entry.name != ""
+		}
+	case mediaEntryPlaylist:
+		switch field {
+		case copyFieldID:
+			if entry.trackID == 0 {
+				return "", false
+			}
+			return strconv.FormatInt(entry.trackID, 10), true
+		case copyFieldName:
+			return entry.name, entry.name != ""
+		}
+	case mediaEntryAlbum:
+		switch field {
+		case copyFieldID:
+			if entry.trackID == 0 {
+				return "", false
+			}
+			return strconv.FormatInt(entry.trackID, 10), true
+		case copyFieldName, copyFieldAlbum:
+			return entry.name, entry.name != ""
+		case copyFieldArtist:
+			return entry.sub, entry.sub != ""
+		}
+	case mediaEntryArtist:
+		switch field {
+		case copyFieldID:
+			if entry.trackID == 0 {
+				return "", false
+			}
+			return strconv.FormatInt(entry.trackID, 10), true
+		case copyFieldName, copyFieldArtist:
+			return entry.name, entry.name != ""
+		}
+	}
+	return "", false
 }
 
 // cancelCreate closes the new-row name input and forgets its text, so the

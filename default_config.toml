@@ -625,6 +625,38 @@ radar_playlist_id = 3136952023
       # 根层与其余层级一律不这样长新行。
       Create = ["e"]
 
+      # Open the copy information prefix - the next key picks what the row under
+      # the cursor copies. The prefix waits up to 120 seconds.
+      #
+      # 打开复制信息前缀 - 下一个键选择光标行复制什么。前缀最多等待 120 秒。
+      CopyInfo = ["c"]
+
+      # Copy the song id on an online row and the path on a local row. A
+      # playlist, an album or an artist row copies its id.
+      #
+      # 在线行复制歌曲 id，本地行复制路径。歌单、专辑与歌手行复制它的 id。
+      CopyID = ["c"]
+
+      # Copy the name of the row: the song title, the file name or the folder
+      # name.
+      #
+      # 复制该行的名字：歌名、文件名或文件夹名。
+      CopyName = ["n"]
+
+      # Copy the artist of a song row, the album artist of an album row and the
+      # artist of an artist row. Rows without one report the missing
+      # information.
+      #
+      # 歌曲行复制歌手，专辑行复制专辑艺人，歌手行复制歌手名。
+      # 没有这项信息的行报告缺失。
+      CopyArtist = ["s"]
+
+      # Copy the album of a song row or the name of an album row. Rows without
+      # one report the missing information.
+      #
+      # 歌曲行复制专辑，专辑行复制专辑名。没有这项信息的行报告缺失。
+      CopyAlbum = ["d"]
+
   # Playlist page keybindings.
   #
   # 播放列表页面快捷键。

@@ -131,6 +131,40 @@ func (o *Media) footerText(set map[string]bool) string {
 	return strings.Join(parts, " | ")
 }
 
+// searchFooterText builds the footer of the online search screen: the query
+// and how many songs the level under the cursor holds. The media library keeps
+// its own footer, so a kept query never shows up there.
+//
+// searchFooterText 构造在线搜索屏的底栏：查询与光标所在层的歌曲数。
+// 媒体库保留自己的底栏，保留的查询不会出现在那里。
+func (o *Media) searchFooterText() string {
+	if o.searchMode != searchNone {
+		return uiText("Search: ", "搜索: ") + o.searchQuery
+	}
+	parts := make([]string, 0, 4)
+	if o.searchQuery != "" {
+		parts = append(parts, uiText("Search: ", "搜索: ")+o.searchQuery)
+	}
+	if len(o.levels) > 0 {
+		songs := 0
+		for _, entry := range o.currentLevel().entries {
+			if entry.kind == mediaEntrySong {
+				songs++
+			}
+		}
+		if songs > 0 {
+			parts = append(parts, fmt.Sprintf(uiText("%d songs", "%d 首"), songs))
+		}
+	}
+	if o.sortDisplayTimer > 0 {
+		parts = append(parts, uiText("Sort: ", "排序: ")+o.sortDisplayName(*o.currentLevel()))
+	}
+	if o.nameDisplayTimer > 0 {
+		parts = append(parts, uiText("Name: ", "名称: ")+nameDisplayModeName(nameDisplayEffective(o.nameDisplayMode, o.coverCards() || o.showCards())))
+	}
+	return strings.Join(parts, " | ")
+}
+
 // scrollRows returns how many entries one screen of the listing area holds:
 // the cover card levels take one entry per three rows and the text levels one
 // entry per row.
@@ -266,13 +300,15 @@ func (o *Media) View() {
 		}
 	} else {
 		switch {
+		case o.view == onlineViewSearch:
+			footer = truncateToWidth(o.searchFooterText(), footerWidth)
 		case o.searchMode != searchNone:
 			footer = truncateToWidth(searchPrefix+o.searchQuery, footerWidth)
 			if nameHint != "" {
 				footer = truncateToWidth(nameHint, footerWidth)
 			}
 		case o.searchQuery != "":
-			footer = truncateToWidth(searchPrefix+o.searchQuery+" | "+o.footerText(set), footerWidth)
+			footer = truncateToWidth(o.footerText(set), footerWidth)
 		}
 	}
 	if o.searchMode != searchNone && o.status != "" {

@@ -225,14 +225,19 @@ type SearchModeKeymap struct {
 //
 // EditModeKeymap 保存歌单编辑模式特有的按键绑定。
 type EditModeKeymap struct {
-	Exit      Key `toml:"Exit"`
-	Cut       Key `toml:"Cut"`
-	Copy      Key `toml:"Copy"`
-	Paste     Key `toml:"Paste"`
-	Select    Key `toml:"Select"`
-	SelectAll Key `toml:"SelectAll"`
-	Delete    Key `toml:"Delete"`
-	Create    Key `toml:"Create"`
+	Exit       Key `toml:"Exit"`
+	Cut        Key `toml:"Cut"`
+	Copy       Key `toml:"Copy"`
+	Paste      Key `toml:"Paste"`
+	Select     Key `toml:"Select"`
+	SelectAll  Key `toml:"SelectAll"`
+	Delete     Key `toml:"Delete"`
+	Create     Key `toml:"Create"`
+	CopyInfo   Key `toml:"CopyInfo"`
+	CopyID     Key `toml:"CopyID"`
+	CopyName   Key `toml:"CopyName"`
+	CopyArtist Key `toml:"CopyArtist"`
+	CopyAlbum  Key `toml:"CopyAlbum"`
 }
 
 // PlaylistKeymap holds keybindings for the Playlist page.
@@ -704,6 +709,37 @@ const keymapEditSection = `
     # 在本地目录层新建文件夹，在账号歌单列表层新建歌单。
     # 根层与其余层级一律不这样长新行。
     Create = ["e"]
+
+    # Open the copy information prefix - the next key picks what the row under
+    # the cursor copies. The prefix waits for this long at most.
+    #
+    # 打开复制信息前缀 - 下一个键选择光标行复制什么。
+    # 前缀最多等待这么久。
+    CopyInfo = ["c"]
+
+    # Copy the song id on an online row and the path on a local row. A playlist,
+    # an album or an artist row copies its id.
+    #
+    # 在线行复制歌曲 id，本地行复制路径。歌单、专辑与歌手行复制它的 id。
+    CopyID = ["c"]
+
+    # Copy the name of the row: the song title, the file name or the folder name.
+    #
+    # 复制该行的名字：歌名、文件名或文件夹名。
+    CopyName = ["n"]
+
+    # Copy the artist of a song row, the album artist of an album row and the
+    # artist of an artist row. Rows without one report the missing information.
+    #
+    # 歌曲行复制歌手，专辑行复制专辑艺人，歌手行复制歌手名。
+    # 没有这项信息的行报告缺失。
+    CopyArtist = ["s"]
+
+    # Copy the album of a song row or the name of an album row. Rows without
+    # one report the missing information.
+    #
+    # 歌曲行复制专辑，专辑行复制专辑名。没有这项信息的行报告缺失。
+    CopyAlbum = ["d"]
 `
 
 // migrateConfigContent upgrades a configuration file written before the media
@@ -939,6 +975,29 @@ func migrateConfigContent(content string) (string, bool) {
 			}
 			lines[i] = lineIndent(lines[i]) + `Delete = ["shift+d", "z"]`
 			updated = true
+		}
+		for _, entry := range []struct {
+			name  string
+			value string
+		}{
+			{"CopyInfo", `CopyInfo = ["c"]`},
+			{"CopyID", `CopyID = ["c"]`},
+			{"CopyName", `CopyName = ["n"]`},
+			{"CopyArtist", `CopyArtist = ["s"]`},
+			{"CopyAlbum", `CopyAlbum = ["d"]`},
+		} {
+			if sectionHasLineKey(lines, "[keymap.media.EditMode]", entry.name) {
+				continue
+			}
+			var inserted bool
+			lines, inserted = insertSectionKey(lines, "[keymap.media.EditMode]", []string{
+				"# Copy information of the row under the cursor.",
+				"#",
+				"# 复制光标行信息的按键。",
+			}, entry.value)
+			if inserted {
+				updated = true
+			}
 		}
 	}
 
@@ -1194,30 +1253,53 @@ func updateConfigFile(configPath string) error {
 //
 // validateKeymap 检查重复或无效的按键绑定。
 // validateModeKeys checks one mode keymap table for unknown keys and for runes
-// bound twice inside the same mode.
+// bound twice inside the same mode. The prefix field opens a second stage, so
+// it never collides with the keys that stage takes; the follow fields share a
+// pool of their own and only collide with each other.
 //
 // validateModeKeys 检查一个模式按键表的未知键与同一模式内的重复符文。
-func validateModeKeys(pool map[rune]string, mode reflect.Value, pageName, label string) error {
+// 前缀字段打开第二阶段，因此不与第二阶段接受的键冲突；第二阶段字段共用
+// 独立的池，只在彼此之间检查冲突。
+func validateModeKeys(pool map[rune]string, mode reflect.Value, pageName, label, prefixField string, followFields map[string]bool) error {
 	modeType := mode.Type()
+	followPool := make(map[rune]string)
 	for k := 0; k < mode.NumField(); k++ {
 		field := mode.Field(k)
 		fieldName := modeType.Field(k).Name
+		if prefixField != "" && fieldName == prefixField {
+			continue
+		}
 		keys, ok := reflect.TypeAssert[Key](field)
 		if !ok {
 			continue
+		}
+		target := pool
+		if followFields[fieldName] {
+			target = followPool
 		}
 		for _, keyStr := range keys {
 			r, err := stringToRune(keyStr)
 			if err != nil {
 				return fmt.Errorf("invalid key '%s' in [%s] %s.%s\n\n在 [%s] %s.%s 中的无效键 '%s'", keyStr, pageName, label, fieldName, pageName, label, fieldName, keyStr)
 			}
-			if existing, duplicated := pool[r]; duplicated {
+			if existing, duplicated := target[r]; duplicated {
 				return fmt.Errorf("key conflict in [%s] %s: key '%s' is assigned to both '%s' and '%s'\n\n在 [%s] %s 中存在按键冲突: '%s' 同时分配给了 '%s' 和 '%s'", pageName, label, keyStr, existing, fieldName, pageName, label, keyStr, existing, fieldName)
 			}
-			pool[r] = fieldName
+			target[r] = fieldName
 		}
 	}
 	return nil
+}
+
+// editCopyFollowFields names the edit mode fields the copy prefix passes its
+// second key to.
+//
+// editCopyFollowFields 列出复制前缀把第二个键交给的编辑模式字段。
+var editCopyFollowFields = map[string]bool{
+	"CopyID":     true,
+	"CopyName":   true,
+	"CopyArtist": true,
+	"CopyAlbum":  true,
 }
 
 func validateKeymap(keymap Keymap) error {
@@ -1249,11 +1331,11 @@ func validateKeymap(keymap Keymap) error {
 					normalModeKeys[r] = fieldName
 				}
 			} else if mode, ok := reflect.TypeAssert[SearchModeKeymap](field); ok {
-				if err := validateModeKeys(searchModeKeys, reflect.ValueOf(mode), pageNames[i], "SearchMode"); err != nil {
+				if err := validateModeKeys(searchModeKeys, reflect.ValueOf(mode), pageNames[i], "SearchMode", "", nil); err != nil {
 					return err
 				}
 			} else if mode, ok := reflect.TypeAssert[EditModeKeymap](field); ok {
-				if err := validateModeKeys(editModeKeys, reflect.ValueOf(mode), pageNames[i], "EditMode"); err != nil {
+				if err := validateModeKeys(editModeKeys, reflect.ValueOf(mode), pageNames[i], "EditMode", "CopyInfo", editCopyFollowFields); err != nil {
 					return err
 				}
 			}
