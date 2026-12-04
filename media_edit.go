@@ -225,6 +225,9 @@ func (o *Media) handleEditKey(key rune) {
 		case IsKey(key, edit.CopyAlbum):
 			o.copyCursorInfo(copyFieldAlbum)
 			return
+		case IsKey(key, edit.CopySearch):
+			o.searchCursorSong()
+			return
 		default:
 			o.clearEditCopy()
 		}
@@ -297,7 +300,7 @@ func (o *Media) editCopyWaiting() bool {
 // openEditCopy 打开复制信息前缀并提示它接受哪些键。
 func (o *Media) openEditCopy() {
 	o.editCopyAt = time.Now()
-	o.setStatus(uiText("Copy c path or id, n name, s artist, d album", "复制 c 路径或 id，n 名字，s 歌手，d 专辑"))
+	o.setStatus(uiText("Copy c path or id, n name, s artist, d album, f search", "复制 c 路径或 id，n 名字，s 歌手，d 专辑，f 搜索"))
 }
 
 // clearEditCopy drops the copy information prefix.
@@ -335,6 +338,75 @@ func (o *Media) copyCursorInfo(field int) {
 		return
 	}
 	o.setStatus(uiText("Copied: ", "已复制：") + truncateToWidth(text, 40))
+	o.redraw()
+}
+
+// searchCursorSong runs one online search for the song and the artist of the
+// row under the cursor. The search opens the online search screen on the song
+// scope with the words of the row as the query, so a playlist can be found
+// again from one song.
+//
+// searchCursorSong 用光标行的歌名与歌手发起一次在线搜索。搜索在歌曲范围打开
+// 在线搜索屏，查询词取自该行，找歌单时可以从一首歌找起。
+func (o *Media) searchCursorSong() {
+	o.clearEditCopy()
+	if o.offlineLibrary() {
+		o.setStatus(uiText("Search needs a network connection", "搜索需要联网"))
+		o.redraw()
+		return
+	}
+	entry, ok := entryAtCursor(o.currentLevel())
+	if !ok {
+		o.setStatus(uiText("Nothing to search", "没有可搜索的内容"))
+		o.redraw()
+		return
+	}
+	query := searchQueryForEntry(entry)
+	if query == "" {
+		o.setStatus(uiText("That information is missing", "该信息缺失"))
+		o.redraw()
+		return
+	}
+	o.runSearchFor(query)
+}
+
+// searchQueryForEntry builds the query of one row: the song title followed by
+// the artist. Rows without a title report an empty query.
+//
+// searchQueryForEntry 构造一行的查询词：歌名在前，歌手在后。
+// 没有歌名的行返回空查询。
+func searchQueryForEntry(entry mediaEntry) string {
+	var title, artist string
+	switch entry.kind {
+	case mediaEntrySong:
+		title, artist = entry.track.title, entry.track.artists
+	case mediaEntryLocalFile:
+		if a, t, _, ok := songNameParts(entry.name); ok {
+			title, artist = t, a
+		} else {
+			title = strings.TrimSuffix(entry.name, nameExt(entry.name))
+		}
+	}
+	title = strings.TrimSpace(title)
+	artist = strings.TrimSpace(artist)
+	return strings.TrimSpace(strings.TrimSpace(title + " " + artist))
+}
+
+// runSearchFor leaves the edit mode and runs one online search for the query
+// on the song scope. A kept search from an earlier visit is dropped, so this
+// search shows its own results.
+//
+// runSearchFor 退出编辑模式并在歌曲范围发起一次在线搜索。上次保留的搜索被
+// 丢弃，这次搜索显示自己的结果。
+func (o *Media) runSearchFor(query string) {
+	o.exitEditMode()
+	o.searchLevels = nil
+	o.openOnlineSearch()
+	o.searchType = searchCatSongs
+	o.searchQuery = query
+	o.searchInputPos = len([]rune(query))
+	o.searchMode = searchNone
+	o.submitOnlineSearch(query)
 	o.redraw()
 }
 

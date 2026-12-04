@@ -30,6 +30,10 @@ func (o *Media) enterPickMode() {
 		o.setStatus(uiText("The picker opens on the search screen only", "选择器只在搜索屏打开"))
 		return
 	}
+	if len(o.levels) == 0 {
+		o.setStatus(uiText("Search first", "请先搜索"))
+		return
+	}
 	level := o.currentLevel()
 	entry, ok := entryAtCursor(level)
 	if !ok {

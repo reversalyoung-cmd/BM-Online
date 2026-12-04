@@ -238,6 +238,7 @@ type EditModeKeymap struct {
 	CopyName   Key `toml:"CopyName"`
 	CopyArtist Key `toml:"CopyArtist"`
 	CopyAlbum  Key `toml:"CopyAlbum"`
+	CopySearch Key `toml:"CopySearch"`
 }
 
 // PlaylistKeymap holds keybindings for the Playlist page.
@@ -740,6 +741,11 @@ const keymapEditSection = `
     #
     # 歌曲行复制专辑，专辑行复制专辑名。没有这项信息的行报告缺失。
     CopyAlbum = ["d"]
+
+    # Search the song and the artist of the row together on the search screen.
+    #
+    # 把该行的歌名与歌手一起放进搜索页进行一次搜索。
+    CopySearch = ["f"]
 `
 
 // migrateConfigContent upgrades a configuration file written before the media
@@ -985,6 +991,7 @@ func migrateConfigContent(content string) (string, bool) {
 			{"CopyName", `CopyName = ["n"]`},
 			{"CopyArtist", `CopyArtist = ["s"]`},
 			{"CopyAlbum", `CopyAlbum = ["d"]`},
+			{"CopySearch", `CopySearch = ["f"]`},
 		} {
 			if sectionHasLineKey(lines, "[keymap.media.EditMode]", entry.name) {
 				continue
@@ -1300,6 +1307,7 @@ var editCopyFollowFields = map[string]bool{
 	"CopyName":   true,
 	"CopyArtist": true,
 	"CopyAlbum":  true,
+	"CopySearch": true,
 }
 
 func validateKeymap(keymap Keymap) error {

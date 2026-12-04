@@ -312,6 +312,7 @@ Open it from the Media page. The screen matches yazi: the left column is the par
 | `C` `N` | Copy the name: the song title, the file name or the folder name |
 | `C` `S` | Copy the artist, the album artist on an album row |
 | `C` `D` | Copy the album, the album name on an album row |
+| `C` `F` | Search the song and the artist of the row together |
 
 Warning: deleting local files and local directories removes them from the disk. They cannot be recovered.
 

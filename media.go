@@ -697,7 +697,13 @@ func (o *Media) scanRootLevelAsync(dirPath string) {
 // 先构建根层。
 func (o *Media) currentLevel() *mediaLevel {
 	if len(o.levels) == 0 {
-		o.levels = []mediaLevel{o.buildRootLevel()}
+		if o.view == onlineViewSearch {
+			scope := searchScopeLevel(uiText("Search", "搜索"))
+			scope.cursor = o.searchType
+			o.levels = []mediaLevel{scope}
+		} else {
+			o.levels = []mediaLevel{o.buildRootLevel()}
+		}
 	}
 	return &o.levels[len(o.levels)-1]
 }

@@ -657,6 +657,11 @@ radar_playlist_id = 3136952023
       # 歌曲行复制专辑，专辑行复制专辑名。没有这项信息的行报告缺失。
       CopyAlbum = ["d"]
 
+      # Search the song and the artist of the row together on the search screen.
+      #
+      # 把该行的歌名与歌手一起放进搜索页进行一次搜索。
+      CopySearch = ["f"]
+
   # Playlist page keybindings.
   #
   # 播放列表页面快捷键。
