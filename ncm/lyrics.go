@@ -93,12 +93,13 @@ func InstrumentalLines(lines []LyricLine) bool {
 }
 
 // creditLinePattern matches one production credit row like "作曲 : Name" or
-// "编曲：Name". The label stays short, so a lyric row that happens to hold a
-// colon rarely matches.
+// "混音师 Mixing Engineer : Name". The label excludes sentence punctuation, so
+// a lyric row that happens to hold a colon rarely matches.
 //
-// creditLinePattern 匹配一行制作信息，例如「作曲 : 某某」或「编曲：某某」。
-// 标签保持短，偶然带冒号的歌词行很少匹配。
-var creditLinePattern = regexp.MustCompile(`^[^:：]{1,16}\s*[:：]\s*\S`)
+// creditLinePattern 匹配一行制作信息，例如「作曲 : 某某」或
+// 「混音师 Mixing Engineer : 某某」。标签排除句读标点，
+// 偶然带冒号的歌词行很少匹配。
+var creditLinePattern = regexp.MustCompile(`^[^:：，。！？；]{1,64}\s*[:：]\s*\S`)
 
 // isInstrumentalNotice reports whether one row is NetEase's notice for a track
 // without lyrics, whatever punctuation or spacing it uses.
