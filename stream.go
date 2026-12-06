@@ -115,6 +115,20 @@ var streamHTTPClient = &http.Client{
 	},
 }
 
+// streamOpenTimeout bounds opening one stream: the decoder must read its first
+// blocks within this time, so a dead link never leaves the advance marker taken
+// forever.
+//
+// streamOpenTimeout 限制打开一条流：解码器必须在这段时间内读出开头几块，
+// 断开的链路不会让推进标记永远被占用。
+const streamOpenTimeout = 30 * time.Second
+
+// errStreamOpenTimeout reports that the decoder could not read its first
+// blocks within the open timeout.
+//
+// errStreamOpenTimeout 报告解码器没能在打开时限内读出开头几块。
+var errStreamOpenTimeout = errors.New("stream open timed out\n\n打开流超时")
+
 // errStreamStall reports that no byte arrived within the stall timeout.
 //
 // errStreamStall 报告停顿时限内没有字节到达。
@@ -1305,6 +1319,11 @@ func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool, onCach
 			continue
 		}
 		raw := newHTTPRangeStream(info.URL, info.Size, upcoming, onCached)
+		var timedOut atomic.Bool
+		timer := time.AfterFunc(streamOpenTimeout, func() {
+			timedOut.Store(true)
+			raw.Close()
+		})
 		var streamer beep.StreamSeekCloser
 		var format beep.Format
 		isFLAC := strings.ToLower(info.Type) == "flac"
@@ -1313,9 +1332,14 @@ func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool, onCach
 		} else {
 			streamer, format, err = decodeMP3Gapless(raw)
 		}
+		timer.Stop()
 		if err != nil {
 			raw.Close()
-			lastErr = err
+			if timedOut.Load() {
+				lastErr = errStreamOpenTimeout
+			} else {
+				lastErr = err
+			}
 			continue
 		}
 		return newBufferedStream(streamer, format.SampleRate, isFLAC), format, nil

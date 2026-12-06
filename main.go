@@ -125,7 +125,7 @@ type App struct {
 	ncmClient        *ncm.Client
 	onlineIndex      *onlineIndex
 	mediaPage        *Media
-	onlinePending    map[string]bool
+	onlinePending    map[string]time.Time
 	onlineAttempts   map[string]int
 	warmer           *streamWarmer
 	switchMu         sync.Mutex
@@ -2108,7 +2108,7 @@ func runApplication(dirPath string, songPath string) error {
 	playListPage := NewPlayList(app)
 	app.ncmClient = ncm.NewClient()
 	app.onlineIndex = newOnlineIndex()
-	app.onlinePending = make(map[string]bool)
+	app.onlinePending = make(map[string]time.Time)
 	app.onlineAttempts = make(map[string]int)
 	app.covers = newCoverScheduler(app)
 	app.prefetchPlaylistCovers()

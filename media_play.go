@@ -140,14 +140,25 @@ func (a *App) onlineSongFor(path string) (ncm.SongItem, bool) {
 // markOnlinePending 占用一个路径的串流槽。它报告调用方是否持有该串流。
 func (a *App) markOnlinePending(path string) bool {
 	if a.onlinePending == nil {
-		a.onlinePending = make(map[string]bool)
+		a.onlinePending = make(map[string]time.Time)
 	}
-	if a.onlinePending[path] {
-		return false
+	if since, ok := a.onlinePending[path]; ok {
+		if time.Since(since) < onlinePendingTTL {
+			return false
+		}
+		l.Warnf("online advance marker expired, retrying %q\n\n在线推进标记过期，重新开始 %q", path, path)
 	}
-	a.onlinePending[path] = true
+	a.onlinePending[path] = time.Now()
 	return true
 }
+
+// onlinePendingTTL bounds how long one advance marker may block the same path.
+// A marker that outlives it is taken again, so a wedged stream never stops the
+// queue for the rest of the session.
+//
+// onlinePendingTTL 限制一个推进标记占用同一路径的时长。超时的标记可以重新
+// 占用，卡住的流不会让队列在本次会话里一直停住。
+const onlinePendingTTL = 90 * time.Second
 
 // networkRetryDelay is the pause before the same play request starts again
 // after a network failure. The song keeps loading during it: nothing is
@@ -184,7 +195,7 @@ func isNetworkFailure(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, errStreamStall) {
+	if errors.Is(err, errStreamStall) || errors.Is(err, errStreamOpenTimeout) {
 		return true
 	}
 	for e := err; e != nil; e = errors.Unwrap(e) {
