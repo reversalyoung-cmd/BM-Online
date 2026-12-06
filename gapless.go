@@ -23,7 +23,7 @@ const predecodeWindow = 15 * time.Second
 //
 // stallRecoverTicks 是播放位置本该前进却原地不动的 UI tick 上限，超过后触发
 // 恢复推动。一个 tick 半秒，静音死锁因此最多活十秒。
-const stallRecoverTicks = 5
+const stallRecoverTicks = 3
 
 // queuedSong is a decoder prepared to start right after the current one.
 //
@@ -322,20 +322,18 @@ func (a *App) tickPlayback() {
 		}
 	}
 
-	if a.playMode == 0 {
-		return
-	}
 	speaker.Lock()
 	pos := a.player.streamer.Position()
 	total := a.player.streamer.Len()
 	speaker.Unlock()
 
-	a.prepareNextIfNeeded(pos, total)
-
-	if total > 0 && pos >= total {
-		a.stallTicks = 0
-		a.handleAutoAdvance()
-		return
+	if a.playMode != 0 {
+		a.prepareNextIfNeeded(pos, total)
+		if total > 0 && pos >= total {
+			a.stallTicks = 0
+			a.handleAutoAdvance()
+			return
+		}
 	}
 	a.watchStall(pos)
 }
@@ -368,6 +366,12 @@ func (a *App) watchStall(pos int) {
 		a.handleAutoAdvance()
 		return
 	}
+	if playbackBandwidth.thinNow() {
+		l.Warnf("播放停摆：缓冲不足，重开当前歌曲")
+		a.stallRecoveries = 0
+		a.reloadCurrentSong()
+		return
+	}
 	if a.stallRecoveries > 0 {
 		a.stallRecoveries = 0
 		l.Warnf("播放停摆：重新定位无效，重建当前歌曲")
@@ -398,6 +402,12 @@ func (a *App) reloadCurrentSong() {
 	if path == "" {
 		return
 	}
+	resumeAt := 0
+	if a.player != nil {
+		speaker.Lock()
+		resumeAt = a.player.streamer.Position()
+		speaker.Unlock()
+	}
 	a.onlineStatus(uiText("Reloading: ", "重新加载：") + filepath.Base(path))
 	a.goSafe("reload song", func() {
 		dec, format, err := a.decodeAudioSource(path)
@@ -408,7 +418,17 @@ func (a *App) reloadCurrentSong() {
 			}
 			if err := a.playDecodedSong(path, dec, format, true, true, false, true); err != nil {
 				l.Warnf("重新安装失败：%v", err)
+				return
 			}
+			if resumeAt <= 0 || a.player == nil {
+				return
+			}
+			speaker.Lock()
+			if err := a.player.streamer.Seek(resumeAt); err != nil {
+				l.Warnf("重新加载后跳转失败：%v", err)
+			}
+			a.player.resampler.Reset()
+			speaker.Unlock()
 		})
 	})
 }

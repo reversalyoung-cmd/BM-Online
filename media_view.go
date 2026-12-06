@@ -280,6 +280,9 @@ func (o *Media) View() {
 			progress = fmt.Sprintf(uiText("Downloading %d/%d", "正在下载 %d/%d"), done, total)
 		}
 	}
+	if progress == "" && !o.offlineLibrary() && playbackBandwidth.thinNow() {
+		progress = uiText("Buffering", "缓冲中")
+	}
 	footerWidth := w
 	if progress != "" {
 		footerWidth = max(w-cellWidth(progress)-2, 1)

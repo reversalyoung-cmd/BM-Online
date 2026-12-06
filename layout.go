@@ -650,7 +650,7 @@ func prepareCover(path string) coverPrepare {
 	}
 	r, g, b, fromCover := analyzeCoverColorSources(result.img)
 	if !fromCover {
-		r, g, b = analyzeCoverColor(result.img)
+		r, g, b = GlobalConfig.App.DefaultColorR, GlobalConfig.App.DefaultColorG, GlobalConfig.App.DefaultColorB
 	}
 	result.colorR, result.colorG, result.colorB = r, g, b
 	result.fromCover = fromCover

@@ -1693,65 +1693,25 @@ func readSongMetadata(flacPath string) (title, artist, album string) {
 	return title, artist, album
 }
 
-// analyzeCoverColor returns the cover color used for the player text. The
-// most frequent bright, saturated and non-white pixel wins. When no pixel
-// passes those filters, the perceptually grouped cover colors decide instead:
-// the black and gray families lose and the brightest common color of the
-// largest remaining family wins, so the text stays visible on a dark terminal.
-// A cover with only dark families falls back to the configured default color.
-//
-// analyzeCoverColor 返回播放页文字使用的封面颜色。取出现次数最多的
-// 偏亮、饱和、非白像素；无像素通过筛选时，改由感知分组决定：
-// 淘汰黑、灰两族，取剩余最大族中最亮的常见颜色，
-// 保证文字在深色终端上可见；封面仅剩暗色族时回退到配置的默认颜色。
-func analyzeCoverColor(img image.Image) (r, g, b int) {
-	r, g, b, ok := analyzeCoverColorSources(img)
-	if !ok {
-		return GlobalConfig.App.DefaultColorR, GlobalConfig.App.DefaultColorG, GlobalConfig.App.DefaultColorB
-	}
-	return r, g, b
-}
-
-// coverAnalyzeSize is the longest side of the image the cover color is
-// analyzed from. A 64 pixel square holds 4096 pixels, so the count map stays
-// small and the analysis costs a fraction of a millisecond instead of walking
-// every pixel of a 1500 pixel cover.
-//
-// coverAnalyzeSize 是封面取色所用图像的最长边。64 像素见方只有 4096 个像素，
-// 计数映射保持很小，取色耗时降到毫秒以下，不再遍历 1500 像素封面的每个像素。
-const coverAnalyzeSize = 64
-
-// coverAnalysisImage returns an image no larger than coverAnalyzeSize on its
-// longest side. Nearest neighbour keeps the exact pixels, so a bright cover
-// pixel still passes the text color filter.
-//
-// coverAnalysisImage 返回最长边不超过 coverAnalyzeSize 的图像。
-// 最近邻保留精确像素，封面里的亮色像素仍能通过文字颜色筛选。
-func coverAnalysisImage(img image.Image) image.Image {
-	bounds := img.Bounds()
-	if bounds.Dx() <= coverAnalyzeSize && bounds.Dy() <= coverAnalyzeSize {
-		return img
-	}
-	return resize.Thumbnail(coverAnalyzeSize, coverAnalyzeSize, img, resize.NearestNeighbor)
-}
-
 // analyzeCoverColorSources returns the dominant cover color and reports whether
-// the cover itself decided it. A cover with only dark families reports false,
-// so a caller that wants the pure cover color can fall back on its own.
+// the cover itself decided it. It walks every pixel of the original image and
+// counts the exact colors, the way the original BM does, so the color matches
+// the one the reference player picks. A cover with only dark families reports
+// false, so a caller that wants the pure cover color can fall back on its own.
 //
 // analyzeCoverColorSources 返回封面主色，并报告该颜色是否由封面本身决定。
+// 它遍历原图的每个像素并统计精确颜色，与原版 BM 一致，取色与参考播放器相同。
 // 只有暗色族的封面返回 false，需要纯封面色的调用方可以自行回退。
 func analyzeCoverColorSources(img image.Image) (r, g, b int, ok bool) {
-	small := coverAnalysisImage(img)
-	bounds := small.Bounds()
-	colorCount := make(map[[3]int]int, coverAnalyzeSize*coverAnalyzeSize)
+	bounds := img.Bounds()
+	colorCount := make(map[[3]int]int)
 
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			pr, pg, pb, _ := small.At(x, y).RGBA()
+			pr, pg, pb, _ := img.At(x, y).RGBA()
 			r8, g8, b8 := int(pr>>8), int(pg>>8), int(pb>>8)
 			if isTextColorPixel(r8, g8, b8) {
-				colorCount[[3]int{quantizeChannel(r8), quantizeChannel(g8), quantizeChannel(b8)}]++
+				colorCount[[3]int{r8, g8, b8}]++
 			}
 		}
 	}
@@ -1759,7 +1719,7 @@ func analyzeCoverColorSources(img image.Image) (r, g, b int, ok bool) {
 	if color, found := mostFrequentColor(colorCount); found {
 		return color[0], color[1], color[2], true
 	}
-	if r8, g8, b8, found := coverGroupColor(small); found {
+	if r8, g8, b8, found := coverGroupColor(img); found {
 		return r8, g8, b8, true
 	}
 	return 0, 0, 0, false
