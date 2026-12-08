@@ -324,6 +324,14 @@ type App struct {
 	// 之后的就重建整条歌曲链，seek 救不回来的解码器也能回来。
 	stallRecoveries int
 
+	// stallReloads counts the rebuilds one song went through for stalled
+	// positions. It resets when the song changes, and reaching the limit turns
+	// the song into a failed play instead of another reload.
+	//
+	// stallReloads 记录一首歌因停摆被重建的次数。切歌时清零，
+	// 达到上限后这首歌按播放失败处理，不再重载。
+	stallReloads int
+
 	// notificationsEnabled mirrors enable_notifications at startup and can be
 	// toggled at runtime with the player key; it is never written back to
 	// the config. The notification timer goroutine reads it, so the flag is
@@ -1224,6 +1232,9 @@ func (a *App) getEffectiveHistorySize() int {
 //
 // setCurrentSong 更新当前歌曲路径并保存到存储。
 func (a *App) setCurrentSong(songPath string) {
+	if a.currentSongPath != songPath {
+		a.stallReloads = 0
+	}
 	a.currentSongPath = songPath
 	a.pendingSongPath = ""
 	a.publishCoverPlayback()

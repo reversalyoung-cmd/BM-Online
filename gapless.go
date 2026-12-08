@@ -25,6 +25,14 @@ const predecodeWindow = 15 * time.Second
 // 恢复推动。一个 tick 半秒，静音死锁因此最多活十秒。
 const stallRecoverTicks = 3
 
+// stallReloadLimit bounds how many times one song is rebuilt after the same
+// position stalls. A song that keeps stalling past it is treated as a failed
+// play, so the queue reports it and moves on instead of reloading forever.
+//
+// stallReloadLimit 限制同一首歌在位置反复停住时被重建的次数。超过后按播放失败
+// 处理，队列报告并继续前进，而不是无限重载。
+const stallReloadLimit = 2
+
 // queuedSong is a decoder prepared to start right after the current one.
 //
 // queuedSong 是准备好接在当前解码器之后播放的解码器。
@@ -374,6 +382,14 @@ func (a *App) watchStall(pos int) {
 	}
 	if a.stallRecoveries > 0 {
 		a.stallRecoveries = 0
+		if a.stallReloads >= stallReloadLimit {
+			path := a.currentSongPath
+			a.stallReloads = 0
+			l.Warnf("播放停摆：重建 %d 次仍停住，按播放失败处理", stallReloadLimit)
+			a.handlePlayFailure(path, uiText("Playback keeps stalling on this song", "这首歌播放反复停住"))
+			return
+		}
+		a.stallReloads++
 		l.Warnf("播放停摆：重新定位无效，重建当前歌曲")
 		a.reloadCurrentSong()
 		return
@@ -416,7 +432,7 @@ func (a *App) reloadCurrentSong() {
 				l.Warnf("重新加载失败：%v", err)
 				return
 			}
-			if err := a.playDecodedSong(path, dec, format, true, true, false, true); err != nil {
+			if err := a.playDecodedSong(path, dec, format, false, true, false, false); err != nil {
 				l.Warnf("重新安装失败：%v", err)
 				return
 			}
