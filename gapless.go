@@ -418,6 +418,7 @@ func (a *App) reloadCurrentSong() {
 	if path == "" {
 		return
 	}
+	gen := a.playGen
 	resumeAt := 0
 	if a.player != nil {
 		speaker.Lock()
@@ -428,6 +429,12 @@ func (a *App) reloadCurrentSong() {
 	a.goSafe("reload song", func() {
 		dec, format, err := a.decodeAudioSource(path)
 		a.enqueueAction(func() {
+			if !a.isCurrentPlayGen(gen) || a.currentSongPath != path {
+				if dec != nil {
+					dec.Close()
+				}
+				return
+			}
 			if err != nil {
 				l.Warnf("重新加载失败：%v", err)
 				return
