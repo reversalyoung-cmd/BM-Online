@@ -363,12 +363,17 @@ func (o *Media) previewColumn() *mediaLevel {
 	}
 	pos, remembered := o.browseHistory[o.previewLevelKey(entry)]
 	rows := children
+	sortMode := previewSortNone
 	if entry.kind == mediaEntryLocalRoot || entry.kind == mediaEntryLocalDir {
-		rows = o.sortLevel(append([]mediaEntry(nil), children...))
+		sortMode = previewSortLocal
 	} else if remembered && pos.sorted {
-		rows = sortOnlineLevel(append([]mediaEntry(nil), children...))
+		sortMode = previewSortOnline
+	}
+	if sortMode != previewSortNone {
+		rows = o.cachedPreviewRows(entry, children, sortMode)
 	}
 	level := &mediaLevel{title: entry.name, entries: rows, cursor: -1, offset: 0}
+	level.widthRev = previewRowsWidthRev(rows)
 	if remembered {
 		level.offset = min(pos.offset, max(len(rows)-1, 0))
 	}
@@ -474,7 +479,7 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	rootW, navW, previewMin := columnWidths()
 	pads := make([]nameWidths, len(cols))
 	for i, col := range cols {
-		pads[i] = nameDisplayWidths(o.nameDisplayMode, levelFileNames(col.entries))
+		pads[i] = o.levelNameWidths(col)
 	}
 	var pcol *mediaLevel
 	var ppad nameWidths
@@ -482,8 +487,8 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	if len(o.levels) > 0 {
 		if preview := o.previewColumn(); preview != nil {
 			pcol = preview
-			ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
-			pfull = o.columnContentWidth(*pcol, ppad)
+			ppad = o.levelNameWidths(*pcol)
+			pfull = o.levelContentWidth(*pcol, ppad)
 		}
 	}
 
@@ -492,7 +497,7 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	searchScope := searchScreen && cols[0].isSearch
 	catWidth := 0
 	if searchScope {
-		catWidth = min(max(o.columnContentWidth(cols[0], pads[0])+leftColumnExtraWidth, searchScopeMinWidth), avail)
+		catWidth = min(max(o.levelContentWidth(cols[0], pads[0])+leftColumnExtraWidth, searchScopeMinWidth), avail)
 	}
 	firstNav := 0
 	baseX := 1
@@ -513,7 +518,7 @@ func (o *Media) planColumns(w int) ([]mediaGeometry, *mediaGeometry) {
 	navCap := autoNavWidth(w)
 	widths := make([]int, len(cols))
 	for i := firstNav; i <= last; i++ {
-		content := o.columnContentWidth(cols[i], pads[i])
+		content := o.levelContentWidth(cols[i], pads[i])
 		width := max(content, navW)
 		limit := max(navCap, w/2)
 		if cols[i].accountList {
@@ -728,8 +733,8 @@ func (o *Media) planColumnsOffline(w int) ([]mediaGeometry, *mediaGeometry) {
 	full := make([]int, len(cols))
 	pads := make([]nameWidths, len(cols))
 	for i, col := range cols {
-		pads[i] = nameDisplayWidths(o.nameDisplayMode, levelFileNames(col.entries))
-		full[i] = o.columnContentWidth(col, pads[i])
+		pads[i] = o.levelNameWidths(col)
+		full[i] = o.levelContentWidth(col, pads[i])
 	}
 	for i, col := range cols {
 		if col.librarySearch && i != len(cols)-1 {
@@ -741,8 +746,8 @@ func (o *Media) planColumnsOffline(w int) ([]mediaGeometry, *mediaGeometry) {
 	pfull := 0
 	if preview := o.previewColumn(); preview != nil {
 		pcol = preview
-		ppad = nameDisplayWidths(o.nameDisplayMode, levelFileNames(pcol.entries))
-		pfull = o.columnContentWidth(*pcol, ppad)
+		ppad = o.levelNameWidths(*pcol)
+		pfull = o.levelContentWidth(*pcol, ppad)
 	}
 
 	avail := w - 1
@@ -990,4 +995,150 @@ func (o *Media) drawMediaRow(geom mediaGeometry, row, listTop int, dim, gutter b
 		line.prefix = strings.Repeat(" ", leftColumnGutter) + line.prefix
 	}
 	return drawColumnCell(geom.x, geom.width, row+listTop, line, style, idx == col.cursor, dim, geom.nameWidths, overflow, !o.offlineLibrary())
+}
+
+// levelWidthKey identifies one width measurement of a level: its identity, the
+// content revision, the name display mode and whether cards are drawn.
+//
+// levelWidthKey 标识一层的某次宽度测量：层的身份、内容版本、
+// 名称显示模式以及是否画卡片。
+type levelWidthKey struct {
+	level string
+	rev   int
+	mode  int
+	card  bool
+}
+
+// levelWidthValue holds the measured name widths and content width of a level.
+// A content width below zero means only the names were measured yet.
+//
+// levelWidthValue 保存一层的名字宽度与内容宽度。
+// 内容宽度为负表示只测过名字。
+type levelWidthValue struct {
+	names   nameWidths
+	content int
+}
+
+// nameDisplayNeedsWidths reports whether one name display mode aligns names and
+// therefore needs the measured field widths.
+//
+// nameDisplayNeedsWidths 报告某个名称显示模式是否对齐名字、因而需要测量字段宽度。
+func nameDisplayNeedsWidths(mode int) bool {
+	return mode == nameDisplayAlign || mode == nameDisplayTitleFirstAlign
+}
+
+// levelNameWidths returns the aligned name widths of one level, cached across
+// frames until the level content or the display mode changes.
+//
+// levelNameWidths 返回一层对齐后的名字宽度，跨帧缓存，层内容或显示模式变化前复用。
+func (o *Media) levelNameWidths(col mediaLevel) nameWidths {
+	if !nameDisplayNeedsWidths(o.nameDisplayMode) {
+		return nameWidths{}
+	}
+	key := levelWidthKey{level: editLevelKey(col), rev: col.widthRev, mode: o.nameDisplayMode, card: o.showCards()}
+	if v, ok := o.widthCache[key]; ok {
+		return v.names
+	}
+	names := nameDisplayWidths(o.nameDisplayMode, levelFileNames(col.entries))
+	o.storeLevelWidth(key, levelWidthValue{names: names, content: -1})
+	return names
+}
+
+// levelContentWidth returns the content width of one level, cached across
+// frames until the level content or the display mode changes.
+//
+// levelContentWidth 返回一层的内容宽度，跨帧缓存，层内容或显示模式变化前复用。
+func (o *Media) levelContentWidth(col mediaLevel, pads nameWidths) int {
+	key := levelWidthKey{level: editLevelKey(col), rev: col.widthRev, mode: o.nameDisplayMode, card: o.showCards()}
+	if v, ok := o.widthCache[key]; ok && v.content >= 0 {
+		return v.content
+	}
+	width := o.columnContentWidth(col, pads)
+	o.storeLevelWidth(key, levelWidthValue{names: pads, content: width})
+	return width
+}
+
+// storeLevelWidth writes one measurement into the cache. The cache drops whole
+// when it grows past a few revisions of the visible levels, so stale revisions
+// never pile up.
+//
+// storeLevelWidth 写入一次测量。缓存超过可见层几个版本时整体清空，
+// 旧版本不会堆积。
+func (o *Media) storeLevelWidth(key levelWidthKey, value levelWidthValue) {
+	if o.widthCache == nil {
+		o.widthCache = make(map[levelWidthKey]levelWidthValue)
+	}
+	if len(o.widthCache) > 256 {
+		o.widthCache = make(map[levelWidthKey]levelWidthValue)
+	}
+	o.widthCache[key] = value
+}
+
+// Preview sort modes of the preview column.
+//
+// 预览列的排序方式。
+const (
+	previewSortNone = iota
+	previewSortLocal
+	previewSortOnline
+)
+
+// previewSortKey identifies one sorted preview row list: the folder, the sort
+// mode, the row count and the edge names. A change in any of them misses the
+// cache, so a refreshed listing never shows the old order.
+//
+// previewSortKey 标识一份排序后的预览行：文件夹、排序方式、行数与首尾名字。
+// 任一项变化都会错过缓存，刷新后的列表不会显示旧顺序。
+type previewSortKey struct {
+	level string
+	mode  int
+	sort  int
+	rows  int
+	first string
+	last  string
+}
+
+// cachedPreviewRows returns the preview children in the order the column
+// shows, sorting a copy once and keeping it until the listing changes.
+//
+// cachedPreviewRows 按预览列显示的顺序返回子行，只复制排序一次，
+// 列表变化前一直复用。
+func (o *Media) cachedPreviewRows(entry mediaEntry, children []mediaEntry, mode int) []mediaEntry {
+	key := previewSortKey{level: o.previewLevelKey(entry), mode: mode, sort: o.sortMode, rows: len(children)}
+	if len(children) > 0 {
+		key.first = children[0].name
+		key.last = children[len(children)-1].name
+	}
+	if rows, ok := o.previewSortCache[key]; ok {
+		return rows
+	}
+	rows := append([]mediaEntry(nil), children...)
+	if mode == previewSortLocal {
+		rows = o.sortLevel(rows)
+	} else {
+		rows = sortOnlineLevel(rows)
+	}
+	if o.previewSortCache == nil {
+		o.previewSortCache = make(map[previewSortKey][]mediaEntry)
+	}
+	if len(o.previewSortCache) > 64 {
+		o.previewSortCache = make(map[previewSortKey][]mediaEntry)
+	}
+	o.previewSortCache[key] = rows
+	return rows
+}
+
+// previewRowsWidthRev turns the names of a preview listing into a revision
+// number. The width measurement only depends on those names, so an equal
+// revision means an equal width.
+//
+// previewRowsWidthRev 把预览列表的名字变成版本号。宽度测量只依赖这些名字，
+// 版本相同即宽度相同。
+func previewRowsWidthRev(rows []mediaEntry) int {
+	rev := len(rows) * 1000003
+	if len(rows) > 0 {
+		rev = rev*31 + cellWidth(rows[0].name)
+		rev = rev*31 + cellWidth(rows[len(rows)-1].name)
+	}
+	return rev
 }

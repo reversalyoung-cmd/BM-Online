@@ -153,6 +153,7 @@ func (o *Media) withTempLocate(level *mediaLevel) {
 	}
 	level.base = append(level.base, *o.tempLocate)
 	level.entries = append(level.entries, *o.tempLocate)
+	level.widthRev++
 }
 
 // clearTempLocate drops the temporary root row of the song the tree could not

@@ -359,6 +359,7 @@ type mediaLevel struct {
 	sorted        bool
 	pinAccount    bool
 	librarySearch bool
+	widthRev      int
 }
 
 // setLevelEntries replaces the entries of a level and remembers the original
@@ -371,6 +372,7 @@ func (l *mediaLevel) setLevelEntries(entries []mediaEntry) {
 	l.base = append([]mediaEntry(nil), entries...)
 	l.entries = entries
 	l.filterEngine = nil
+	l.widthRev++
 }
 
 // Media is the media library page: one tree holding the online catalog
@@ -496,6 +498,9 @@ type Media struct {
 	// 零值表示该前缀没有在等第二个键。
 	editCopyAt   time.Time
 	editSearchAt time.Time
+
+	widthCache       map[levelWidthKey]levelWidthValue
+	previewSortCache map[previewSortKey][]mediaEntry
 
 	// tempLocate is the temporary root row of the song the locate landed on.
 	//
@@ -1966,6 +1971,7 @@ const filterSettle = 60 * time.Millisecond
 // 输入，与只在回车后才跑的在线搜索无关。
 func (o *Media) applyFilter() {
 	level := o.currentLevel()
+	level.widthRev++
 	level.filter = o.searchQuery
 	if level.filter == "" {
 		o.filterGen++
@@ -2113,6 +2119,7 @@ func filterEntries(engine *search.Engine, entries []mediaEntry, query string) []
 // rebuildLevelEntries 按完整行列表重建一个层的可见行：应用层顺序与当前过滤。
 // keepCursor 为真时光标留在原行，否则回到第一行。
 func (o *Media) rebuildLevelEntries(level *mediaLevel, keepCursor bool) {
+	level.widthRev++
 	before, had := entryAtCursor(level)
 	full := append([]mediaEntry(nil), levelSource(level)...)
 	switch {

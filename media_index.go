@@ -101,6 +101,8 @@ type onlineIndex struct {
 	idSongs   map[int64]idxTrack
 	fetching  map[int64][]func(idxPlaylist, error)
 	failed    map[int64]time.Time
+
+	pendingFiles map[int64]string
 }
 
 // onlineCacheDir returns the directory that holds the downloaded songs.
@@ -124,7 +126,6 @@ func newOnlineIndex() *onlineIndex {
 		failed:     make(map[int64]time.Time),
 	}
 	os.MkdirAll(ix.dir, 0755)
-	ix.loadAll()
 	return ix
 }
 
@@ -187,20 +188,26 @@ func splitLine(line string) []string {
 	return strings.Split(line, "\t")
 }
 
-// loadAll reads the user file and every playlist file into memory.
+// loadUserAndList reads the account file and the playlist folder list, so the
+// tree and the playlist covers work before the track files are parsed. The
+// file names wait in pendingFiles for loadTracks.
 //
-// loadAll 把用户文件与全部歌单文件读进内存。
-func (ix *onlineIndex) loadAll() {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
+// loadUserAndList 读取账户文件与歌单列表，树和封面在曲目文件解析前即可用。
+// 文件名存进 pendingFiles 交给 loadTracks。
+func (ix *onlineIndex) loadUserAndList() {
+	var userName string
+	var userID int64
+	var playlists []idxPlaylist
+	byID := make(map[int64]int)
+	pending := make(map[int64]string)
 
 	if data, err := os.ReadFile(filepath.Join(ix.dir, indexUserFile)); err == nil {
 		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 		if len(lines) > 0 {
 			head := splitLine(lines[0])
 			if len(head) >= 2 {
-				ix.userName = head[0]
-				ix.userID, _ = strconv.ParseInt(head[1], 10, 64)
+				userName = head[0]
+				userID, _ = strconv.ParseInt(head[1], 10, 64)
 			}
 			for _, line := range lines[1:] {
 				fields := splitLine(line)
@@ -217,45 +224,82 @@ func (ix *onlineIndex) loadAll() {
 				if len(fields) > 4 {
 					cover = fields[4]
 				}
-				ix.byID[id] = len(ix.playlists)
-				ix.playlists = append(ix.playlists, idxPlaylist{id: id, name: fields[1], count: int(count), owned: owned, cover: cover})
+				byID[id] = len(playlists)
+				playlists = append(playlists, idxPlaylist{id: id, name: fields[1], count: int(count), owned: owned, cover: cover})
 			}
 		}
 	}
 
 	entries, err := os.ReadDir(ix.dir)
-	if err != nil {
-		return
-	}
-	files := make(map[int64]*idxPlaylist)
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		var id int64
-		switch {
-		case strings.HasPrefix(name, "p_") && strings.HasSuffix(name, ".txt"):
-			parsed, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(name, "p_"), ".txt"), 10, 64)
-			if err != nil {
+	if err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
 				continue
 			}
-			id = parsed
-		case name == indexDailyFile:
-			id = dailyPlaylistID
-		default:
-			continue
-		}
-		if pl := ix.parseTracksFile(name, id); pl != nil {
-			if id == dailyPlaylistID || id == int64(GlobalConfig.Online.RadarPlaylistID) {
-				if stat, err := os.Stat(filepath.Join(ix.dir, name)); err == nil && time.Since(stat.ModTime()) > dailyStaleAfter {
-					pl.stale = true
+			name := entry.Name()
+			var id int64
+			switch {
+			case strings.HasPrefix(name, "p_") && strings.HasSuffix(name, ".txt"):
+				parsed, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(name, "p_"), ".txt"), 10, 64)
+				if err != nil {
+					continue
 				}
+				id = parsed
+			case name == indexDailyFile:
+				id = dailyPlaylistID
+			default:
+				continue
 			}
-			files[id] = pl
+			pending[id] = name
 		}
 	}
 
+	ix.mu.Lock()
+	ix.userName = userName
+	ix.userID = userID
+	ix.byID = byID
+	ix.playlists = playlists
+	ix.pendingFiles = pending
+	ix.mu.Unlock()
+}
+
+// loadTracks parses every playlist file and merges the tracks into the index.
+// The files are read and parsed without the lock, so the interface keeps
+// answering while a large index loads, and the result lands in one locked
+// commit.
+//
+// loadTracks 解析全部歌单文件并把曲目合并进索引。文件在锁外读取与解析，
+// 大索引加载期间界面仍可响应，结果一次性加锁提交。
+func (ix *onlineIndex) loadTracks() {
+	ix.mu.Lock()
+	pending := ix.pendingFiles
+	ix.pendingFiles = nil
+	ix.mu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+
+	files := make(map[int64]*idxPlaylist, len(pending))
+	pathSongs := make(map[string]idxTrack)
+	idSongs := make(map[int64]idxTrack)
+	for id, name := range pending {
+		pl := parseTracksFileData(ix.dir, name, id)
+		if pl == nil {
+			continue
+		}
+		if id == dailyPlaylistID || id == int64(GlobalConfig.Online.RadarPlaylistID) {
+			if stat, err := os.Stat(filepath.Join(ix.dir, name)); err == nil && time.Since(stat.ModTime()) > dailyStaleAfter {
+				pl.stale = true
+			}
+		}
+		files[id] = pl
+		for _, track := range pl.tracks {
+			pathSongs[track.path] = track
+			idSongs[track.id] = track
+		}
+	}
+
+	ix.mu.Lock()
 	for i := range ix.playlists {
 		if pl, ok := files[ix.playlists[i].id]; ok {
 			ix.playlists[i].tracks = pl.tracks
@@ -267,14 +311,20 @@ func (ix *onlineIndex) loadAll() {
 			delete(files, ix.playlists[i].id)
 		}
 	}
+	ix.standalone = make(map[int64]*idxPlaylist, len(files))
 	maps.Copy(ix.standalone, files)
+	ix.pathSongs = pathSongs
+	ix.idSongs = idSongs
+	ix.mu.Unlock()
 }
 
-// parseTracksFile parses one playlist file and registers its paths.
+// parseTracksFileData parses one playlist file. The caller merges the tracks
+// into the index, so the parse itself touches no shared state.
 //
-// parseTracksFile 解析一个歌单文件并登记其路径。
-func (ix *onlineIndex) parseTracksFile(fileName string, id int64) *idxPlaylist {
-	data, err := os.ReadFile(filepath.Join(ix.dir, fileName))
+// parseTracksFileData 解析一个歌单文件。调用方把曲目合并进索引，
+// 解析本身不碰共享状态。
+func parseTracksFileData(dir, fileName string, id int64) *idxPlaylist {
+	data, err := os.ReadFile(filepath.Join(dir, fileName))
 	if err != nil {
 		return nil
 	}
@@ -313,10 +363,6 @@ func (ix *onlineIndex) parseTracksFile(fileName string, id int64) *idxPlaylist {
 		pl.tracks = append(pl.tracks, track)
 	}
 	dedupeTrackPaths(pl.tracks)
-	for _, track := range pl.tracks {
-		ix.pathSongs[track.path] = track
-		ix.idSongs[track.id] = track
-	}
 	if pl.name == "" {
 		if id == dailyPlaylistID {
 			pl.name = "每日推荐"

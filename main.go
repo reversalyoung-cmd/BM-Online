@@ -2108,6 +2108,7 @@ func runApplication(dirPath string, songPath string) error {
 	playListPage := NewPlayList(app)
 	app.ncmClient = ncm.NewClient()
 	app.onlineIndex = newOnlineIndex()
+	app.onlineIndex.loadUserAndList()
 	app.onlinePending = make(map[string]time.Time)
 	app.onlineAttempts = make(map[string]int)
 	app.covers = newCoverScheduler(app)
@@ -2117,46 +2118,27 @@ func runApplication(dirPath string, songPath string) error {
 	app.mediaPage = mediaPage
 	app.pages = []Page{playerPage, playListPage, mediaPage}
 	app.installOnlinePathHooks()
-	app.migrateLegacyOnlinePaths()
 	flushStorageWrites()
-	goSafe("daily cover cache", app.cacheDailyCovers)
-	goSafe("daily feeds", app.refreshDailyFeeds)
 	goSafe("startup cache maintenance", app.startupCacheMaintenance)
 
 	if app.currentPageIndex < 0 || app.currentPageIndex >= len(app.pages) {
 		app.currentPageIndex = 0
 	}
 
-	if songPath != "" {
-		app.PlaySongWithSwitchAndRender(songPath, true, false)
-	} else if GlobalConfig.App.SessionMemory >= 3 && !app.offlineMode {
-		currentSong, err := LoadCurrentSong(dirPath)
-		if err != nil {
-			l.Warnf("Could not load current song: %v\n\n无法加载当前歌曲: %v", err, err)
-		}
-
-		var songToPlay string
-		if currentSong != "" {
-			if got, ok := app.resolveLegacyCachePath(currentSong); ok {
-				songToPlay = got
+	goSafe("load online index", func() {
+		app.onlineIndex.loadTracks()
+		app.enqueueAction(func() {
+			app.migrateLegacyOnlinePaths()
+			app.prefetchPlaylistCovers()
+			if app.mediaPage != nil {
+				app.mediaPage.rebuildRoot()
 			}
-		} else if len(app.playHistory) > 0 {
-			songToPlay = app.playHistory[len(app.playHistory)-1]
-		}
-
-		if songToPlay != "" {
-			if !songExistsInPlaylist(songToPlay, app.Playlist) {
-				l.Warnf("Last played song not found in playlist: %s\n\n上次播放的歌曲未在播放列表中找到: %s", songToPlay, songToPlay)
-				app.setCurrentSong("")
-				if playerPage, ok := app.pages[0].(*PlayerPage); ok {
-					playerPage.UpdateSong("")
-				}
-			} else {
-				switchToPlayer := app.currentPageIndex == 0
-				app.PlaySongWithSwitchAndRender(songToPlay, switchToPlayer, false)
-			}
-		}
-	}
+			goSafe("daily cover cache", app.cacheDailyCovers)
+			goSafe("daily feeds", app.refreshDailyFeeds)
+			app.restoreStartupPlayback(songPath, dirPath)
+			app.requestRedraw()
+		})
+	})
 
 	// The interface owns the terminal from here on: log lines go to the file
 	// only, and user-facing messages use desktop notifications.
@@ -2166,6 +2148,50 @@ func runApplication(dirPath string, songPath string) error {
 	runErr := app.Run()
 	app.stopWorkers()
 	return runErr
+}
+
+// restoreStartupPlayback starts the song that was playing at the last exit
+// once the online index holds its tracks, so a placeholder path resolves. A
+// song the user already started before the index landed wins.
+//
+// restoreStartupPlayback 在在线索引持有曲目后播放上次退出时的歌曲，
+// 占位路径因此能解析。索引加载完成前用户已经开播的歌优先。
+func (a *App) restoreStartupPlayback(songPath, dirPath string) {
+	if a.player != nil || a.currentSongPath != "" {
+		return
+	}
+	if songPath != "" {
+		a.PlaySongWithSwitchAndRender(songPath, true, false)
+		return
+	}
+	if GlobalConfig.App.SessionMemory < 3 || a.offlineMode {
+		return
+	}
+	currentSong, err := LoadCurrentSong(dirPath)
+	if err != nil {
+		l.Warnf("Could not load current song: %v\n\n无法加载当前歌曲: %v", err, err)
+	}
+	var songToPlay string
+	if currentSong != "" {
+		if got, ok := a.resolveLegacyCachePath(currentSong); ok {
+			songToPlay = got
+		}
+	} else if len(a.playHistory) > 0 {
+		songToPlay = a.playHistory[len(a.playHistory)-1]
+	}
+	if songToPlay == "" {
+		return
+	}
+	if !songExistsInPlaylist(songToPlay, a.Playlist) {
+		l.Warnf("Last played song not found in playlist: %s\n\n上次播放的歌曲未在播放列表中找到: %s", songToPlay, songToPlay)
+		a.setCurrentSong("")
+		if playerPage, ok := a.pages[0].(*PlayerPage); ok {
+			playerPage.UpdateSong("")
+		}
+		return
+	}
+	switchToPlayer := a.currentPageIndex == 0
+	a.PlaySongWithSwitchAndRender(songToPlay, switchToPlayer, false)
 }
 
 // MarkFileAsCorrupted marks a file as corrupted. Online placeholder paths
