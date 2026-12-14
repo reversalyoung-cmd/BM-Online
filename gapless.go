@@ -33,6 +33,16 @@ const stallRecoverTicks = 3
 // 处理，队列报告并继续前进，而不是无限重载。
 const stallReloadLimit = 2
 
+// streamThinRecoverAfter is how long the buffer may stay thin before the
+// watchdog rebuilds the stream. The buffered stream already pauses and resumes
+// on its own resume threshold, so a short thin stretch needs no rebuild; only
+// a stream that stays thin this long is treated as dead.
+//
+// streamThinRecoverAfter 是缓冲持续不足多久后由看门狗重开流。缓冲流本身已按
+// 恢复阈值自行暂停与恢复，短暂的缓冲不足不需要重建；只有持续这么久仍不足
+// 才当作流已断。
+const streamThinRecoverAfter = 20 * time.Second
+
 // queuedSong is a decoder prepared to start right after the current one.
 //
 // queuedSong 是准备好接在当前解码器之后播放的解码器。
@@ -375,11 +385,19 @@ func (a *App) watchStall(pos int) {
 		return
 	}
 	if playbackBandwidth.thinNow() {
-		l.Warnf("播放停摆：缓冲不足，重开当前歌曲")
+		if a.thinSince.IsZero() {
+			a.thinSince = time.Now()
+		}
+		if time.Since(a.thinSince) < streamThinRecoverAfter {
+			return
+		}
+		a.thinSince = time.Time{}
+		l.Warnf("播放停摆：缓冲持续不足 %s，重开当前歌曲", streamThinRecoverAfter)
 		a.stallRecoveries = 0
 		a.reloadCurrentSong(false)
 		return
 	}
+	a.thinSince = time.Time{}
 	if a.stallRecoveries > 0 {
 		a.stallRecoveries = 0
 		if a.stallReloads >= stallReloadLimit {

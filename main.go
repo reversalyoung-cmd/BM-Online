@@ -341,6 +341,7 @@ type App struct {
 	// stallReloads 记录一首歌因停摆被重建的次数。切歌时清零，
 	// 达到上限后这首歌按播放失败处理，不再重载。
 	stallReloads int
+	thinSince    time.Time
 
 	// notificationsEnabled mirrors enable_notifications at startup and can be
 	// toggled at runtime with the player key; it is never written back to
