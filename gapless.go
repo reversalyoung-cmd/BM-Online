@@ -377,7 +377,7 @@ func (a *App) watchStall(pos int) {
 	if playbackBandwidth.thinNow() {
 		l.Warnf("播放停摆：缓冲不足，重开当前歌曲")
 		a.stallRecoveries = 0
-		a.reloadCurrentSong()
+		a.reloadCurrentSong(false)
 		return
 	}
 	if a.stallRecoveries > 0 {
@@ -391,7 +391,7 @@ func (a *App) watchStall(pos int) {
 		}
 		a.stallReloads++
 		l.Warnf("播放停摆：重新定位无效，重建当前歌曲")
-		a.reloadCurrentSong()
+		a.reloadCurrentSong(true)
 		return
 	}
 	a.stallRecoveries = 1
@@ -408,12 +408,14 @@ func (a *App) watchStall(pos int) {
 }
 
 // reloadCurrentSong reopens the current song through the normal play path, so
-// a chain no seek can revive is rebuilt once. The decode runs in the
-// background and the install runs on the main thread.
+// a chain no seek can revive is rebuilt once. resetDevice also drops the
+// device lock so a suspended audio device is reopened with the song. The
+// decode runs in the background and the install runs on the main thread.
 //
 // reloadCurrentSong 经由正常播放路径重新打开当前歌曲，seek 救不回来的链因此
-// 重建一次。解码在后台，安装回主线程。
-func (a *App) reloadCurrentSong() {
+// 重建一次。resetDevice 同时丢弃设备锁，挂起的音频设备随歌曲重新打开。
+// 解码在后台，安装回主线程。
+func (a *App) reloadCurrentSong(resetDevice bool) {
 	path := a.currentSongPath
 	if path == "" {
 		return
@@ -436,8 +438,16 @@ func (a *App) reloadCurrentSong() {
 				return
 			}
 			if err != nil {
+				if isNetworkFailure(err) {
+					a.retrySongNetwork(func() { a.reloadCurrentSong(resetDevice) })
+					return
+				}
 				l.Warnf("重新加载失败：%v", err)
 				return
+			}
+			if resetDevice {
+				a.deviceLocked = false
+				a.sampleRate = 0
 			}
 			if err := a.playDecodedSong(path, dec, format, false, true, false, false); err != nil {
 				l.Warnf("重新安装失败：%v", err)

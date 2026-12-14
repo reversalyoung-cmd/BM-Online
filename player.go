@@ -53,6 +53,7 @@ type PlayerPage struct {
 	notifDisplayTimer                     int
 	layoutIndicatorTicks                  int
 	overrideLayout                        LayoutType // Override layout (-1=none). / 覆盖布局（-1=无）。
+	pausedAt                              time.Time
 	showLyrics                            bool
 	forceLyrics                           bool
 	showTrans                             bool
@@ -171,6 +172,14 @@ func (p *PlayerPage) ensureLyrics() {
 	}
 }
 
+// pauseRebuildAfter is how long a pause may last before resuming rebuilds the
+// stream and the audio device. A suspended device and a dead stream both look
+// like a silent player afterwards, and the rebuild is the cheapest way back.
+//
+// pauseRebuildAfter 是暂停多久后恢复播放时重建流与音频设备。
+// 挂起的设备与断掉的流在长时间暂停后都表现为无声，重建是最省事的恢复方式。
+const pauseRebuildAfter = 30 * time.Second
+
 // lyricsRequested reports whether the page should load lyrics: the user
 // turned the panel on and the session is not the offline-only player. Loading
 // follows the switch alone, so a track without lyrics never stops the next
@@ -244,7 +253,19 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 	if IsKey(key, GlobalConfig.Keymap.Player.TogglePause) {
 		speaker.Lock()
 		player.ctrl.Paused = !player.ctrl.Paused
+		paused := player.ctrl.Paused
 		speaker.Unlock()
+		if paused {
+			p.pausedAt = time.Now()
+		} else {
+			longPause := !p.pausedAt.IsZero() && time.Since(p.pausedAt) > pauseRebuildAfter
+			p.pausedAt = time.Time{}
+			if longPause || playbackBandwidth.thinNow() {
+				if p.app != nil {
+					p.app.reloadCurrentSong(true)
+				}
+			}
+		}
 		if mprisServer != nil {
 			mprisServer.UpdatePlaybackStatus(!player.ctrl.Paused)
 		}
