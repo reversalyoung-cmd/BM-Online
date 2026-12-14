@@ -135,6 +135,7 @@ type App struct {
 	mediaPage        *Media
 	onlinePending    map[string]time.Time
 	suspendedSpeaker atomic.Bool
+	resumeRetries    atomic.Int32
 	networkRetries   int
 	onlineAttempts   map[string]int
 	warmer           *streamWarmer
@@ -1255,6 +1256,17 @@ func (a *App) setCurrentSong(songPath string) {
 	SaveCurrentSong(songPath, a.LibraryPath)
 }
 
+// speakerResumeDelay and speakerResumeLimit bound the retries of a failed
+// device resume, so a suspended device that needs a moment never turns into a
+// failed song.
+//
+// speakerResumeDelay 与 speakerResumeLimit 限制设备恢复的重试间隔与次数，
+// 需要一点时间才回来的挂起设备不会被当成播放失败。
+const (
+	speakerResumeDelay = 2 * time.Second
+	speakerResumeLimit = 5
+)
+
 // suspendSpeaker parks the audio device while no sound plays. The ctrl keeps
 // the paused state, so the stall watchdog still knows the player is paused.
 //
@@ -1281,7 +1293,29 @@ func (a *App) resumeSpeaker() {
 	if err := speaker.Resume(); err != nil {
 		a.suspendedSpeaker.Store(true)
 		l.Warnf("Could not resume the audio device: %v\n\n恢复音频设备失败：%v", err, err)
+		a.scheduleSpeakerResume()
+		return
 	}
+	a.resumeRetries.Store(0)
+}
+
+// scheduleSpeakerResume retries a failed device resume with a short pause. A
+// device that stays away past the retry limit only reports itself unavailable:
+// the queue keeps the song instead of treating it as a broken file.
+//
+// scheduleSpeakerResume 在短间隔后重试失败的设备恢复。超过重试上限仍不可用时
+// 只提示设备不可用，队列保留这首歌，而不是把它当作坏文件跳过。
+func (a *App) scheduleSpeakerResume() {
+	if a.resumeRetries.Add(1) > speakerResumeLimit {
+		a.resumeRetries.Store(0)
+		a.enqueueAction(func() {
+			a.sendErrorNotification(uiText("Audio device unavailable", "音频设备不可用"))
+		})
+		return
+	}
+	time.AfterFunc(speakerResumeDelay, func() {
+		a.safeRun("resume audio device", a.resumeSpeaker)
+	})
 }
 
 // playingSongPath returns the song the audio chain is actually streaming.

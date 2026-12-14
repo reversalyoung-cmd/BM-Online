@@ -394,12 +394,17 @@ func (a *App) watchStall(pos int) {
 		a.thinSince = time.Time{}
 		l.Warnf("播放停摆：缓冲持续不足 %s，重开当前歌曲", streamThinRecoverAfter)
 		a.stallRecoveries = 0
-		a.reloadCurrentSong(false)
+		a.reloadCurrentSong()
 		return
 	}
 	a.thinSince = time.Time{}
 	if a.stallRecoveries > 0 {
 		a.stallRecoveries = 0
+		if a.suspendedSpeaker.Load() {
+			l.Warnf("播放停摆：音频设备仍未就绪，等待恢复")
+			a.stallReloads = 0
+			return
+		}
 		if a.stallReloads >= stallReloadLimit {
 			path := a.currentSongPath
 			a.stallReloads = 0
@@ -409,7 +414,7 @@ func (a *App) watchStall(pos int) {
 		}
 		a.stallReloads++
 		l.Warnf("播放停摆：重新定位无效，重建当前歌曲")
-		a.reloadCurrentSong(true)
+		a.reloadCurrentSong()
 		return
 	}
 	a.stallRecoveries = 1
@@ -426,14 +431,16 @@ func (a *App) watchStall(pos int) {
 }
 
 // reloadCurrentSong reopens the current song through the normal play path, so
-// a chain no seek can revive is rebuilt once. resetDevice also drops the
-// device lock so a suspended audio device is reopened with the song. The
-// decode runs in the background and the install runs on the main thread.
+// a chain no seek can revive is rebuilt once. The audio device is left alone:
+// the suspend/resume path owns it, and rebuilding it here made PulseAudio
+// reinitialization time out after a long pause. The decode runs in the
+// background and the install runs on the main thread.
 //
 // reloadCurrentSong 经由正常播放路径重新打开当前歌曲，seek 救不回来的链因此
-// 重建一次。resetDevice 同时丢弃设备锁，挂起的音频设备随歌曲重新打开。
+// 重建一次。音频设备不动：挂起与恢复由 suspend/resume 负责，
+// 在这里重建会让 PulseAudio 在长时间暂停后重初始化超时。
 // 解码在后台，安装回主线程。
-func (a *App) reloadCurrentSong(resetDevice bool) {
+func (a *App) reloadCurrentSong() {
 	path := a.currentSongPath
 	if path == "" {
 		return
@@ -457,15 +464,11 @@ func (a *App) reloadCurrentSong(resetDevice bool) {
 			}
 			if err != nil {
 				if isNetworkFailure(err) {
-					a.retrySongNetwork(func() { a.reloadCurrentSong(resetDevice) })
+					a.retrySongNetwork(func() { a.reloadCurrentSong() })
 					return
 				}
 				l.Warnf("重新加载失败：%v", err)
 				return
-			}
-			if resetDevice {
-				a.deviceLocked = false
-				a.sampleRate = 0
 			}
 			if err := a.playDecodedSong(path, dec, format, false, true, false, false); err != nil {
 				l.Warnf("重新安装失败：%v", err)
