@@ -212,13 +212,29 @@ func isNetworkFailure(err error) bool {
 	return false
 }
 
+// networkRetryLimit bounds how many silent network retries one song gets. Past
+// it the song counts as a failed play, so the queue reports it and moves on
+// instead of waiting forever.
+//
+// networkRetryLimit 限制一首歌静默重试网络失败的次数。超过后按播放失败处理，
+// 队列报告并继续前进，而不是一直等下去。
+const networkRetryLimit = 5
+
 // retrySongNetwork keeps loading one song after a network failure: the same
 // work restarts after a short pause and any newer play request replaces it.
-// Nothing is reported and no song is skipped.
+// Nothing is reported and no song is skipped until the retry limit runs out.
 //
 // retrySongNetwork 在网络失败后继续加载同一首歌：稍后重跑同一件事，更新的
 // 播放请求会作废它。不发通知也不跳歌。
 func (a *App) retrySongNetwork(again func()) {
+	a.networkRetries++
+	if a.networkRetries > networkRetryLimit {
+		a.networkRetries = 0
+		path := a.currentSongPath
+		l.Warnf("网络重试超过 %d 次，按播放失败处理\n\nNetwork retries over %d, treating the song as failed", networkRetryLimit, networkRetryLimit)
+		a.handlePlayFailure(path, uiText("Network unreachable", "网络不可达"))
+		return
+	}
 	gen := a.playGen
 	time.AfterFunc(networkRetryDelay, func() {
 		a.safeRun("network retry", func() {

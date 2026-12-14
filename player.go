@@ -244,7 +244,15 @@ func (p *PlayerPage) HandleKey(key rune) (Page, bool, error) {
 	if IsKey(key, GlobalConfig.Keymap.Player.TogglePause) {
 		speaker.Lock()
 		player.ctrl.Paused = !player.ctrl.Paused
+		paused := player.ctrl.Paused
 		speaker.Unlock()
+		if p.app != nil {
+			if paused {
+				p.app.suspendSpeaker()
+			} else {
+				p.app.resumeSpeaker()
+			}
+		}
 		if mprisServer != nil {
 			mprisServer.UpdatePlaybackStatus(!player.ctrl.Paused)
 		}

@@ -472,6 +472,9 @@ func (m *MPRISServer) Pause() *dbus.Error {
 		if wasPlaying {
 			m.UpdatePlaybackStatus(false)
 		}
+		if m.app != nil {
+			m.app.suspendSpeaker()
+		}
 	}
 	return nil
 }
@@ -486,6 +489,13 @@ func (m *MPRISServer) PlayPause() *dbus.Error {
 		playing := !m.player.ctrl.Paused
 		speaker.Unlock()
 		m.UpdatePlaybackStatus(playing)
+		if m.app != nil {
+			if playing {
+				m.app.resumeSpeaker()
+			} else {
+				m.app.suspendSpeaker()
+			}
+		}
 	}
 	return nil
 }
@@ -514,6 +524,9 @@ func (m *MPRISServer) Stop() *dbus.Error {
 	m.mu.Lock()
 	m.stoppedPlayback = true
 	m.mu.Unlock()
+	if m.app != nil {
+		m.app.suspendSpeaker()
+	}
 	m.NotifySeek(0)
 	m.UpdatePlaybackStatus(false)
 	return nil
@@ -530,6 +543,9 @@ func (m *MPRISServer) Play() *dbus.Error {
 		speaker.Unlock()
 		if wasPaused {
 			m.UpdatePlaybackStatus(true)
+		}
+		if m.app != nil {
+			m.app.resumeSpeaker()
 		}
 	}
 	return nil

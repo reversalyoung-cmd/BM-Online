@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -141,7 +142,8 @@ var errStreamStall = errors.New("stream stalled without data\n\n流停顿且无�
 // httpStatusError 报告服务端用状态码而非音频字节应答的范围请求，
 // 重试策略据此区分服务端故障与链路故障。
 type httpStatusError struct {
-	code int
+	code       int
+	retryAfter time.Duration
 }
 
 // Error returns the bilingual message the upper layers show.
@@ -149,6 +151,28 @@ type httpStatusError struct {
 // Error 返回上层展示的双语文案。
 func (e *httpStatusError) Error() string {
 	return "the server refused the stream\n\n服务繁忙，请稍后再试"
+}
+
+// retryAfterFromHeader parses a Retry-After header: either delta seconds or an
+// HTTP date. A missing or invalid value reports zero, so the caller keeps its
+// own backoff.
+//
+// retryAfterFromHeader 解析 Retry-After 头：或为秒数，或为 HTTP 日期。
+// 缺失或无效时返回零，调用方沿用自身退避。
+func retryAfterFromHeader(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		if wait := time.Until(at); wait > 0 {
+			return wait
+		}
+	}
+	return 0
 }
 
 // isServerError reports whether a fetch failure is a server answer that may
@@ -661,13 +685,18 @@ func (s *httpRangeStream) streamRange(ctx context.Context, from, to int64, epoch
 			return at, nil
 		}
 		s.noteWait()
-		if server && s.waitExpired() {
+		if s.waitExpired() {
 			return at, err
+		}
+		wait := backoff
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && statusErr.retryAfter > wait {
+			wait = min(statusErr.retryAfter, streamRetryBackoffCap*6)
 		}
 		select {
 		case <-ctx.Done():
 			return at, nil
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 		backoff = min(backoff*2, streamRetryBackoffCap)
 	}
@@ -715,7 +744,7 @@ func (s *httpRangeStream) streamOnce(ctx context.Context, from, to int64, epoch 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent && !(resp.StatusCode == http.StatusOK && from == 0) {
-		return from, &httpStatusError{code: resp.StatusCode}
+		return from, &httpStatusError{code: resp.StatusCode, retryAfter: retryAfterFromHeader(resp.Header.Get("Retry-After"))}
 	}
 	at := from
 	reader := newStallReader(resp.Body)

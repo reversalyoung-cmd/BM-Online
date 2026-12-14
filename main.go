@@ -112,6 +112,14 @@ func consumeCSISequence(keys chan rune, keyCh chan<- rune) {
 // App represents the main TUI application and holds shared state.
 //
 // App 代表主TUI应用程序并持有共享状态。
+// Lock order: speaker lock, then the pending mutex, then the playback
+// mutexes. The audio goroutine holds the speaker lock while it streams, so a
+// path that holds another lock must not take the speaker lock. Asynchronous
+// playback installs check the play generation before touching the player.
+//
+// 锁顺序：先 speaker 锁，再 pending 互斥量，最后播放相关的互斥量。音频协程
+// 在流式播放时持有 speaker 锁，持有其它锁的路径不得再取 speaker 锁。
+// 异步安装播放前都要检查播放世代，确认自己仍是最新的请求。
 type App struct {
 	player           *audioPlayer
 	mprisServer      *MPRISServer
@@ -126,6 +134,8 @@ type App struct {
 	onlineIndex      *onlineIndex
 	mediaPage        *Media
 	onlinePending    map[string]time.Time
+	suspendedSpeaker atomic.Bool
+	networkRetries   int
 	onlineAttempts   map[string]int
 	warmer           *streamWarmer
 	switchMu         sync.Mutex
@@ -1009,6 +1019,8 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 // 并重绘播放器页面。recordHistory 控制是否写入播放历史，notify 控制是否发送
 // 歌曲变更通知。
 func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, format beep.Format, switchToPlayer, forceRender, recordHistory, notify bool) error {
+	a.resumeSpeaker()
+	a.networkRetries = 0
 	a.stopCurrentPlayback()
 	a.invalidatePendingNext()
 
@@ -1234,11 +1246,41 @@ func (a *App) getEffectiveHistorySize() int {
 func (a *App) setCurrentSong(songPath string) {
 	if a.currentSongPath != songPath {
 		a.stallReloads = 0
+		a.networkRetries = 0
 	}
 	a.currentSongPath = songPath
 	a.pendingSongPath = ""
 	a.publishCoverPlayback()
 	SaveCurrentSong(songPath, a.LibraryPath)
+}
+
+// suspendSpeaker parks the audio device while no sound plays. The ctrl keeps
+// the paused state, so the stall watchdog still knows the player is paused.
+//
+// suspendSpeaker 在没有声音时挂起音频设备。ctrl 保留暂停状态，
+// 停摆看门狗因此仍知道播放器处于暂停。
+func (a *App) suspendSpeaker() {
+	if !a.suspendedSpeaker.CompareAndSwap(false, true) {
+		return
+	}
+	if err := speaker.Suspend(); err != nil {
+		a.suspendedSpeaker.Store(false)
+		l.Warnf("Could not suspend the audio device: %v\n\n暂停音频设备失败：%v", err, err)
+	}
+}
+
+// resumeSpeaker brings a parked audio device back before a stream plays, so a
+// song started while paused is not silent.
+//
+// resumeSpeaker 在播放前唤醒已挂起的音频设备，暂停中开始的歌不会无声。
+func (a *App) resumeSpeaker() {
+	if !a.suspendedSpeaker.CompareAndSwap(true, false) {
+		return
+	}
+	if err := speaker.Resume(); err != nil {
+		a.suspendedSpeaker.Store(true)
+		l.Warnf("Could not resume the audio device: %v\n\n恢复音频设备失败：%v", err, err)
+	}
 }
 
 // playingSongPath returns the song the audio chain is actually streaming.

@@ -280,8 +280,13 @@ func (o *Media) View() {
 			progress = fmt.Sprintf(uiText("Downloading %d/%d", "正在下载 %d/%d"), done, total)
 		}
 	}
-	if progress == "" && !o.offlineLibrary() && playbackBandwidth.thinNow() {
-		progress = uiText("Buffering", "缓冲中")
+	if progress == "" && !o.offlineLibrary() {
+		switch {
+		case playbackBandwidth.thinNow():
+			progress = uiText("Buffering", "缓冲中")
+		case o.app != nil && o.app.networkRetries > 0:
+			progress = fmt.Sprintf(uiText("Retrying %d/%d", "重连中 %d/%d"), o.app.networkRetries, networkRetryLimit)
+		}
 	}
 	footerWidth := w
 	if progress != "" {
