@@ -130,27 +130,30 @@ type App struct {
 	// and mediaPage is the page that drives both.
 	//
 	// ncmClient 对接网易云音乐，onlineIndex 保存曲库索引，mediaPage 是驱动两者的页面。
-	ncmClient            *ncm.Client
-	onlineIndex          *onlineIndex
-	mediaPage            *Media
-	onlinePending        map[string]time.Time
-	suspendedSpeaker     atomic.Bool
-	resumeRetries        atomic.Int32
-	deviceRecovering     atomic.Bool
-	deviceRecoverRetries atomic.Int32
-	networkRetries       int
-	onlineAttempts       map[string]int
-	warmer               *streamWarmer
-	switchMu             sync.Mutex
-	switchPaused         bool
-	switchSeq            int
-	playGen              int
-	logRedrawPending     atomic.Bool
-	recoveryMu           sync.Mutex
-	recoveryTimer        *time.Timer
-	notifyMu             sync.Mutex
-	notifyPending        [3]string
-	notifyTimer          *time.Timer
+	ncmClient             *ncm.Client
+	onlineIndex           *onlineIndex
+	mediaPage             *Media
+	onlinePending         map[string]time.Time
+	suspendedSpeaker      atomic.Bool
+	resumeRetries         atomic.Int32
+	deviceRecovering      atomic.Bool
+	deviceRecoverRetries  atomic.Int32
+	deviceRecovered       bool
+	deviceNextRecoverAt   time.Time
+	deviceRecoverNotified bool
+	networkRetries        int
+	onlineAttempts        map[string]int
+	warmer                *streamWarmer
+	switchMu              sync.Mutex
+	switchPaused          bool
+	switchSeq             int
+	playGen               int
+	logRedrawPending      atomic.Bool
+	recoveryMu            sync.Mutex
+	recoveryTimer         *time.Timer
+	notifyMu              sync.Mutex
+	notifyPending         [3]string
+	notifyTimer           *time.Timer
 	// notifySeq numbers the song change notifications and notifyPendingID is
 	// the number of the pending one, so a slow cover wait never lets an older
 	// song overwrite a newer pending entry.
@@ -1251,6 +1254,7 @@ func (a *App) setCurrentSong(songPath string) {
 	if a.currentSongPath != songPath {
 		a.stallReloads = 0
 		a.networkRetries = 0
+		a.deviceRecovered = false
 	}
 	a.currentSongPath = songPath
 	a.pendingSongPath = ""
@@ -1283,14 +1287,20 @@ const (
 )
 
 // recoverAudioDevice reinitializes the audio device in the background when the
-// playback position stops at zero: the device accepted Resume but pulls no
-// samples. On success the current song is rebuilt on the fresh device; on
-// failure it retries with backoff and never marks the song as broken.
+// playback position stops moving: the device accepted Resume but pulls no
+// samples. A failure retries with exponential backoff up to thirty seconds and
+// reports the device unavailable once, so a missing PulseAudio service is not
+// hammered once per second. On success the current song is rebuilt on the
+// fresh device; the song is never marked as broken.
 //
-// recoverAudioDevice 在播放位置停在 0 时于后台重新初始化音频设备：
-// 设备接受了 Resume 却不再拉取采样。成功后在新设备上重建当前歌；
-// 失败按退避重试，绝不把歌曲标记为损坏。
+// recoverAudioDevice 在播放位置不再前进时于后台重新初始化音频设备：
+// 设备接受了 Resume 却不再拉取采样。失败按指数退避重试，上限 30 秒，
+// 并只报告一次设备不可用，缺失的 PulseAudio 服务不会被每秒轰炸。
+// 成功后在新设备上重建当前歌；绝不把歌曲标记为损坏。
 func (a *App) recoverAudioDevice() {
+	if time.Now().Before(a.deviceNextRecoverAt) {
+		return
+	}
 	if !a.deviceRecovering.CompareAndSwap(false, true) {
 		return
 	}
@@ -1304,19 +1314,21 @@ func (a *App) recoverAudioDevice() {
 		a.enqueueAction(func() {
 			a.deviceRecovering.Store(false)
 			if err != nil {
-				l.Warnf("音频设备重新初始化失败：%v\n\nAudio device reinitialization failed: %v", err, err)
-				if a.deviceRecoverRetries.Add(1) > deviceRecoverLimit {
-					a.deviceRecoverRetries.Store(0)
+				retries := a.deviceRecoverRetries.Add(1)
+				delay := min(deviceRecoverDelay<<min(retries-1, 4), 30*time.Second)
+				a.deviceNextRecoverAt = time.Now().Add(delay)
+				l.Warnf("音频设备重新初始化失败，%s 后重试：%v\n\nAudio device reinitialization failed, retrying in %s: %v", delay, err, delay, err)
+				if retries >= deviceRecoverLimit && !a.deviceRecoverNotified {
+					a.deviceRecoverNotified = true
 					a.sendErrorNotification(uiText("Audio device unavailable", "音频设备不可用"))
-					return
 				}
-				time.AfterFunc(deviceRecoverDelay, func() {
-					a.safeRun("recover audio device", a.recoverAudioDevice)
-				})
 				return
 			}
 			a.deviceRecoverRetries.Store(0)
+			a.deviceRecoverNotified = false
+			a.deviceNextRecoverAt = time.Time{}
 			a.deviceLocked = true
+			a.deviceRecovered = true
 			a.reloadCurrentSong()
 		})
 	})

@@ -374,6 +374,11 @@ func (a *App) watchStall(pos int) {
 		a.stallTicks = 0
 		return
 	}
+	if a.suspendedSpeaker.Load() || a.deviceRecovering.Load() || time.Now().Before(a.deviceNextRecoverAt) {
+		a.stallTicks = 0
+		a.stallReloads = 0
+		return
+	}
 	a.stallTicks++
 	if a.stallTicks < stallRecoverTicks {
 		return
@@ -400,21 +405,17 @@ func (a *App) watchStall(pos int) {
 	a.thinSince = time.Time{}
 	if a.stallRecoveries > 0 {
 		a.stallRecoveries = 0
-		if a.suspendedSpeaker.Load() || a.deviceRecovering.Load() {
-			l.Warnf("播放停摆：音频设备仍未就绪，等待恢复")
-			a.stallReloads = 0
-			return
-		}
 		if a.stallReloads >= stallReloadLimit {
 			path := a.currentSongPath
 			a.stallReloads = 0
-			if pos == 0 {
-				l.Warnf("播放停摆：位置 0 不推进，重置音频设备")
-				a.recoverAudioDevice()
+			if a.deviceRecovered {
+				a.deviceRecovered = false
+				l.Warnf("播放停摆：设备恢复后仍停住，按播放失败处理")
+				a.handlePlayFailure(path, uiText("Playback keeps stalling on this song", "这首歌播放反复停住"))
 				return
 			}
-			l.Warnf("播放停摆：重建 %d 次仍停住，按播放失败处理", stallReloadLimit)
-			a.handlePlayFailure(path, uiText("Playback keeps stalling on this song", "这首歌播放反复停住"))
+			l.Warnf("播放停摆：多次重建仍停住，重置音频设备")
+			a.recoverAudioDevice()
 			return
 		}
 		a.stallReloads++
