@@ -130,25 +130,27 @@ type App struct {
 	// and mediaPage is the page that drives both.
 	//
 	// ncmClient 对接网易云音乐，onlineIndex 保存曲库索引，mediaPage 是驱动两者的页面。
-	ncmClient        *ncm.Client
-	onlineIndex      *onlineIndex
-	mediaPage        *Media
-	onlinePending    map[string]time.Time
-	suspendedSpeaker atomic.Bool
-	resumeRetries    atomic.Int32
-	networkRetries   int
-	onlineAttempts   map[string]int
-	warmer           *streamWarmer
-	switchMu         sync.Mutex
-	switchPaused     bool
-	switchSeq        int
-	playGen          int
-	logRedrawPending atomic.Bool
-	recoveryMu       sync.Mutex
-	recoveryTimer    *time.Timer
-	notifyMu         sync.Mutex
-	notifyPending    [3]string
-	notifyTimer      *time.Timer
+	ncmClient            *ncm.Client
+	onlineIndex          *onlineIndex
+	mediaPage            *Media
+	onlinePending        map[string]time.Time
+	suspendedSpeaker     atomic.Bool
+	resumeRetries        atomic.Int32
+	deviceRecovering     atomic.Bool
+	deviceRecoverRetries atomic.Int32
+	networkRetries       int
+	onlineAttempts       map[string]int
+	warmer               *streamWarmer
+	switchMu             sync.Mutex
+	switchPaused         bool
+	switchSeq            int
+	playGen              int
+	logRedrawPending     atomic.Bool
+	recoveryMu           sync.Mutex
+	recoveryTimer        *time.Timer
+	notifyMu             sync.Mutex
+	notifyPending        [3]string
+	notifyTimer          *time.Timer
 	// notifySeq numbers the song change notifications and notifyPendingID is
 	// the number of the pending one, so a slow cover wait never lets an older
 	// song overwrite a newer pending entry.
@@ -1266,6 +1268,59 @@ const (
 	speakerResumeDelay = 2 * time.Second
 	speakerResumeLimit = 5
 )
+
+// deviceRecoverDelay and deviceRecoverLimit bound the reinitialization of an
+// audio device that stays silent. A device that answers Resume but never pulls
+// samples is rebuilt in the background with backoff, and a device that stays
+// away past the limit only reports itself unavailable.
+//
+// deviceRecoverDelay 与 deviceRecoverLimit 限制无声音频设备重新初始化的间隔
+// 与次数。Resume 返回成功却不再拉取采样的设备在后台按退避重建，
+// 超过上限仍不可用时只提示设备不可用。
+const (
+	deviceRecoverDelay = 2 * time.Second
+	deviceRecoverLimit = 5
+)
+
+// recoverAudioDevice reinitializes the audio device in the background when the
+// playback position stops at zero: the device accepted Resume but pulls no
+// samples. On success the current song is rebuilt on the fresh device; on
+// failure it retries with backoff and never marks the song as broken.
+//
+// recoverAudioDevice 在播放位置停在 0 时于后台重新初始化音频设备：
+// 设备接受了 Resume 却不再拉取采样。成功后在新设备上重建当前歌；
+// 失败按退避重试，绝不把歌曲标记为损坏。
+func (a *App) recoverAudioDevice() {
+	if !a.deviceRecovering.CompareAndSwap(false, true) {
+		return
+	}
+	rate := a.sampleRate
+	if rate == 0 {
+		rate = 44100
+	}
+	l.Warnf("音频设备不推进，重新初始化\n\nAudio device is not pulling samples, reinitializing")
+	goSafe("recover audio device", func() {
+		err := speaker.ReInit(rate, rate.N(time.Second/30))
+		a.enqueueAction(func() {
+			a.deviceRecovering.Store(false)
+			if err != nil {
+				l.Warnf("音频设备重新初始化失败：%v\n\nAudio device reinitialization failed: %v", err, err)
+				if a.deviceRecoverRetries.Add(1) > deviceRecoverLimit {
+					a.deviceRecoverRetries.Store(0)
+					a.sendErrorNotification(uiText("Audio device unavailable", "音频设备不可用"))
+					return
+				}
+				time.AfterFunc(deviceRecoverDelay, func() {
+					a.safeRun("recover audio device", a.recoverAudioDevice)
+				})
+				return
+			}
+			a.deviceRecoverRetries.Store(0)
+			a.deviceLocked = true
+			a.reloadCurrentSong()
+		})
+	})
+}
 
 // suspendSpeaker parks the audio device while no sound plays. The ctrl keeps
 // the paused state, so the stall watchdog still knows the player is paused.
