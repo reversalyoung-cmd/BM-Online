@@ -212,6 +212,57 @@ func isNetworkFailure(err error) bool {
 	return false
 }
 
+// serverBackoffBase and serverBackoffCap bound the wait after the server
+// refuses a stream: the wait doubles per refusal up to the cap, so a busy or
+// rate limited server is not hammered every watchdog tick. serverBusyNotifyAfter
+// refusals in a row report the busy server once.
+//
+// serverBackoffBase 与 serverBackoffCap 限制服务端拒绝流后的等待：
+// 每次拒绝等待翻倍到上限，繁忙或限流的服务端不会被看门狗每轮轰炸。
+// 连续 serverBusyNotifyAfter 次拒绝提示一次服务繁忙。
+const (
+	serverBackoffBase     = 5 * time.Second
+	serverBackoffCap      = 60 * time.Second
+	serverBusyNotifyAfter = 3
+)
+
+// noteServerBusy records one server refusal and starts the backoff. It reports
+// false when the error is not a server answer, so the caller keeps its own
+// handling.
+//
+// noteServerBusy 记录一次服务端拒绝并开始退避。错误不是服务端应答时返回
+// false，调用方沿用自身的处理。
+func (a *App) noteServerBusy(err error) bool {
+	var statusErr *httpStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	delay := statusErr.retryAfter
+	if delay <= 0 {
+		delay = serverBackoffBase << min(a.serverBusyCount, 4)
+	}
+	if delay > serverBackoffCap {
+		delay = serverBackoffCap
+	}
+	a.serverBusyCount++
+	a.serverBackoffUntil = time.Now().Add(delay)
+	if a.serverBusyCount >= serverBusyNotifyAfter && !a.serverBusyNotified {
+		a.serverBusyNotified = true
+		a.sendErrorNotification(uiText("Server busy, try again later", "服务繁忙，请稍后再试"))
+	}
+	return true
+}
+
+// clearServerBackoff resets the server refusal state after a stream plays or
+// the song changes.
+//
+// clearServerBackoff 在流成功播放或切歌后重置服务端拒绝状态。
+func (a *App) clearServerBackoff() {
+	a.serverBackoffUntil = time.Time{}
+	a.serverBusyCount = 0
+	a.serverBusyNotified = false
+}
+
 // networkRetryLimit bounds how many silent network retries one song gets. Past
 // it the song counts as a failed play, so the queue reports it and moves on
 // instead of waiting forever.
@@ -227,6 +278,9 @@ const networkRetryLimit = 5
 // retrySongNetwork 在网络失败后继续加载同一首歌：稍后重跑同一件事，更新的
 // 播放请求会作废它。不发通知也不跳歌。
 func (a *App) retrySongNetwork(again func()) {
+	if time.Now().Before(a.serverBackoffUntil) {
+		return
+	}
 	a.networkRetries++
 	if a.networkRetries > networkRetryLimit {
 		a.networkRetries = 0
@@ -783,6 +837,9 @@ func (a *App) startOnlineAdvance(path string) {
 	if a.offlineMode {
 		return
 	}
+	if time.Now().Before(a.serverBackoffUntil) {
+		return
+	}
 	if !a.markOnlinePending(path) {
 		l.Warnf("在线推进被跳过：%q 已在推进中", path)
 		return
@@ -817,6 +874,10 @@ func (a *App) startOnlineAdvance(path string) {
 			}
 			if err != nil {
 				if a.mediaPage != nil && a.mediaPage.noteMediaError(err) {
+					return
+				}
+				if a.noteServerBusy(err) {
+					l.Warnf("在线推进被服务端拒绝，退避后重试：%v\n\nAdvance refused by the server, retrying after backoff: %v", err, err)
 					return
 				}
 				if isNetworkFailure(err) {

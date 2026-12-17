@@ -143,6 +143,9 @@ type App struct {
 	deviceRecovered       bool
 	deviceNextRecoverAt   time.Time
 	deviceRecoverNotified bool
+	serverBackoffUntil    time.Time
+	serverBusyCount       int
+	serverBusyNotified    bool
 	networkRetries        int
 	onlineAttempts        map[string]int
 	warmer                *streamWarmer
@@ -1067,6 +1070,7 @@ func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, f
 	speaker.Play(a.player.volume)
 
 	a.setCurrentSong(songPath)
+	a.clearServerBackoff()
 	if recordHistory {
 		a.addToPlayHistory(songPath)
 	}

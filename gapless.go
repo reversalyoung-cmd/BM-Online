@@ -385,7 +385,7 @@ func (a *App) watchStall(pos int) {
 		a.stallTicks = 0
 		return
 	}
-	if a.deviceRecovering.Load() || a.softRestarting.Load() || time.Now().Before(a.deviceNextRecoverAt) {
+	if a.deviceRecovering.Load() || a.softRestarting.Load() || time.Now().Before(a.deviceNextRecoverAt) || time.Now().Before(a.serverBackoffUntil) {
 		a.stallTicks = 0
 		a.stallReloads = 0
 		return
@@ -480,6 +480,10 @@ func (a *App) reloadCurrentSong() {
 				return
 			}
 			if err != nil {
+				if a.noteServerBusy(err) {
+					l.Warnf("重新加载被服务端拒绝，退避后重试：%v\n\nReload refused by the server, retrying after backoff: %v", err, err)
+					return
+				}
 				if isNetworkFailure(err) {
 					a.retrySongNetwork(func() { a.reloadCurrentSong() })
 					return
