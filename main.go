@@ -134,8 +134,6 @@ type App struct {
 	onlineIndex           *onlineIndex
 	mediaPage             *Media
 	onlinePending         map[string]time.Time
-	suspendedSpeaker      atomic.Bool
-	resumeRetries         atomic.Int32
 	deviceRecovering      atomic.Bool
 	deviceRecoverRetries  atomic.Int32
 	deviceRecovered       bool
@@ -1026,7 +1024,6 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 // 并重绘播放器页面。recordHistory 控制是否写入播放历史，notify 控制是否发送
 // 歌曲变更通知。
 func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, format beep.Format, switchToPlayer, forceRender, recordHistory, notify bool) error {
-	a.resumeSpeaker()
 	a.networkRetries = 0
 	a.stopCurrentPlayback()
 	a.invalidatePendingNext()
@@ -1262,17 +1259,6 @@ func (a *App) setCurrentSong(songPath string) {
 	SaveCurrentSong(songPath, a.LibraryPath)
 }
 
-// speakerResumeDelay and speakerResumeLimit bound the retries of a failed
-// device resume, so a suspended device that needs a moment never turns into a
-// failed song.
-//
-// speakerResumeDelay 与 speakerResumeLimit 限制设备恢复的重试间隔与次数，
-// 需要一点时间才回来的挂起设备不会被当成播放失败。
-const (
-	speakerResumeDelay = 2 * time.Second
-	speakerResumeLimit = 5
-)
-
 // deviceRecoverDelay and deviceRecoverLimit bound the reinitialization of an
 // audio device that stays silent. A device that answers Resume but never pulls
 // samples is rebuilt in the background with backoff, and a device that stays
@@ -1331,57 +1317,6 @@ func (a *App) recoverAudioDevice() {
 			a.deviceRecovered = true
 			a.reloadCurrentSong()
 		})
-	})
-}
-
-// suspendSpeaker parks the audio device while no sound plays. The ctrl keeps
-// the paused state, so the stall watchdog still knows the player is paused.
-//
-// suspendSpeaker 在没有声音时挂起音频设备。ctrl 保留暂停状态，
-// 停摆看门狗因此仍知道播放器处于暂停。
-func (a *App) suspendSpeaker() {
-	if !a.suspendedSpeaker.CompareAndSwap(false, true) {
-		return
-	}
-	if err := speaker.Suspend(); err != nil {
-		a.suspendedSpeaker.Store(false)
-		l.Warnf("Could not suspend the audio device: %v\n\n暂停音频设备失败：%v", err, err)
-	}
-}
-
-// resumeSpeaker brings a parked audio device back before a stream plays, so a
-// song started while paused is not silent.
-//
-// resumeSpeaker 在播放前唤醒已挂起的音频设备，暂停中开始的歌不会无声。
-func (a *App) resumeSpeaker() {
-	if !a.suspendedSpeaker.CompareAndSwap(true, false) {
-		return
-	}
-	if err := speaker.Resume(); err != nil {
-		a.suspendedSpeaker.Store(true)
-		l.Warnf("Could not resume the audio device: %v\n\n恢复音频设备失败：%v", err, err)
-		a.scheduleSpeakerResume()
-		return
-	}
-	a.resumeRetries.Store(0)
-}
-
-// scheduleSpeakerResume retries a failed device resume with a short pause. A
-// device that stays away past the retry limit only reports itself unavailable:
-// the queue keeps the song instead of treating it as a broken file.
-//
-// scheduleSpeakerResume 在短间隔后重试失败的设备恢复。超过重试上限仍不可用时
-// 只提示设备不可用，队列保留这首歌，而不是把它当作坏文件跳过。
-func (a *App) scheduleSpeakerResume() {
-	if a.resumeRetries.Add(1) > speakerResumeLimit {
-		a.resumeRetries.Store(0)
-		a.enqueueAction(func() {
-			a.sendErrorNotification(uiText("Audio device unavailable", "音频设备不可用"))
-		})
-		return
-	}
-	time.AfterFunc(speakerResumeDelay, func() {
-		a.safeRun("resume audio device", a.resumeSpeaker)
 	})
 }
 

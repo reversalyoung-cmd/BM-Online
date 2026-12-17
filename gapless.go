@@ -374,7 +374,7 @@ func (a *App) watchStall(pos int) {
 		a.stallTicks = 0
 		return
 	}
-	if a.suspendedSpeaker.Load() || a.deviceRecovering.Load() || time.Now().Before(a.deviceNextRecoverAt) {
+	if a.deviceRecovering.Load() || time.Now().Before(a.deviceNextRecoverAt) {
 		a.stallTicks = 0
 		a.stallReloads = 0
 		return
