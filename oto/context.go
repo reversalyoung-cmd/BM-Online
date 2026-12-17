@@ -144,6 +144,24 @@ func (c *Context) NewPlayer(r io.Reader) *Player {
 	}
 }
 
+// Close releases the context and lets a later NewContext create a new one. A
+// PulseAudio client that went away while the player was paused is replaced
+// this way.
+//
+// Close 释放上下文，让之后的 NewContext 能新建一个。暂停期间失效的
+// PulseAudio 客户端借此被替换。
+func (c *Context) Close() error {
+	contextCreationMutex.Lock()
+	defer contextCreationMutex.Unlock()
+	if c == nil || c.context == nil {
+		return nil
+	}
+	c.context.close()
+	c.context = nil
+	contextCreated = false
+	return nil
+}
+
 // Suspend suspends the entire audio play.
 //
 // Suspend is concurrent-safe.

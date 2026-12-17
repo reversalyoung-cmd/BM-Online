@@ -527,9 +527,13 @@ func (m *MPRISServer) Play() *dbus.Error {
 		speaker.Lock()
 		wasPaused := m.player.ctrl.Paused
 		m.player.ctrl.Paused = false
+		pos := m.player.streamer.Position()
 		speaker.Unlock()
 		if wasPaused {
 			m.UpdatePlaybackStatus(true)
+			if m.app != nil {
+				m.app.startResumeWatch(pos)
+			}
 		}
 	}
 	return nil

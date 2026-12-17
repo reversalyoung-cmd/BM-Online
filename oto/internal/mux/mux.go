@@ -55,6 +55,19 @@ type Mux struct {
 
 	players map[*playerImpl]struct{}
 	cond    *sync.Cond
+	closed  bool
+}
+
+// Close stops the mux loop and drops every player. A later close on the same
+// mux is a no-op.
+func (m *Mux) Close() {
+	m.cond.L.Lock()
+	defer m.cond.L.Unlock()
+	m.closed = true
+	for p := range m.players {
+		delete(m.players, p)
+	}
+	m.cond.Broadcast()
 }
 
 // New creates a new Mux.
@@ -82,7 +95,7 @@ func (m *Mux) wait() {
 	m.cond.L.Lock()
 	defer m.cond.L.Unlock()
 
-	for m.shouldWait() {
+	for !m.closed && m.shouldWait() {
 		m.cond.Wait()
 	}
 }
@@ -93,6 +106,10 @@ func (m *Mux) loop() {
 		m.wait()
 
 		m.cond.L.Lock()
+		if m.closed {
+			m.cond.L.Unlock()
+			return
+		}
 		for i := range players {
 			players[i] = nil
 		}

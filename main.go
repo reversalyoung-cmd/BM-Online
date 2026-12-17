@@ -134,6 +134,10 @@ type App struct {
 	onlineIndex           *onlineIndex
 	mediaPage             *Media
 	onlinePending         map[string]time.Time
+	resumeWatching        bool
+	resumeWatchAt         time.Time
+	resumeWatchPos        int
+	softRestarting        atomic.Bool
 	deviceRecovering      atomic.Bool
 	deviceRecoverRetries  atomic.Int32
 	deviceRecovered       bool
@@ -1272,12 +1276,12 @@ const (
 	deviceRecoverLimit = 5
 )
 
-// recoverAudioDevice reinitializes the audio device in the background when the
+// recoverAudioDevice rebuilds the audio context in the background when the
 // playback position stops moving: the device accepted Resume but pulls no
 // samples. A failure retries with exponential backoff up to thirty seconds and
 // reports the device unavailable once, so a missing PulseAudio service is not
-// hammered once per second. On success the current song is rebuilt on the
-// fresh device; the song is never marked as broken.
+// hammered once per second. On success the current song is rebuilt once on the
+// fresh context; the song is never marked as broken.
 //
 // recoverAudioDevice 在播放位置不再前进时于后台重新初始化音频设备：
 // 设备接受了 Resume 却不再拉取采样。失败按指数退避重试，上限 30 秒，
@@ -1296,7 +1300,7 @@ func (a *App) recoverAudioDevice() {
 	}
 	l.Warnf("音频设备不推进，重新初始化\n\nAudio device is not pulling samples, reinitializing")
 	goSafe("recover audio device", func() {
-		err := speaker.ReInit(rate, rate.N(time.Second/30))
+		err := speaker.Restart(rate, rate.N(time.Second/30))
 		a.enqueueAction(func() {
 			a.deviceRecovering.Store(false)
 			if err != nil {

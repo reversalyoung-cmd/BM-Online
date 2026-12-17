@@ -43,6 +43,16 @@ const stallReloadLimit = 2
 // 才当作流已断。
 const streamThinRecoverAfter = 20 * time.Second
 
+// resumeWatchWindow is how long a resumed playback may sit at the same
+// position before the playback engine is rebuilt in the background. A dead
+// PulseAudio client after a long pause answers Resume but pulls no samples;
+// rebuilding the engine like a restart is the only way back.
+//
+// resumeWatchWindow 是恢复播放后位置保持不动多久就后台重建播放引擎。
+// 长时间暂停后失效的 PulseAudio 客户端会接受 Resume 却不再拉取采样，
+// 只有像重启一样重建引擎才能恢复。
+const resumeWatchWindow = 7 * time.Second
+
 // queuedSong is a decoder prepared to start right after the current one.
 //
 // queuedSong 是准备好接在当前解码器之后播放的解码器。
@@ -330,6 +340,7 @@ func (a *App) tickPlayback() {
 	if a.player == nil || len(a.Playlist) == 0 {
 		return
 	}
+	a.watchResume()
 
 	if a.player.queue != nil {
 		if dp, ok := a.player.queue.takeDryPathTry(); ok && dp != "" {
@@ -374,7 +385,7 @@ func (a *App) watchStall(pos int) {
 		a.stallTicks = 0
 		return
 	}
-	if a.deviceRecovering.Load() || time.Now().Before(a.deviceNextRecoverAt) {
+	if a.deviceRecovering.Load() || a.softRestarting.Load() || time.Now().Before(a.deviceNextRecoverAt) {
 		a.stallTicks = 0
 		a.stallReloads = 0
 		return
@@ -813,4 +824,73 @@ func (a *App) rebuildChainForPlaybackMode() {
 	}
 	speaker.Unlock()
 	a.invalidatePendingNext()
+}
+
+// startResumeWatch arms the resume check after playback resumes at pos.
+//
+// startResumeWatch 在播放从 pos 恢复后武装恢复检查。
+func (a *App) startResumeWatch(pos int) {
+	a.resumeWatching = true
+	a.resumeWatchAt = time.Now()
+	a.resumeWatchPos = pos
+}
+
+// clearResumeWatch drops the resume check when playback pauses again.
+//
+// clearResumeWatch 在再次暂停时取消恢复检查。
+func (a *App) clearResumeWatch() {
+	a.resumeWatching = false
+}
+
+// watchResume rebuilds the playback engine in the background when a resume
+// sits at the same position for the whole window: Resume answered but the
+// PulseAudio stream pulls nothing. A moved position or a pause drops the
+// check.
+//
+// watchResume 在恢复播放后位置整段窗口都不动时于后台重建播放引擎：
+// Resume 返回成功但 PulseAudio 流不再拉取数据。位置前进或再次暂停时取消检查。
+func (a *App) watchResume() {
+	if !a.resumeWatching || a.player == nil {
+		return
+	}
+	speaker.Lock()
+	paused := a.player.ctrl.Paused
+	pos := a.player.streamer.Position()
+	speaker.Unlock()
+	if paused || pos != a.resumeWatchPos {
+		a.resumeWatching = false
+		return
+	}
+	if time.Since(a.resumeWatchAt) < resumeWatchWindow {
+		return
+	}
+	a.resumeWatching = false
+	if !a.softRestarting.CompareAndSwap(false, true) {
+		return
+	}
+	a.softRestartPlayer()
+}
+
+// softRestartPlayer rebuilds the audio context in the background: a fresh
+// PulseAudio client takes over while the mixer and the playing chain stay
+// untouched, so playback continues from the paused position without reopening
+// the stream or seeking.
+//
+// softRestartPlayer 在后台重建音频上下文：新的 PulseAudio 客户端接手，
+// 混音器与播放链保持不动，播放从暂停位置继续，不重开流也不跳转。
+func (a *App) softRestartPlayer() {
+	rate := a.sampleRate
+	if rate == 0 {
+		rate = 44100
+	}
+	l.Warnf("恢复播放超时，后台重建音频上下文\n\nResume took too long, rebuilding the audio context")
+	goSafe("soft restart playback", func() {
+		err := speaker.Restart(rate, rate.N(time.Second/30))
+		a.enqueueAction(func() {
+			defer a.softRestarting.Store(false)
+			if err != nil {
+				l.Warnf("重建音频上下文失败：%v\n\nRebuilding the audio context failed: %v", err, err)
+			}
+		})
+	})
 }

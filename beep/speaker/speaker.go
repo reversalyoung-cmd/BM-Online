@@ -121,6 +121,59 @@ func ReInit(sampleRate beep.SampleRate, bufferSize int) error {
 	return nil
 }
 
+// Restart closes the audio context and opens a fresh one at the given sample
+// rate, keeping the mixer's streamers. It replaces a PulseAudio client that
+// went away while the player was paused, which ReInit cannot reach because it
+// reuses the same client. The old context is closed first, so a failed restart
+// leaves the speaker without a device and the caller reports it.
+//
+// Restart 关闭音频上下文并以给定采样率新建一个，混音器里的流保持不动。
+// 暂停期间失效的 PulseAudio 客户端借此被替换，ReInit 复用同一客户端所以够不着。
+// 旧上下文先被关闭，重启失败时扬声器没有设备，由调用方上报。
+func Restart(sampleRate beep.SampleRate, bufferSize int) error {
+	reInitMu.Lock()
+	defer reInitMu.Unlock()
+
+	mu.Lock()
+	oldPlayer := player
+	oldContext := context
+	player = nil
+	context = nil
+	mu.Unlock()
+
+	if oldPlayer != nil {
+		oldPlayer.Close()
+	}
+	if oldContext != nil {
+		_ = oldContext.Close()
+	}
+
+	driverBufferSize := bufferSize / 2
+	playerBufferSize := bufferSize / 2
+
+	ctx, readyChan, err := oto.NewContext(&oto.NewContextOptions{
+		SampleRate:   int(sampleRate),
+		ChannelCount: channelCount,
+		Format:       otoFormat,
+		BufferSize:   sampleRate.D(driverBufferSize),
+	})
+	if err != nil {
+		return errors.Wrap(err, "failed to restart speaker")
+	}
+	<-readyChan
+
+	newPlayer := ctx.NewPlayer(newReaderFromStreamer(&mixer))
+	newPlayer.SetBufferSize(playerBufferSize * bytesPerSample)
+	newPlayer.Play()
+
+	mu.Lock()
+	context = ctx
+	player = newPlayer
+	bufferDuration = sampleRate.D(bufferSize)
+	mu.Unlock()
+	return nil
+}
+
 // Close closes audio playback. However, the underlying driver context keeps existing, because
 // closing it isn't supported (https://github.com/hajimehoshi/oto/issues/149). In most cases,
 // there is certainly no need to call Close even when the program doesn't play anymore, because

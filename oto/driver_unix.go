@@ -17,6 +17,7 @@
 package oto
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -101,6 +102,22 @@ func newContext(sampleRate int, channelCount int, format mux.Format, bufferSizeI
 	client.stream.Start()
 
 	return client, ready, nil
+}
+
+// close releases the PulseAudio client, its playback stream and the mux, so a
+// new context can take over.
+//
+// close 释放 PulseAudio 客户端、播放流与混音器，让新上下文可以接手。
+func (c *context) close() {
+	c.err.TryStore(errors.New("oto: context closed"))
+	c.mux.Close()
+	if c.stream != nil {
+		c.stream.Stop()
+		c.stream.Close()
+	}
+	if c.client != nil {
+		c.client.Close()
+	}
 }
 
 func (c *context) read(buf []float32) (int, error) {
