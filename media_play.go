@@ -224,6 +224,7 @@ const (
 	serverBackoffBase     = 5 * time.Second
 	serverBackoffCap      = 60 * time.Second
 	serverBusyNotifyAfter = 3
+	serverBusySkipAfter   = 3
 )
 
 // noteServerBusy records one server refusal and starts the backoff. It reports
@@ -622,7 +623,7 @@ func (w *streamWarmer) warm(path string) {
 		return
 	}
 	w.app.covers.request(song, path, coverPriUpcoming)
-	streamer, format, err := openSongStream(song, w.client, true, w.app.onSongCached(path))
+	streamer, format, err := openSongStreamWithTimeout(song, w.client, true, w.app.onSongCached(path))
 	if err != nil {
 		return
 	}
@@ -791,7 +792,7 @@ func (a *App) streamOnlineSong(placeholder string, song ncm.SongItem, switchToPl
 		dec, format, ok := a.takeWarmedStream(placeholder)
 		var err error
 		if !ok {
-			dec, format, err = openSongStream(song, a.ncmClient, false, a.onSongCached(placeholder))
+			dec, format, err = openSongStreamWithTimeout(song, a.ncmClient, false, a.onSongCached(placeholder))
 		}
 		settled = true
 		a.enqueueAction(func() {
@@ -859,7 +860,7 @@ func (a *App) startOnlineAdvance(path string) {
 		dec, format, ok := a.takeWarmedStream(path)
 		var err error
 		if !ok {
-			dec, format, err = openSongStream(song, a.ncmClient, true, a.onSongCached(path))
+			dec, format, err = openSongStreamWithTimeout(song, a.ncmClient, true, a.onSongCached(path))
 		}
 		a.enqueueAction(func() {
 			delete(a.onlinePending, path)
@@ -877,6 +878,14 @@ func (a *App) startOnlineAdvance(path string) {
 					return
 				}
 				if a.noteServerBusy(err) {
+					if a.serverBusyCount >= serverBusySkipAfter {
+						l.Warnf("在线推进连续被服务端拒绝 %d 次，跳过该歌\n\nAdvance refused %d times, skipping the song", a.serverBusyCount, a.serverBusyCount)
+						a.serverBusyCount = 0
+						a.serverBusyNotified = false
+						a.serverBackoffUntil = time.Time{}
+						a.handlePlayFailure(path, uiText("Server refused the stream: ", "服务端拒绝播放：")+err.Error())
+						return
+					}
 					l.Warnf("在线推进被服务端拒绝，退避后重试：%v\n\nAdvance refused by the server, retrying after backoff: %v", err, err)
 					return
 				}

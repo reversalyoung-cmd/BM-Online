@@ -357,8 +357,17 @@ func (a *App) tickPlayback() {
 	speaker.Unlock()
 
 	if a.playMode != 0 {
-		a.prepareNextIfNeeded(pos, total)
-		if total > 0 && pos >= total {
+		prepTotal := total
+		if !a.streamLenExact {
+			prepTotal = 0
+		}
+		a.prepareNextIfNeeded(pos, prepTotal)
+		if a.streamLenExact && total > 0 && pos >= total {
+			a.stallTicks = 0
+			a.handleAutoAdvance()
+			return
+		}
+		if !a.streamLenExact && a.player.queue != nil && a.player.queue.exhausted.Load() {
 			a.stallTicks = 0
 			a.handleAutoAdvance()
 			return
@@ -481,6 +490,14 @@ func (a *App) reloadCurrentSong() {
 			}
 			if err != nil {
 				if a.noteServerBusy(err) {
+					if a.serverBusyCount >= serverBusySkipAfter {
+						l.Warnf("重新加载连续被服务端拒绝 %d 次，跳过该歌\n\nReload refused %d times, skipping the song", a.serverBusyCount, a.serverBusyCount)
+						a.serverBusyCount = 0
+						a.serverBusyNotified = false
+						a.serverBackoffUntil = time.Time{}
+						a.handlePlayFailure(path, uiText("Server refused the stream: ", "服务端拒绝播放：")+err.Error())
+						return
+					}
 					l.Warnf("重新加载被服务端拒绝，退避后重试：%v\n\nReload refused by the server, retrying after backoff: %v", err, err)
 					return
 				}

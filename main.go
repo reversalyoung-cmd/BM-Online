@@ -141,6 +141,7 @@ type App struct {
 	deviceRecovering      atomic.Bool
 	deviceRecoverRetries  atomic.Int32
 	deviceRecovered       bool
+	streamLenExact        bool
 	deviceNextRecoverAt   time.Time
 	deviceRecoverNotified bool
 	serverBackoffUntil    time.Time
@@ -1032,6 +1033,10 @@ func (a *App) PlaySongWithSwitchAndRender(songPath string, switchToPlayer bool, 
 // 歌曲变更通知。
 func (a *App) playDecodedSong(songPath string, streamer beep.StreamSeekCloser, format beep.Format, switchToPlayer, forceRender, recordHistory, notify bool) error {
 	a.networkRetries = 0
+	a.streamLenExact = true
+	if e, ok := streamer.(interface{ LenExact() bool }); ok {
+		a.streamLenExact = e.LenExact()
+	}
 	a.stopCurrentPlayback()
 	a.invalidatePendingNext()
 

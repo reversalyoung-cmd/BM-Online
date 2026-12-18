@@ -122,7 +122,15 @@ var streamHTTPClient = &http.Client{
 //
 // streamOpenTimeout 限制打开一条流：解码器必须在这段时间内读出开头几块，
 // 断开的链路不会让推进标记永远被占用。
-const streamOpenTimeout = 30 * time.Second
+const streamOpenTimeout = 10 * time.Second
+
+// streamOpenTotalTimeout bounds opening one online stream across all quality
+// levels, so a stuck SongURL request or a slow decode never holds the advance
+// marker for long.
+//
+// streamOpenTotalTimeout 限制在线流跨全部音质档的打开总时长，
+// 卡住的 SongURL 请求或慢解码不会长时间占住推进标记。
+const streamOpenTotalTimeout = 15 * time.Second
 
 // errStreamOpenTimeout reports that the decoder could not read its first
 // blocks within the open timeout.
@@ -1358,7 +1366,14 @@ func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool, onCach
 		isFLAC := strings.ToLower(info.Type) == "flac"
 		if isFLAC {
 			streamer, format, err = flac.Decode(raw)
+		} else if lazy, lazyFormat, lazyErr := decodeMP3Lazy(raw); lazyErr == nil {
+			streamer, format = lazy, lazyFormat
 		} else {
+			if _, seekErr := raw.Seek(0, io.SeekStart); seekErr != nil {
+				raw.Close()
+				lastErr = seekErr
+				continue
+			}
 			streamer, format, err = decodeMP3Gapless(raw)
 		}
 		timer.Stop()
@@ -1374,6 +1389,47 @@ func openSongStream(song ncm.SongItem, client *ncm.Client, upcoming bool, onCach
 		return newBufferedStream(streamer, format.SampleRate, isFLAC), format, nil
 	}
 	return nil, beep.Format{}, lastErr
+}
+
+// openSongStreamWithTimeout opens one online stream with a total time limit.
+// The work runs off the main thread; a stream that lands after the limit is
+// closed at once, so a slow level never leaks a decoder.
+//
+// openSongStreamWithTimeout 带总时限打开一条在线流。工作在后台运行，
+// 超时后到达的流立即关闭，慢档不会泄漏解码器。
+func openSongStreamWithTimeout(song ncm.SongItem, client *ncm.Client, upcoming bool, onCached func()) (beep.StreamSeekCloser, beep.Format, error) {
+	type result struct {
+		streamer beep.StreamSeekCloser
+		format   beep.Format
+		err      error
+	}
+	done := make(chan result, 1)
+	goSafe("open song stream", func() {
+		streamer, format, err := openSongStream(song, client, upcoming, onCached)
+		select {
+		case done <- result{streamer: streamer, format: format, err: err}:
+		default:
+			if streamer != nil {
+				streamer.Close()
+			}
+		}
+	})
+	select {
+	case r := <-done:
+		return r.streamer, r.format, r.err
+	case <-time.After(streamOpenTotalTimeout):
+		return nil, beep.Format{}, errStreamOpenTimeout
+	}
+}
+
+// LenExact reports whether the stream length is exact rather than estimated.
+//
+// LenExact 报告流长度是精确值还是估算值。
+func (s *bufferedStream) LenExact() bool {
+	if e, ok := s.src.(interface{ LenExact() bool }); ok {
+		return e.LenExact()
+	}
+	return true
 }
 
 // rateStream resamples a decoder to the device sample rate and translates the
@@ -1467,6 +1523,16 @@ func (r *rateStream) scale(n int) int {
 
 // unscale converts device rate samples to source samples.
 //
+// LenExact reports whether the wrapped source length is exact.
+//
+// LenExact 报告被包装源的长度是否为精确值。
+func (r *rateStream) LenExact() bool {
+	if e, ok := r.src.(interface{ LenExact() bool }); ok {
+		return e.LenExact()
+	}
+	return true
+}
+
 // unscale 把设备采样率采样换算为源采样。
 func (r *rateStream) unscale(n int) int {
 	return int(float64(n) * float64(r.srcRate) / float64(r.outRate))
@@ -1481,7 +1547,7 @@ func (r *rateStream) unscale(n int) int {
 func (a *App) decodeAudioSource(path string) (beep.StreamSeekCloser, beep.Format, error) {
 	if !fileExists(path) {
 		if song, ok := a.onlineSongFor(path); ok {
-			return openSongStream(song, a.ncmClient, true, nil)
+			return openSongStreamWithTimeout(song, a.ncmClient, true, nil)
 		}
 	}
 	return decodeAudioFile(path)
